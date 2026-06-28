@@ -33,6 +33,7 @@ from omnigent.entities import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.llms import Client as LLMClient
+from omnigent.model_override import normalize_model_for_provider
 from omnigent.onboarding.databricks_config import (
     DATABRICKS_CLAUDE_DEFAULT_MODEL,
     get_workspace_url_for_profile,
@@ -458,6 +459,47 @@ def _provider_harness_name(harness_type: AgentHarnessType) -> str:
     return "openai-agents" if harness_type == "openai-agents-sdk" else harness_type
 
 
+def _provider_model_env_key(harness_type: AgentHarnessType) -> str | None:
+    """Return the provider-controlled model env-var key for *harness_type*."""
+    if harness_type == "openai-agents-sdk":
+        return "HARNESS_OPENAI_AGENTS_MODEL"
+    config = _UCODE_HARNESS_CONFIGS.get(harness_type)
+    return config.model_key if config is not None else None
+
+
+def _localize_model_env_for_provider(
+    env: dict[str, str],
+    *,
+    harness_type: AgentHarnessType,
+    provider_kind: str,
+) -> None:
+    """Normalize the spawn-env model id for the resolved provider.
+
+    Keeps YAML / CLI ``--model`` defaults on the same provider-local spelling
+    rule as sub-agent model dispatch: Databricks-backed launches receive
+    ``databricks-*`` endpoint ids, while vendor-direct launches receive bare
+    Claude/GPT ids.
+    """
+    model_key = _provider_model_env_key(harness_type)
+    if model_key is None:
+        return
+    requested_model = env.get(model_key)
+    if not requested_model:
+        return
+    resolved_model = normalize_model_for_provider(requested_model, provider_kind)
+    if resolved_model == requested_model:
+        return
+    env[model_key] = resolved_model
+    _logger.info(
+        "%s provider model localized: requested_model=%s resolved_model=%s "
+        "provider_kind=%s",
+        harness_type,
+        requested_model,
+        resolved_model,
+        provider_kind,
+    )
+
+
 def _provider_auth_command(family: FamilyConfig) -> str:
     """Return a bearer-token shell command for *family*, failing loud if absent.
 
@@ -592,6 +634,9 @@ def configure_agent_harness_with_provider(
             # the ChatGPT login — a no-op when the user's config sets no
             # custom default.
             env["HARNESS_CODEX_MODEL_PROVIDER"] = "openai"
+        _localize_model_env_for_provider(
+            env, harness_type=harness_type, provider_kind=SUBSCRIPTION_KIND
+        )
         return
 
     if entry.kind == CLI_CONFIG_KIND:
@@ -639,11 +684,15 @@ def configure_agent_harness_with_provider(
         if profile:
             env[_HARNESS_DATABRICKS_PROFILE[harness_type]] = profile
         configure_agent_harness_with_ucode(env, profile, harness_type=harness_type)
+        _localize_model_env_for_provider(
+            env, harness_type=harness_type, provider_kind=DATABRICKS_KIND
+        )
         return
 
     # Inline-family kinds: key / gateway / local.
     if harness_type == "pi":
         _apply_provider_to_pi(env, entry)
+        _localize_model_env_for_provider(env, harness_type=harness_type, provider_kind=entry.kind)
         return
     family_name = _PROVIDER_HARNESS_FAMILY[harness_type]
     family = entry.family(family_name)
@@ -658,6 +707,7 @@ def configure_agent_harness_with_provider(
         _apply_provider_to_openai_agents(env, family)
     else:
         _apply_provider_family(env, harness_type, family)
+    _localize_model_env_for_provider(env, harness_type=harness_type, provider_kind=entry.kind)
 
 
 # Maps an omnigent provider family to the bundled catalog provider name

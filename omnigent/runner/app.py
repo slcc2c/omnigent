@@ -51,7 +51,7 @@ from omnigent.llms.summarize import (
     build_summarization_prompt,
     extract_summary_text,
 )
-from omnigent.model_override import validate_model_override
+from omnigent.model_override import normalize_model_for_provider, validate_model_override
 from omnigent.policies.types import FAIL_CLOSED_PHASES
 from omnigent.runner import pending_approvals
 from omnigent.runner.codex.goal import CodexGoalRunner
@@ -18030,6 +18030,37 @@ _HARNESS_MODEL_ENV_KEY: dict[str, str] = {
 }
 
 
+def _localize_session_model_override(
+    model_override: str,
+    *,
+    spec: Any,
+    harness: str,
+) -> str:
+    """Normalize a session ``/model`` override for the resolved provider.
+
+    The UI and CLI may send canonical vendor ids such as
+    ``"claude-sonnet-4-6"``. Databricks-backed children need the provider-local
+    endpoint spelling instead, e.g. ``"databricks-claude-sonnet-4-6"``. This
+    mirrors the sub-agent dispatch gate so top-level sessions, `/model`, and
+    orchestrator-launched children share the same precedence and localization
+    rule.
+    """
+    from omnigent.model_catalog import resolve_model_provider
+
+    provider = resolve_model_provider(spec, harness)
+    resolved_model = normalize_model_for_provider(model_override, provider.kind)
+    if resolved_model != model_override:
+        _logger.info(
+            "%s session model override localized: requested_model=%s "
+            "resolved_model=%s provider_kind=%s",
+            harness,
+            model_override,
+            resolved_model,
+            provider.kind,
+        )
+    return resolved_model
+
+
 def _build_spawn_env_from_spec(
     spec: Any,
     harness: str,
@@ -18100,7 +18131,11 @@ def _build_spawn_env_from_spec(
     if model_override:
         model_key = _HARNESS_MODEL_ENV_KEY.get(harness)
         if model_key is not None:
-            env[model_key] = model_override
+            env[model_key] = _localize_session_model_override(
+                model_override,
+                spec=spec,
+                harness=harness,
+            )
 
     # Routing visibility: log the resolved gateway target so operators can
     # confirm which provider a turn actually hits (api.anthropic.com /
@@ -18111,13 +18146,16 @@ def _build_spawn_env_from_spec(
     # identifies the Databricks target.
     if env is not None:
         prefix = f"HARNESS_{harness.upper().replace('-', '_')}"
+        model_key = _HARNESS_MODEL_ENV_KEY.get(harness, f"{prefix}_MODEL")
         _logger.info(
-            "%s gateway routing: gateway=%s base_url=%s profile=%s model=%s",
+            "%s gateway routing: gateway=%s base_url=%s profile=%s "
+            "requested_model=%s runtime_model=%s",
             harness,
             env.get(f"{prefix}_GATEWAY"),
             env.get(f"{prefix}_GATEWAY_BASE_URL"),
             env.get(f"{prefix}_DATABRICKS_PROFILE"),
-            env.get(_HARNESS_MODEL_ENV_KEY.get(harness, f"{prefix}_MODEL")),
+            model_override,
+            env.get(model_key),
         )
     return env
 

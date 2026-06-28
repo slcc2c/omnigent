@@ -1381,6 +1381,52 @@ def test_build_spawn_env_applies_model_override(
     assert overridden["HARNESS_CLAUDE_SDK_MODEL"] == "claude-sonnet-4-6"
 
 
+def test_build_spawn_env_localizes_model_override_for_databricks_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bare Claude ``/model`` id is localized before a Databricks launch.
+
+    Reproduces issue #1128: a Databricks-backed claude-sdk session can start
+    with the gateway default ``databricks-claude-opus-4-8`` while the UI/CLI
+    model picker sends the bare vendor id ``claude-sonnet-4-6``. The runner
+    must convert that explicit user choice to the Databricks endpoint id before
+    spawning or respawning the Claude SDK harness.
+    """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n"
+        "  dbx:\n"
+        "    kind: databricks\n"
+        "    default: true\n"
+        "    profile: issue-1128-profile\n"
+    )
+
+    import omnigent.runtime.workflow as workflow_mod
+
+    def _ucode_defaults(env: dict[str, str], profile: str | None, *, harness_type: str) -> None:
+        assert profile == "issue-1128-profile"
+        assert harness_type == "claude-sdk"
+        env["HARNESS_CLAUDE_SDK_MODEL"] = "databricks-claude-opus-4-8"
+        env["HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"] = (
+            "https://example.databricks.com/ai-gateway/anthropic"
+        )
+        env["HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"] = "printf token"
+
+    monkeypatch.setattr(workflow_mod, "configure_agent_harness_with_ucode", _ucode_defaults)
+    spec = AgentSpec(
+        spec_version=1,
+        name="x",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+    )
+
+    base = _build_spawn_env_from_spec(spec, "claude-sdk")
+    overridden = _build_spawn_env_from_spec(spec, "claude-sdk", model_override="claude-sonnet-4-6")
+
+    assert base is not None and overridden is not None
+    assert base["HARNESS_CLAUDE_SDK_MODEL"] == "databricks-claude-opus-4-8"
+    assert overridden["HARNESS_CLAUDE_SDK_MODEL"] == "databricks-claude-sonnet-4-6"
+
+
 @pytest.mark.asyncio
 async def test_resolve_harness_config_applies_harness_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

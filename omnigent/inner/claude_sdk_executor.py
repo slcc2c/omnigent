@@ -1905,9 +1905,15 @@ class ClaudeSDKExecutor(Executor):
         # to a ``databricks-*`` model: the Omnigent producer always resolves a
         # concrete model (spec > provider default > catalog default) before
         # spawning, so no ``databricks-*`` default is injected there.
-        model = cfg.model or self._model_override
+        turn_model = cfg.model
+        spawn_model = self._model_override
+        model = turn_model or spawn_model
+        model_source = (
+            "turn_override" if turn_model else ("spawn_env" if spawn_model else "default")
+        )
         if model is None and self._gateway_uses_databricks_profile:
             model = _DATABRICKS_CLAUDE_DEFAULT_MODEL
+            model_source = "databricks_profile_default"
 
         # Build env: Databricks gateway settings derived from profile-backed
         # creds. CLAUDECODE removal happens around the subprocess spawn in
@@ -2059,10 +2065,18 @@ class ClaudeSDKExecutor(Executor):
         ):
             options.can_use_tool = self._can_use_tool_gate
 
-        # Log the full configuration for debugging
+        # Log the full runtime routing configuration for debugging. The
+        # distinction matters when the UI/request names one model but the
+        # provider-local endpoint spelling differs (for example Databricks
+        # ``databricks-claude-*`` endpoint ids).
         logger.info(
-            "ClaudeSDKExecutor: model=%s, gateway=%s, base_url=%s, tools=%d, thinking=%r",
+            "ClaudeSDKExecutor runtime model: turn_model=%s spawn_model=%s "
+            "runtime_model=%s model_source=%s gateway=%s base_url=%s tools=%d "
+            "thinking=%r",
+            turn_model or "(none)",
+            spawn_model or "(none)",
             model or "(default)",
+            model_source,
             self._gateway,
             env.get("ANTHROPIC_BASE_URL", "(not set)"),
             len(tools),

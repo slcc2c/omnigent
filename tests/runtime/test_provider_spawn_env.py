@@ -907,6 +907,45 @@ def test_databricks_kind_default_routes_through_profile(
     assert "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL" not in env
 
 
+def test_databricks_kind_localizes_spec_model(
+    config_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A YAML / CLI ``executor.model`` using a bare Claude id is localized for
+    the Databricks gateway.
+
+    ``omnigent run agent.yaml --model claude-sonnet-4-6`` materializes the same
+    spec field as YAML. If this stayed bare, the Claude SDK process could show
+    Sonnet in Omnigent while the Databricks gateway default still owned the
+    runtime endpoint.
+    """
+    config: dict[str, object] = {
+        "providers": {
+            "dbx": {
+                "kind": "databricks",
+                "default": True,
+                "profile": "my-dbx-profile",
+            }
+        }
+    }
+    _write_config(config_home, config)
+
+    import omnigent.runtime.workflow as workflow_mod
+
+    def _noop_ucode(env: dict[str, str], profile: str | None, *, harness_type: str) -> None:
+        assert profile == "my-dbx-profile"
+        assert harness_type == "claude-sdk"
+
+    monkeypatch.setattr(workflow_mod, "configure_agent_harness_with_ucode", _noop_ucode)
+    spec = _make_spec(harness="claude-sdk", model="claude-sonnet-4-6")
+
+    env = _build_claude_sdk_spawn_env(spec, workdir=None)
+
+    assert env["HARNESS_CLAUDE_SDK_GATEWAY"] == "true"
+    assert env["HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE"] == "my-dbx-profile"
+    assert env["HARNESS_CLAUDE_SDK_MODEL"] == "databricks-claude-sonnet-4-6"
+
+
 # ── Backwards-compat: no provider configured ───────────────────────────────
 
 
