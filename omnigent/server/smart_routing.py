@@ -113,6 +113,81 @@ _HARNESS_FAMILY: dict[str, str] = {
 }
 
 
+# Relative cost rank of a model's tier token, shared by every family so a mixed
+# (pi) list still sorts cheapest first. Unrecognized tokens carry no rank.
+_TIER_RANKS: dict[str, int] = {
+    "nano": 0,
+    "lite": 0,
+    "flash": 1,
+    "haiku": 1,
+    "mini": 1,
+    "spark": 1,
+    "sonnet": 2,
+    "luna": 2,
+    "terra": 3,
+    "glm": 3,
+    "kimi": 3,
+    "pro": 3,
+    "opus": 4,
+    "sol": 4,
+    "fable": 5,
+    "astra": 5,
+    "ultra": 5,
+    "neon": 5,
+}
+# A model with only a vendor token and no tier word sits at the standard tier.
+_STANDARD_TIER_TOKENS = frozenset({"gpt", "codex", "claude", "gemini"})
+_STANDARD_TIER = 4
+_EFFORT_RANKS = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+
+
+def _model_sort_key(model_id: str) -> tuple[int, tuple[int, ...], int] | None:
+    """Rank one model id by tier, version, then reasoning effort.
+
+    :param model_id: A model id, e.g. ``"claude-sonnet-5-5"`` or ``"gpt-6.2-sol"``.
+    :returns: ``(tier, version, effort)``, or ``None`` when the id names no
+        recognizable tier.
+    """
+    tokens = re.split(r"[^a-z0-9]+", model_id.lower())
+    ranks = [_TIER_RANKS[token] for token in tokens if token in _TIER_RANKS]
+    if "lite" in tokens and "flash" in tokens:
+        tier: int | None = 0
+    elif "pro" in tokens and "gpt" in tokens:
+        tier = 5
+    elif ranks:
+        tier = max(ranks)
+    elif _STANDARD_TIER_TOKENS.intersection(tokens):
+        tier = _STANDARD_TIER
+    else:
+        tier = None
+    if tier is None:
+        return None
+    version = tuple(int(token) for token in tokens if token.isdigit() and len(token) <= 3)
+    effort = max((_EFFORT_RANKS[token] for token in tokens if token in _EFFORT_RANKS), default=0)
+    return tier, version, effort
+
+
+def sort_models_cheapest_first(models: Sequence[str]) -> list[str]:
+    """Order *models* cheapest tier first, newest generation last within a tier.
+
+    Provider probes list the strongest model first, while the routing rubric
+    reads position (first = simple, last = complex). A list with no
+    recognizable id keeps its order, so opaque or synthetic ids never move.
+
+    :param models: Candidate model ids in catalog order.
+    :returns: The ids sorted cheapest → most capable, or the input order
+        unchanged when no id carries a recognizable tier.
+    """
+    raw_keys = [_model_sort_key(model) for model in models]
+    if all(key is None for key in raw_keys):
+        return list(models)
+    # An unfamiliar id sits mid-ladder so it never displaces the cheap or
+    # flagship ends the rubric reads.
+    keys = [key if key is not None else (3, (), 0) for key in raw_keys]
+    order = sorted(range(len(models)), key=lambda index: (keys[index], index))
+    return [models[index] for index in order]
+
+
 def infer_models(
     harness: str | None,
     *,
@@ -445,10 +520,19 @@ async def _load_runner_catalog(
                     ),
                 )
             )
+        # Probe catalogs list the strongest model first, so when no cost tier
+        # is reported the id's own tier orders the row cheapest first.
+        tier_position = {
+            model_id: position
+            for position, model_id in enumerate(
+                sort_models_cheapest_first([entry.id for _, entry in indexed_models])
+            )
+        }
         ordered_models = sorted(
             indexed_models,
             key=lambda item: (
                 cost_order.get(item[1].cost_tier or "", len(cost_order)),
+                tier_position.get(item[1].id, item[0]),
                 item[0],
             ),
         )
@@ -2101,9 +2185,33 @@ AUTO_NATIVE_ROUTING_HARNESSES: tuple[str, ...] = ("claude-native", "codex-native
 _WORKER_NAME_TO_HARNESS: dict[str, str] = {
     "claude_code": "claude-sdk",
     "claude-sdk": "claude-sdk",
+    "claude-native": "claude-native",
     "codex": "codex",
+    "codex-native": "codex-native",
     "pi": "pi",
+    "agy": "antigravity-native",
+    "antigravity": "antigravity-native",
+    "antigravity-native": "antigravity-native",
 }
+
+
+def _candidate_for_worker(worker_harness: str, candidates: Sequence[str]) -> str | None:
+    """Pick the offered harness a catalog worker's models can serve.
+
+    A worker row is keyed by the harness its sub-agent declares (the SDK
+    spelling), while a native-terminal session offers the native spelling of the
+    same family; the row's models serve either.
+
+    :param worker_harness: The worker's harness, e.g. ``"claude-sdk"``.
+    :param candidates: The harnesses on offer, e.g. ``("claude-native",)``.
+    :returns: The matching offered harness, or ``None``.
+    """
+    if worker_harness in candidates:
+        return worker_harness
+    family = _HARNESS_FAMILY.get(worker_harness)
+    if family is None or family == "pi":
+        return None
+    return next((c for c in candidates if _HARNESS_FAMILY.get(c) == family), None)
 
 
 def _redirect_wire_incompatible_pick(
@@ -2236,10 +2344,21 @@ async def route_session_harness(
     )
     harness_models: dict[str, list[str]] = {}
     harness_catalog: dict[str, list[_RunnerModel]] = {}
+    named_workers_matched = False
     if live_catalog:
-        for worker_name, worker_catalog in live_catalog.items():
-            harness = _WORKER_NAME_TO_HARNESS.get(worker_name)
-            if harness is None or harness not in candidate_harnesses:
+        # Rows naming an offered harness exactly go first, so a sibling-family
+        # row can never mask them.
+        for worker_name, worker_catalog in sorted(
+            live_catalog.items(),
+            key=lambda item: _WORKER_NAME_TO_HARNESS.get(item[0]) not in candidate_harnesses,
+        ):
+            worker_harness = _WORKER_NAME_TO_HARNESS.get(worker_name)
+            harness = (
+                _candidate_for_worker(worker_harness, candidate_harnesses)
+                if worker_harness is not None
+                else None
+            )
+            if harness is None:
                 continue
             in_family = models_in_family(harness, [entry.id for entry in worker_catalog])
             if in_family:
@@ -2248,6 +2367,20 @@ async def route_session_harness(
                 # can read the endpoint's advertised protocols.
                 harness_catalog.setdefault(harness, worker_catalog)
                 harness_models.setdefault(harness, in_family)
+        named_workers_matched = bool(harness_models)
+        # The session's own row stands in for a family none of its named
+        # workers supplied (an empty sub-agent row), but only when every model
+        # in it belongs to that one family.
+        self_catalog = live_catalog.get("self")
+        if self_catalog:
+            self_ids = [entry.id for entry in self_catalog]
+            for h in candidate_harnesses:
+                if h in harness_models or _HARNESS_FAMILY.get(h) in (None, "pi"):
+                    continue
+                in_family = models_in_family(h, self_ids)
+                if in_family and len(in_family) == len(self_ids):
+                    harness_catalog.setdefault(h, self_catalog)
+                    harness_models[h] = in_family
 
     # No runner to ask (a create routes before the session exists): take the
     # caller's pre-session catalog, family-filtered like the live one.
@@ -2255,7 +2388,7 @@ async def route_session_harness(
         for h in candidate_harnesses:
             in_family = models_in_family(h, catalog.get(h) or ())
             if in_family:
-                harness_models[h] = in_family
+                harness_models[h] = sort_models_cheapest_first(in_family)
 
     # Fall back to the static table when neither catalog produced routable
     # candidates (e.g. a child session whose catalog only lists "self" under an
@@ -2266,7 +2399,9 @@ async def route_session_harness(
     # the launch silently drops. Decline instead — the provider-accurate
     # sources are the pre-session catalog and the runner catalog's "self" row.
     if allow_static_fallback and (
-        not harness_models or (catalog and len(harness_models) < len(candidate_harnesses))
+        not harness_models
+        or not named_workers_matched
+        or (catalog and len(harness_models) < len(candidate_harnesses))
     ):
         for h in candidate_harnesses:
             if h in harness_models:
@@ -2448,7 +2583,7 @@ async def route_turn(
     if catalog:
         in_vocabulary = models_in_family(harness, catalog)
         if in_vocabulary:
-            available = {harness or "self": in_vocabulary}
+            available = {harness or "self": sort_models_cheapest_first(in_vocabulary)}
     if available is None and session_id and runner_client is not None:
         _catalog_fetched = True
         runner_catalog = await fetch_runner_models(session_id, runner_client)

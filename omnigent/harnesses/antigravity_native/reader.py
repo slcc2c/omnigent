@@ -2978,6 +2978,10 @@ async def _ensure_catalog(state: _ReaderState) -> dict[str, object]:
             exc_info=True,
         )
         catalog = {}
+    if catalog:
+        from omnigent.harnesses.antigravity_native.catalog import persist_antigravity_catalog
+
+        await asyncio.to_thread(persist_antigravity_catalog, catalog)
     state.model_catalog = catalog
     return catalog
 
