@@ -128,7 +128,7 @@ def test_candidate_models_applies_the_family_constraint_to_catalog_rows() -> Non
     """
     catalog = {"self": [GPT_MODEL, GLM_MODEL, KIMI_MODEL, CLAUDE_MODEL]}
     candidates = candidate_models("codex-native", catalog=catalog)
-    assert candidates == {"codex-native": [GPT_MODEL, GLM_SERVABLE, KIMI_MODEL]}
+    assert candidates == {"codex-native": [GLM_SERVABLE, KIMI_MODEL, GPT_MODEL]}
     assert model_in_family(harness_family("codex-native"), GLM_MODEL) is True
     assert model_in_family(harness_family("claude-native"), GLM_MODEL) is False
 
@@ -141,7 +141,7 @@ def test_candidate_models_offers_glm_under_its_servable_alias() -> None:
     """
     catalog = {"self": [GPT_MODEL, GLM_MODEL, GLM_SERVABLE]}
     assert candidate_models("codex-native", catalog=catalog) == {
-        "codex-native": [GPT_MODEL, GLM_SERVABLE]
+        "codex-native": [GLM_SERVABLE, GPT_MODEL]
     }
 
 
@@ -655,7 +655,7 @@ async def test_glm_spawn_from_a_live_catalog_is_applied_exactly() -> None:
         caps=FakeCaps(routing_client=client),
         catalog={"self": [GLM_MODEL, "databricks-gpt-5-6-luna"]},
     )
-    assert client.calls[0][1] == {"codex-native": [GLM_SERVABLE, "databricks-gpt-5-6-luna"]}
+    assert client.calls[0][1] == {"codex-native": ["databricks-gpt-5-6-luna", GLM_SERVABLE]}
     assert decision.action == "rewrite"
     assert decision.model == GLM_SERVABLE
 
@@ -1486,3 +1486,18 @@ def test_decision_record_names_the_task_it_governed() -> None:
     assert record.task_description == "Implement token refresh"
     # A spawn that carried no label records none.
     assert decision_record(_request(), decision).task_description is None
+
+
+def test_candidate_models_are_offered_cheapest_first() -> None:
+    catalog = {"self": ["claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"]}
+    candidates = candidate_models("claude-native", catalog=catalog)
+    assert candidates == {
+        "claude-native": ["claude-haiku-5-5", "claude-opus-5-5", "claude-fable-5-2"]
+    }
+
+
+def test_the_gemini_family_admits_only_models_no_other_family_claims() -> None:
+    assert model_in_family("gemini", "Gemini Pro") is True
+    assert model_in_family("gemini", "MODEL_PLACEHOLDER_M20") is True
+    assert model_in_family("gemini", "databricks-claude-opus-4-8") is False
+    assert model_in_family("gemini", "databricks-gpt-5-5") is False
