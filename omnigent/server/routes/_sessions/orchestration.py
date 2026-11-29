@@ -9926,7 +9926,15 @@ async def _forward_event_to_runner(
             # The router may land this session on any auto-routing harness, so
             # every one of them must be gateway-backed for the workspace router
             # to serve the pick; otherwise the built-in judge does.
-            _auto_host = await _session_routing_host(conv, host_store)
+            _auto_parent: Conversation | None = None
+            if conv.parent_conversation_id is not None:
+                try:
+                    _auto_parent = await asyncio.to_thread(
+                        conversation_store.get_conversation, conv.parent_conversation_id
+                    )
+                except Exception:  # noqa: BLE001 — an unreadable parent means no inherited host
+                    _logger.debug("routing: could not read parent for session=%s", session_id)
+            _auto_host = await _session_routing_host(conv, host_store, _auto_parent)
             _auto_backed = _gateway_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
             _auto_static = _static_table_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
             # For a forced-auto child, route against the parent's catalog (full
@@ -10072,9 +10080,7 @@ async def _forward_event_to_runner(
                 _child_gateway_harnesses = (
                     (_child_harness or "",) if _child_pinned else AUTO_NATIVE_ROUTING_HARNESSES
                 )
-                _child_host = await _session_routing_host(conv, host_store)
-                if _child_host is None and _parent_conv is not None:
-                    _child_host = await _session_routing_host(_parent_conv, host_store)
+                _child_host = await _session_routing_host(conv, host_store, _parent_conv)
                 _child_backed = _gateway_backed(_child_host, _child_gateway_harnesses)
                 _child_static = _static_table_backed(_child_host, _child_gateway_harnesses)
                 # Route against the PARENT's catalog: it enumerates the
@@ -10983,7 +10989,8 @@ async def _dispatch_session_event_to_runner_impl(
                 # the gateway the built-in judge routes off the pane's picker
                 # vocabulary, which is the only reachable candidate set anyway.
                 _native_backed = _gateway_backed(
-                    await _session_routing_host(conv, host_store), (_harness or "",)
+                    await _session_routing_host(conv, host_store, _native_parent_conv),
+                    (_harness or "",),
                 )
                 # ``_or_decline``: a routing outage must not 500 the message
                 # POST. The pane keeps its own model and the card says why.
@@ -13966,24 +13973,28 @@ def _judge_only_harness_note(harness: str, verdict: dict[str, Any]) -> str:
 async def _session_routing_host(
     conv: Conversation,
     host_store: HostStore | None,
+    parent: Conversation | None = None,
 ) -> Host | None:
     """Read the host a live session is bound to, for the gateway-backing check.
 
     Never raises and never blocks the turn: no host store, no ``host_id``, or a
-    store error all read as "unknown", which counts as gateway-backed.
+    store error all read as "unknown", which counts as gateway-backed. A child
+    session carries no host of its own, so it reads its parent's.
 
     :param conv: The session row.
     :param host_store: Persistent host registrations, or ``None``.
+    :param parent: The parent session row of a child, when known.
     :returns: The host row, or ``None`` when it cannot be read.
     """
-    if host_store is None or conv.host_id is None:
+    host_id = conv.host_id or (parent.host_id if parent is not None else None)
+    if host_store is None or host_id is None:
         return None
     try:
-        return await asyncio.to_thread(host_store.get_host, conv.host_id)
+        return await asyncio.to_thread(host_store.get_host, host_id)
     except Exception:  # noqa: BLE001 — an unreadable host row is just unknown
         _logger.debug(
             "routing: could not read host %r for session=%s",
-            conv.host_id,
+            host_id,
             conv.id,
             exc_info=True,
             extra={"session_id": conv.id},
@@ -13995,10 +14006,11 @@ async def _spawn_routing_backing(
     request: Request,
     conv: Conversation,
     harnesses: Sequence[str],
+    parent: Conversation | None = None,
 ) -> tuple[bool, bool]:
     """``(gateway_backed, allow_static_fallback)`` for a spawn, from a single host read."""
     host_store = getattr(request.app.state, "host_store", None)
-    host = await _session_routing_host(conv, host_store)
+    host = await _session_routing_host(conv, host_store, parent)
     return _gateway_backed(host, harnesses), _static_table_backed(host, harnesses)
 
 

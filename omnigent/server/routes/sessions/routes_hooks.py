@@ -2445,7 +2445,7 @@ def register_hooks_routes(
             AUTO_NATIVE_ROUTING_HARNESSES if cross_harness else (route_request.harness,)
         )
         gateway_backed, allow_static_fallback = await _spawn_routing_backing(
-            request, conv, _spawn_harnesses
+            request, conv, _spawn_harnesses, parent
         )
         # Offer the live catalog: the static table lags model generations, and
         # a pick the workspace serves must not look unservable and get
@@ -2561,7 +2561,7 @@ def register_hooks_routes(
         # A create off the Unity Gateway now succeeds (the built-in judge answers),
         # so this hook must make the same choice the composer path does.
         turn_gateway_backed, turn_static_backed = (
-            await _spawn_routing_backing(request, conv, (route_request.harness,))
+            await _spawn_routing_backing(request, conv, (route_request.harness,), parent)
             if conv is not None
             else (True, True)
         )

@@ -23,11 +23,14 @@ from omnigent.server.smart_routing import (
     RoutingResult,
     TaskV1RouteOptionSource,
     _build_rubric,
+    _candidate_for_worker,
+    _reconcile_with_stated_tier,
     fetch_runner_models,
     harness_bars_model,
     infer_models,
     route_session_harness,
     route_turn,
+    sort_models_cheapest_first,
 )
 from tests.server.helpers import FakeCaps, FakeRoutingClient
 
@@ -763,7 +766,7 @@ async def test_route_turn_drops_out_of_family_catalog_models() -> None:
             runner_client=mock_client,
         )
     assert model == "databricks-gpt-5-5"
-    assert client.offered == [{"codex-native": ["databricks-gpt-5-5", "databricks-gpt-5-4-mini"]}]
+    assert client.offered == [{"codex-native": ["databricks-gpt-5-4-mini", "databricks-gpt-5-5"]}]
 
 
 @pytest.mark.asyncio
@@ -807,9 +810,9 @@ async def test_route_turn_offers_and_applies_a_glm_pick_on_codex() -> None:
     assert client.offered == [
         {
             "codex-native": [
-                "databricks-gpt-5-5",
                 "databricks-glm-5-2",
                 "databricks-kimi-k2-6",
+                "databricks-gpt-5-5",
             ]
         }
     ]
@@ -3732,3 +3735,192 @@ async def test_a_runner_rebind_invalidates_the_routing_catalog() -> None:
     await fetch_runner_models("conv_overlay", client)
 
     assert client.get.call_count == 2
+
+
+# ── cheapest-first ordering ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("models", "expected"),
+    [
+        (
+            ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"],
+            ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"],
+        ),
+        (
+            ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-5.6-luna", "gpt-5.4-mini"],
+            ["gpt-5.4-mini", "gpt-5.6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"],
+        ),
+        (
+            ["gemini-3-neon", "gemini-3-pro", "gemini-3-flash", "gemini-3-flash-lite"],
+            ["gemini-3-flash-lite", "gemini-3-flash", "gemini-3-pro", "gemini-3-neon"],
+        ),
+        (
+            ["claude-opus-5-5", "gpt-6.2-sol", "gemini-3-flash", "claude-haiku-5-5"],
+            ["gemini-3-flash", "claude-haiku-5-5", "claude-opus-5-5", "gpt-6.2-sol"],
+        ),
+        (
+            ["gpt-5.5-high", "gpt-5.5-low", "gpt-5.4-high"],
+            ["gpt-5.4-high", "gpt-5.5-low", "gpt-5.5-high"],
+        ),
+    ],
+)
+def test_sort_models_cheapest_first_orders_by_tier_then_generation(
+    models: list[str], expected: list[str]
+) -> None:
+    assert sort_models_cheapest_first(models) == expected
+
+
+def test_sort_models_cheapest_first_keeps_unrecognized_ids_in_place() -> None:
+    synthetic = ["model-c", "model-a", "model-b"]
+    assert sort_models_cheapest_first(synthetic) == synthetic
+
+
+def test_sort_models_cheapest_first_puts_an_unfamiliar_id_mid_ladder() -> None:
+    ordered = sort_models_cheapest_first(
+        ["claude-fable-5-2", "custom-endpoint", "claude-haiku-5-5"]
+    )
+    assert ordered == ["claude-haiku-5-5", "custom-endpoint", "claude-fable-5-2"]
+
+
+def test_a_sorted_probe_list_lets_the_stated_tier_pick_the_right_ends() -> None:
+    probe = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"]
+    models = sort_models_cheapest_first(probe)
+
+    assert _reconcile_with_stated_tier(
+        "claude-fable-5-2", "This is a SIMPLE task (x).", models
+    ) == ("claude-haiku-5-5")
+    assert _reconcile_with_stated_tier(
+        "claude-haiku-5-5", "This is a COMPLEX task (x).", models
+    ) == ("claude-fable-5-2")
+
+
+@pytest.mark.asyncio
+async def test_the_runner_catalog_is_served_cheapest_first() -> None:
+    response = MagicMock()
+    response.json.return_value = {
+        "workers": {
+            "self": {
+                "models": [
+                    {"id": "claude-opus-5-5"},
+                    {"id": "claude-sonnet-5-5"},
+                    {"id": "claude-haiku-5-5"},
+                ]
+            }
+        }
+    }
+    response.raise_for_status = MagicMock()
+    client = MagicMock()
+    client.get = AsyncMock(return_value=response)
+
+    catalog = await fetch_runner_models("conv_sorted", client)
+
+    assert catalog == {"self": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]}
+
+
+# ── worker rows and the session's own row ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("worker_harness", "candidates", "expected"),
+    [
+        ("claude-sdk", ("claude-native", "codex-native"), "claude-native"),
+        ("codex", ("claude-native", "codex-native"), "codex-native"),
+        ("claude-sdk", ("claude-sdk", "codex"), "claude-sdk"),
+        ("pi", ("claude-native", "codex-native"), None),
+        ("antigravity-native", ("claude-native", "codex-native"), None),
+    ],
+)
+def test_a_worker_row_serves_the_offered_harness_of_its_family(
+    worker_harness: str, candidates: tuple[str, ...], expected: str | None
+) -> None:
+    assert _candidate_for_worker(worker_harness, candidates) == expected
+
+
+def _runner_client_with(workers: dict[str, list[str]]) -> MagicMock:
+    response = MagicMock()
+    response.json.return_value = {
+        "workers": {
+            name: {"models": [{"id": model} for model in ids]} for name, ids in workers.items()
+        }
+    }
+    response.raise_for_status = MagicMock()
+    client = MagicMock()
+    client.get = AsyncMock(return_value=response)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_the_sessions_own_row_fills_a_family_with_an_empty_worker_row() -> None:
+    """An empty sub-agent row must not leave pi as the only menu entry."""
+    routing_client = FakeRoutingClient(
+        RoutingResult(model="claude-haiku-5-5", rationale="simple", harness="claude-sdk")
+    )
+    runner_client = _runner_client_with(
+        {
+            "self": ["claude-opus-5-5", "claude-haiku-5-5"],
+            "pi": ["claude-haiku-5-5", "gpt-5.4-mini"],
+        }
+    )
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=routing_client)):
+        harness, model, _verdict, error = await route_session_harness(
+            "hello", session_id="conv_self", runner_client=runner_client
+        )
+
+    assert error is None
+    assert (harness, model) == ("claude-sdk", "claude-haiku-5-5")
+    offered = routing_client.offered[0]
+    assert offered["claude-sdk"] == ["claude-haiku-5-5", "claude-opus-5-5"]
+    assert "pi" in offered
+
+
+@pytest.mark.asyncio
+async def test_the_sessions_own_row_is_skipped_when_it_mixes_families() -> None:
+    routing_client = FakeRoutingClient(
+        RoutingResult(model="gpt-5.4-mini", rationale="simple", harness="pi")
+    )
+    runner_client = _runner_client_with(
+        {
+            "self": ["claude-opus-5-5", "gpt-5.4-mini"],
+            "pi": ["claude-haiku-5-5", "gpt-5.4-mini"],
+        }
+    )
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=routing_client)):
+        await route_session_harness(
+            "hello",
+            session_id="conv_mixed",
+            runner_client=runner_client,
+            allow_static_fallback=False,
+        )
+
+    assert set(routing_client.offered[0]) == {"pi"}
+
+
+@pytest.mark.asyncio
+async def test_native_candidates_take_the_models_of_their_sdk_spelled_workers() -> None:
+    from omnigent.server.smart_routing import AUTO_NATIVE_ROUTING_HARNESSES
+
+    routing_client = FakeRoutingClient(
+        RoutingResult(model="gpt-5.4-mini", rationale="simple", harness="codex-native")
+    )
+    runner_client = _runner_client_with(
+        {
+            "claude_code": ["claude-opus-5-5", "claude-haiku-5-5"],
+            "codex": ["gpt-6.2-sol", "gpt-5.4-mini"],
+        }
+    )
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=routing_client)):
+        harness, model, _verdict, error = await route_session_harness(
+            "hello",
+            session_id="conv_native",
+            runner_client=runner_client,
+            harness_candidates=AUTO_NATIVE_ROUTING_HARNESSES,
+            allow_static_fallback=False,
+        )
+
+    assert error is None
+    assert (harness, model) == ("codex-native", "gpt-5.4-mini")
+    assert routing_client.offered[0] == {
+        "claude-native": ["claude-haiku-5-5", "claude-opus-5-5"],
+        "codex-native": ["gpt-5.4-mini", "gpt-6.2-sol"],
+    }

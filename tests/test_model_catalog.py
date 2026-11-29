@@ -1625,10 +1625,18 @@ def test_cli_login_rows_replay_native_probe_catalogs(
         assert row["verified"] is True
         assert [model["id"] for model in row["models"]] == model_ids
         assert "cannot run here" not in str(row["note"])
-    # Native launches add routes (brokers, adopted config providers) this readout cannot see.
-    for name in ("claude_code", "codex_native"):
-        assert catalog[name]["source"] == ("static" if subscribed else "none")
-        assert catalog[name]["models"] == []
+    # Native launches add routes (brokers, adopted config providers) this readout
+    # cannot see, so only a detected subscription login replays the native probe.
+    for name, model_ids in (
+        ("claude_code", _CLI_LOGIN_CLAUDE_IDS),
+        ("codex_native", _CLI_LOGIN_CODEX_IDS),
+    ):
+        if subscribed:
+            assert catalog[name]["source"] == "cli"
+            assert [model["id"] for model in catalog[name]["models"]] == model_ids
+        else:
+            assert catalog[name]["source"] == "none"
+            assert catalog[name]["models"] == []
     # The listing reads the catalog; provider resolution (and dispatch) is unchanged.
     for harness in ("claude-sdk", "codex"):
         assert resolve_model_provider(_worker_spec(harness), harness).kind == provider_kind
@@ -3535,3 +3543,35 @@ def test_auth_command_is_never_run_for_the_probe(ollama_probe: list[float]) -> N
 )
 def test_ollama_api_root_strips_only_the_openai_suffix(base_url: str, expected: str) -> None:
     assert model_catalog._ollama_api_root(base_url) == expected
+
+def test_antigravity_worker_replays_the_cached_agy_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An agy worker lists the models the last agy pane reported, by display name."""
+    from omnigent.harnesses.antigravity_native.catalog import persist_antigravity_catalog
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    persist_antigravity_catalog(
+        {
+            "models": {
+                "a": {"model": "MODEL_PLACEHOLDER_M20", "displayName": "Gemini Flash"},
+                "b": {"model": "MODEL_PLACEHOLDER_M132", "displayName": "Gemini Pro"},
+            }
+        }
+    )
+
+    for harness in ("antigravity", "antigravity-native"):
+        listing = list_models_for_worker(_worker_spec(harness), harness)
+
+        assert listing.source == "cli"
+        assert [model.id for model in listing.models] == ["Gemini Flash", "Gemini Pro"]
+
+
+def test_antigravity_worker_without_a_cached_catalog_stays_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+
+    listing = list_models_for_worker(_worker_spec("antigravity-native"), "antigravity-native")
+
+    assert listing.models == ()

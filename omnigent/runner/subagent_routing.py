@@ -548,6 +548,9 @@ def model_in_family(family: str | None, model: str) -> bool:
     from omnigent.models.model_catalog import model_family_token
 
     token = model_family_token(model)
+    if family == "gemini":
+        lowered = model.lower()
+        return token == "other" and ("gemini" in lowered or "model_placeholder" in lowered)
     return token == "claude" if family == "claude" else token == "openai"
 
 
@@ -584,6 +587,7 @@ def candidate_models(
         apply_servable_alias,
         catalog_models_for_harness,
         infer_models,
+        sort_models_cheapest_first,
     )
 
     offered = (harness, _COUNTERPART_HARNESS.get(harness)) if cross_harness else (harness,)
@@ -607,7 +611,7 @@ def candidate_models(
         models = list(dict.fromkeys(apply_servable_alias(m) for m in models))
         models = _with_unadvertised_arms(models, family)
         if models:
-            result[candidate] = models
+            result[candidate] = sort_models_cheapest_first(models)
     return result
 
 
