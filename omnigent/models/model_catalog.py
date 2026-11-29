@@ -180,7 +180,19 @@ _CURSOR_HARNESSES: frozenset[str] = frozenset({"cursor", "cursor-native", "nativ
 _DEVIN_HARNESSES: frozenset[str] = frozenset({"devin-native", "native-devin"})
 
 # SDK harnesses whose CLI-login launch shares a native model-probe catalog.
-_SDK_PROBE_CLI: dict[str, str] = {"claude-sdk": "claude", "claude_sdk": "claude", "codex": "codex"}
+_SDK_PROBE_CLI: dict[str, str] = {
+    "claude-sdk": "claude",
+    "claude_sdk": "claude",
+    "codex": "codex",
+    "claude-native": "claude",
+    "codex-native": "codex",
+}
+
+# Native workers ARE the probed CLI, so the SDK-vs-probe binary check is skipped.
+_NATIVE_PROBE_HARNESSES = frozenset({"claude-native", "codex-native"})
+
+# Harnesses whose model list is the cached agy ``GetAvailableModels`` answer.
+_ANTIGRAVITY_HARNESSES = frozenset({"antigravity", "antigravity-native"})
 
 # Preferred inline family per single-family harness (pi consumes both).
 _KEY_AUTH_FAMILY: dict[str, str] = {
@@ -1515,9 +1527,10 @@ def _cli_login_probe_listing(
 ) -> ModelListing | None:
     """Replay the native probe catalog for a CLI-login Claude or Codex SDK worker.
 
-    Subscription and unconfigured SDK workers launch the CLI on its own login,
-    which exposes no listing API; the host caches its native probe of that launch.
-    Native workers are skipped: their launches add routes this readout cannot see.
+    Subscription and unconfigured SDK workers, and subscription native workers,
+    launch the CLI on its own login, which exposes no listing API; the host
+    caches its native probe of that launch. Antigravity replays the cached
+    ``GetAvailableModels`` answer.
 
     :param spec: The worker's (sub-)agent spec.
     :param harness: The worker's harness id, e.g. ``"claude-sdk"``.
@@ -1525,8 +1538,15 @@ def _cli_login_probe_listing(
     :returns: A probe-backed listing, or ``None`` when the worker does not
         launch on a usable CLI login or its catalog is not cached.
     """
-    cli = _SDK_PROBE_CLI.get(canonicalize_harness(harness) or harness)
+    canonical = canonicalize_harness(harness) or harness
+    if canonical in _ANTIGRAVITY_HARNESSES:
+        return _antigravity_probe_listing()
+    cli = _SDK_PROBE_CLI.get(canonical)
     if cli is None:
+        return None
+    # A native launch adds routes this readout cannot see, so only a detected
+    # CLI-login subscription (the shape the native probe itself runs) replays.
+    if canonical in _NATIVE_PROBE_HARNESSES and provider.kind != SUBSCRIPTION_KIND:
         return None
     if provider.kind == SUBSCRIPTION_KIND:
         if provider.cli != cli:
@@ -1535,7 +1555,7 @@ def _cli_login_probe_listing(
         return None
     try:
         if cli == "codex":
-            return _codex_login_probe_listing(spec)
+            return _codex_login_probe_listing(spec, harness)
         from omnigent.harnesses.claude_native.main import (
             ClaudeNativeUcodeConfig,
             claude_ambient_transport,
@@ -1562,7 +1582,9 @@ def _cli_login_probe_listing(
             if launch_entry is not None:
                 return None
         # Such routes share the CLI-login catalog key but not its model ids.
-        if claude_ambient_transport().leaves_login() or not _claude_probe_runs_sdk_cli():
+        if claude_ambient_transport().leaves_login() or (
+            canonical not in _NATIVE_PROBE_HARNESSES and not _claude_probe_runs_sdk_cli()
+        ):
             return None
         launch_config = (
             ClaudeNativeUcodeConfig(env={}, subscription_auth=True)
@@ -1576,6 +1598,25 @@ def _cli_login_probe_listing(
         _logger.debug(
             "CLI-login probe catalog lookup failed for harness %r", harness, exc_info=True
         )
+        return None
+
+
+def _antigravity_probe_listing() -> ModelListing | None:
+    """Replay the cached agy model catalog for an Antigravity worker.
+
+    :returns: A probe-backed listing, or ``None`` when no agy pane has cached one.
+    """
+    try:
+        from omnigent.harnesses.antigravity_native.catalog import (
+            CATALOG_HARNESS,
+            antigravity_catalog_fingerprint,
+        )
+
+        return _probe_catalog_listing(
+            CATALOG_HARNESS, antigravity_catalog_fingerprint(), "Antigravity"
+        )
+    except Exception:  # an unresolvable agy keeps the existing row
+        _logger.debug("Antigravity probe catalog lookup failed", exc_info=True)
         return None
 
 
@@ -1603,7 +1644,7 @@ def _claude_probe_runs_sdk_cli() -> bool:
     return probe is not None and probe == binary_identity(_find_system_claude())
 
 
-def _codex_login_probe_listing(spec: object) -> ModelListing | None:
+def _codex_login_probe_listing(spec: object, harness: str = "codex") -> ModelListing | None:
     """Replay the Codex probe catalog for the SDK worker's own-login launch.
 
     The child's route, pinned provider and binary come from the spawn env its
@@ -1611,6 +1652,7 @@ def _codex_login_probe_listing(spec: object) -> ModelListing | None:
     them. Any launch provider but a subscription routes the child off its login.
 
     :param spec: The worker's (sub-)agent spec.
+    :param harness: The worker's harness id, e.g. ``"codex-native"``.
     :returns: A probe-backed listing, or ``None`` when the launch is rerouted,
         cannot authenticate, or its catalog is not cached.
     """
@@ -1633,7 +1675,9 @@ def _codex_login_probe_listing(spec: object) -> ModelListing | None:
     )
 
     agent_spec = cast("AgentSpec", spec)
-    launch_entry = _resolve_provider_for_build(agent_spec, harness_type="codex", for_launch=True)
+    launch_entry = _resolve_provider_for_build(
+        agent_spec, harness_type="codex", for_launch=True, actual_harness=harness
+    )
     if launch_entry is not None and launch_entry.kind != SUBSCRIPTION_KIND:
         return None
     spawn_env: dict[str, str] = {}

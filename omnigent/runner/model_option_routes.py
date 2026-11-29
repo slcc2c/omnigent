@@ -40,6 +40,86 @@ _logger = logging.getLogger("omnigent.runner.app")
 # tests can patch the pacing.
 _CLAUDE_MODEL_OPTIONS_INLINE_WAIT_S = 2.5
 
+# How long the session model listing waits for a missing native probe catalog
+# before serving whatever the store holds. Module-level so tests can patch it.
+_SESSION_MODELS_WARM_TIMEOUT_S = 3.5
+
+
+async def _warm_native_probe_catalogs(spec: AgentSpec) -> None:
+    """Fill the CLI-login probe catalogs a session's workers replay, when absent.
+
+    A Claude or Codex worker on a CLI login lists models by replaying the native
+    probe's stored catalog. That store misses after a config or token change
+    until a native launch re-probes it, which left the worker's row empty. The
+    store's single-flight probe is shared with launches, so this adds no new
+    CLI process when one is already running. Never raises.
+
+    :param spec: The session's agent spec; its sub-agents are inspected too.
+    """
+    from omnigent.models.model_catalog import resolve_model_provider, spec_harness
+    from omnigent.onboarding.provider_config import SUBSCRIPTION_KIND
+
+    workers = [spec, *(getattr(spec, "sub_agents", None) or [])]
+    wanted: set[str] = set()
+    for worker in workers:
+        harness = spec_harness(worker)
+        cli = {
+            "claude-sdk": "claude",
+            "claude_sdk": "claude",
+            "claude-native": "claude",
+            "codex": "codex",
+            "codex-native": "codex",
+        }.get(harness or "")
+        if cli is None:
+            continue
+        try:
+            provider = await asyncio.to_thread(resolve_model_provider, worker, harness)
+        except Exception:  # noqa: BLE001 — an unresolvable worker is simply not warmed
+            continue
+        if provider.kind in (SUBSCRIPTION_KIND, "none") and provider.cli in (None, cli):
+            wanted.add(cli)
+    if not wanted:
+        return
+
+    async def _warm(cli: str) -> None:
+        from omnigent.models import model_catalog_store
+
+        if cli == "claude":
+            from omnigent.harnesses.claude_native.main import (
+                ClaudeNativeUcodeConfig,
+                claude_catalog_fingerprint,
+                claude_launch_catalog,
+                managed_claude_gateway_signal,
+            )
+
+            config = (
+                None
+                if managed_claude_gateway_signal()[1]
+                else ClaudeNativeUcodeConfig(env={}, subscription_auth=True)
+            )
+            if model_catalog_store.read_catalog(
+                "claude-native", claude_catalog_fingerprint(config)
+            ):
+                return
+            await claude_launch_catalog(config)
+        else:
+            from omnigent.harnesses.codex_native.app_server import (
+                codex_catalog_fingerprint,
+                codex_launch_catalog,
+                resolve_native_codex_launch,
+            )
+
+            launch = await asyncio.to_thread(resolve_native_codex_launch, model=None)
+            if model_catalog_store.read_catalog("codex-native", codex_catalog_fingerprint(launch)):
+                return
+            await codex_launch_catalog(launch=launch)
+
+    try:
+        async with asyncio.timeout(_SESSION_MODELS_WARM_TIMEOUT_S):
+            await asyncio.gather(*(_warm(cli) for cli in sorted(wanted)), return_exceptions=True)
+    except TimeoutError:
+        _logger.debug("native probe catalog warm-up timed out; serving the stored catalog")
+
 
 # How long a claude-native session's model rows are served from the runner's
 # own cache before the shared catalog store is re-read, so a store refresh
@@ -76,6 +156,7 @@ def register_model_option_routes(
         from omnigent.models.model_catalog import catalog_for_spec
 
         try:
+            await _warm_native_probe_catalogs(spec)
             catalog = await asyncio.to_thread(catalog_for_spec, spec)
         except Exception:
             _logger.exception(

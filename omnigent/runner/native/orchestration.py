@@ -7829,6 +7829,11 @@ async def _cold_start_agy_conversation(
                 catalog = {}
             models = catalog.get("models")
             if isinstance(models, dict) and models:
+                from omnigent.harnesses.antigravity_native.catalog import (
+                    persist_antigravity_catalog,
+                )
+
+                await asyncio.to_thread(persist_antigravity_catalog, catalog)
                 break
         if time.monotonic() >= deadline:
             _logger.warning(
