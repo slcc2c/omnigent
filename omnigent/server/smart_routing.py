@@ -110,6 +110,8 @@ _HARNESS_FAMILY: dict[str, str] = {
     "openai-agents": "gpt",
     "openai-agents-sdk": "gpt",
     "agents_sdk": "gpt",
+    "antigravity": "gemini",
+    "antigravity-native": "gemini",
 }
 
 
@@ -119,21 +121,24 @@ _TIER_RANKS: dict[str, int] = {
     "nano": 0,
     "lite": 0,
     "flash": 1,
+    "hydrogen": 1,
     "haiku": 1,
     "mini": 1,
     "spark": 1,
     "sonnet": 2,
+    "argon": 2,
     "luna": 2,
     "terra": 3,
     "glm": 3,
     "kimi": 3,
     "pro": 3,
+    "neon": 4,
     "opus": 4,
     "sol": 4,
+    "carbon": 5,
     "fable": 5,
     "astra": 5,
     "ultra": 5,
-    "neon": 5,
 }
 # A model with only a vendor token and no tier word sits at the standard tier.
 _STANDARD_TIER_TOKENS = frozenset({"gpt", "codex", "claude", "gemini"})
@@ -600,7 +605,10 @@ stable model intents and choose the corresponding relative position:
 
   COMPLEX  → {powerful_intent}: last available model
              Examples: multi-file refactors, architecture decisions, security analysis,
-             long reasoning chains, tasks requiring high accuracy or broad context.
+             long reasoning chains, tasks requiring high accuracy or broad context,
+             or short planning/interview triggers (e.g. "grill me", "/grill-me",
+             "/plan", "/boost", "interview me", "red-team", "challenge this").
+             Do not judge complexity by prompt length alone.
 
 The rationale field must follow this exact pattern so the explanation is consistent
 with the model chosen:
@@ -627,6 +635,38 @@ def _build_rubric(available_models: dict[str, list[str]]) -> str:
 
 
 _STATED_TIER = re.compile(r"This is an? (SIMPLE|MODERATE|COMPLEX) task\b")
+
+# Short planning, interview, or critique starters look brief to a judge but
+# initiate high-reasoning sessions; keep them off the cheapest floor arm.
+_HIGH_REASONING_TRIGGERS = re.compile(
+    r"(?:^|\s)/(?:grill-me|plan|boost|teamwork|goal)\b"
+    r"|\b(?:grill\s+me|interview\s+me|poke\s+holes|stress[\s-]?test|red[\s-]?team"
+    r"|challenge\s+(?:my|this|our)\b|architecture\s+(?:review|debate|plan)|deep\s+dive)\b",
+    re.IGNORECASE,
+)
+
+
+def _apply_high_reasoning_floor(
+    message: str, model: str, rationale: str, models: list[str]
+) -> tuple[str, str]:
+    """Keep explicit planning/interview triggers off cheaper routing tiers."""
+    if not models or model not in models or model == models[-1]:
+        return model, rationale
+    if not _HIGH_REASONING_TRIGGERS.search(message):
+        return model, rationale
+    elevated = models[-1]
+    _logger.info(
+        "routing judge: planning/interview trigger detected; elevating %r to %r",
+        model,
+        elevated,
+    )
+    return (
+        elevated,
+        (
+            "This is a COMPLEX task (planning/interview trigger); "
+            f"selected most capable model {elevated}."
+        ),
+    )
 
 
 def _reconcile_with_stated_tier(model: str, rationale: str, models: list[str]) -> str:
@@ -792,6 +832,9 @@ class LLMRoutingClient:
         if model_is_candidate and chosen_harness is not None:
             model = _reconcile_with_stated_tier(
                 model, str(rationale), available_models[chosen_harness]
+            )
+            model, rationale = _apply_high_reasoning_floor(
+                message, model, str(rationale), available_models[chosen_harness]
             )
         return RoutingResult(model=model, rationale=str(rationale), harness=chosen_harness)
 

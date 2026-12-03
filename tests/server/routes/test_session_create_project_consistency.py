@@ -907,3 +907,44 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
         )
         assert resolved.body.workspaces is None
         assert resolved.body.sandbox_provider == "modal"
+
+
+async def test_project_smart_routing_default_applies_unless_model_or_mode_is_explicit(
+    db_uri: str,
+) -> None:
+    """A project's smart_routing default enables routing unless the caller pins model or mode."""
+    project_store = SqlAlchemyProjectStore(db_uri)
+    project = project_store.create(
+        "687b7cb7ac30abf4debfaa578d052ec6",
+        "routed-project",
+        ALICE,
+        {"agent_id": CUSTOM_AGENT_ID, "smart_routing": True},
+    )
+
+    inherited = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(project_id=project.id),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert inherited.body.cost_control_mode_override == "on"
+    assert inherited.body.subagent_routing_override == "on"
+
+    pinned_model = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=project.id,
+            model_override="claude-sonnet-5-5",
+        ),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert pinned_model.body.cost_control_mode_override is None
+
+    explicit_off = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=project.id,
+            cost_control_mode_override="off",
+        ),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert explicit_off.body.cost_control_mode_override == "off"
