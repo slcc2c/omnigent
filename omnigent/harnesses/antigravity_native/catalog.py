@@ -87,7 +87,7 @@ def persist_antigravity_catalog(catalog: Mapping[str, object]) -> None:
         _logger.debug("could not persist the agy model catalog", exc_info=True)
 
 
-_CLI_ROW_SPLIT = re.compile(r"\s{2,}")
+_CLI_ROW_SPLIT = re.compile(r"(?:\t+|\s{2,})")
 
 
 def parse_agy_models_cli_output(output: str) -> list[dict[str, object]]:
