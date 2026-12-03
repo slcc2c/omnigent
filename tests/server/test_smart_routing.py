@@ -3756,6 +3756,36 @@ async def test_a_runner_rebind_invalidates_the_routing_catalog() -> None:
             ["gemini-3-flash-lite", "gemini-3-flash", "gemini-3-pro", "gemini-3-neon"],
         ),
         (
+            [
+                "Gemini 4 Carbon (High)",
+                "Gemini 4 Carbon (Medium)",
+                "Gemini 4 Neon (XHigh)",
+                "Gemini 4 Neon (High)",
+                "Gemini 4 Neon (Medium)",
+                "Orchestrator (Neon)",
+                "Gemini 4 Argon (Medium)",
+                "Orchestrator (Argon)",
+                "Gemini 4 Hydrogen (High)",
+                "Gemini 4 Hydrogen (Medium)",
+                "Gemini 4 Hydrogen (Low)",
+                "Gemini 3.5 Flash Lite",
+            ],
+            [
+                "Gemini 3.5 Flash Lite",
+                "Gemini 4 Hydrogen (Low)",
+                "Gemini 4 Hydrogen (Medium)",
+                "Gemini 4 Hydrogen (High)",
+                "Orchestrator (Argon)",
+                "Gemini 4 Argon (Medium)",
+                "Orchestrator (Neon)",
+                "Gemini 4 Neon (Medium)",
+                "Gemini 4 Neon (High)",
+                "Gemini 4 Neon (XHigh)",
+                "Gemini 4 Carbon (Medium)",
+                "Gemini 4 Carbon (High)",
+            ],
+        ),
+        (
             ["claude-opus-5-5", "gpt-6.2-sol", "gemini-3-flash", "claude-haiku-5-5"],
             ["gemini-3-flash", "claude-haiku-5-5", "claude-opus-5-5", "gpt-6.2-sol"],
         ),
@@ -3829,12 +3859,87 @@ async def test_the_runner_catalog_is_served_cheapest_first() -> None:
         ("claude-sdk", ("claude-sdk", "codex"), "claude-sdk"),
         ("pi", ("claude-native", "codex-native"), None),
         ("antigravity-native", ("claude-native", "codex-native"), None),
+        ("antigravity", ("antigravity-native",), "antigravity-native"),
     ],
 )
 def test_a_worker_row_serves_the_offered_harness_of_its_family(
     worker_harness: str, candidates: tuple[str, ...], expected: str | None
 ) -> None:
     assert _candidate_for_worker(worker_harness, candidates) == expected
+
+
+def test_models_in_family_keeps_gemini_4_and_orchestrator_for_antigravity() -> None:
+    from omnigent.server.smart_routing import models_in_family
+
+    mixed = [
+        "Gemini 3.5 Flash Lite",
+        "Gemini 4 Hydrogen (Medium)",
+        "Gemini 4 Carbon (Medium)",
+        "Orchestrator (Neon)",
+        "Claude Sonnet 5.5 (Medium)",
+        "gpt-6.2-astra",
+    ]
+    assert models_in_family("antigravity-native", mixed) == [
+        "Gemini 3.5 Flash Lite",
+        "Gemini 4 Hydrogen (Medium)",
+        "Gemini 4 Carbon (Medium)",
+        "Orchestrator (Neon)",
+    ]
+
+
+@pytest.mark.parametrize("prompt", ["grill me", "/grill-me", "/plan", "interview me on this"])
+@pytest.mark.asyncio
+async def test_llm_router_elevates_short_planning_triggers_off_simple_floor(prompt: str) -> None:
+    """Short planning/interview triggers must not land on the cheapest SIMPLE arm."""
+    fake_output = MagicMock()
+    fake_output.text = json.dumps(
+        {
+            "harness": "claude-native",
+            "model": "claude-haiku-5-5",
+            "rationale": (
+                "This is a SIMPLE task (short prompt); selected cheapest model claude-haiku-5-5."
+            ),
+        }
+    )
+    fake_resp = MagicMock()
+    fake_resp.output = [MagicMock(content=[fake_output])]
+    llm_client = MagicMock()
+    llm_client.create = AsyncMock(return_value=fake_resp)
+
+    router = LLMRoutingClient(llm_client)
+    res = await router.route(
+        prompt,
+        {"claude-native": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]},
+    )
+    assert res is not None
+    assert res.model == "claude-opus-5-5"
+    assert "COMPLEX" in res.rationale
+
+
+@pytest.mark.asyncio
+async def test_llm_router_keeps_ordinary_short_prompts_on_simple_floor() -> None:
+    fake_output = MagicMock()
+    fake_output.text = json.dumps(
+        {
+            "harness": "claude-native",
+            "model": "claude-haiku-5-5",
+            "rationale": (
+                "This is a SIMPLE task (quick greeting); selected cheapest model claude-haiku-5-5."
+            ),
+        }
+    )
+    fake_resp = MagicMock()
+    fake_resp.output = [MagicMock(content=[fake_output])]
+    llm_client = MagicMock()
+    llm_client.create = AsyncMock(return_value=fake_resp)
+
+    router = LLMRoutingClient(llm_client)
+    res = await router.route(
+        "check git status",
+        {"claude-native": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]},
+    )
+    assert res is not None
+    assert res.model == "claude-haiku-5-5"
 
 
 def _runner_client_with(workers: dict[str, list[str]]) -> MagicMock:

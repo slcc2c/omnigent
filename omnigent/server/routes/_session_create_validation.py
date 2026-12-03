@@ -102,6 +102,25 @@ async def resolve_project_session_create(
         and saved_provider in launchable_sandbox_providers
     ):
         updates["sandbox_provider"] = saved_provider
+    if (
+        getattr(body, "parent_session_id", None) is None
+        and "cost_control_mode_override" not in fields_set
+        and "model_override" not in fields_set
+        and getattr(body, "model_override", None) is None
+        and "cost_control_mode_override" in body.__class__.model_fields
+    ):
+        saved_cost_mode = config.get("cost_control_mode")
+        saved_smart_routing = config.get("smart_routing")
+        if saved_cost_mode in ("on", "off"):
+            updates["cost_control_mode_override"] = saved_cost_mode
+        elif isinstance(saved_smart_routing, bool):
+            updates["cost_control_mode_override"] = "on" if saved_smart_routing else "off"
+        if (
+            updates.get("cost_control_mode_override") == "on"
+            and "subagent_routing_override" not in fields_set
+            and "subagent_routing_override" in body.__class__.model_fields
+        ):
+            updates["subagent_routing_override"] = "on"
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as

@@ -550,7 +550,9 @@ def model_in_family(family: str | None, model: str) -> bool:
     token = model_family_token(model)
     if family == "gemini":
         lowered = model.lower()
-        return token == "other" and ("gemini" in lowered or "model_placeholder" in lowered)
+        return token == "other" and (
+            "gemini" in lowered or "model_placeholder" in lowered or "orchestrator" in lowered
+        )
     return token == "claude" if family == "claude" else token == "openai"
 
 
