@@ -99,6 +99,10 @@ HOOK_REQUEST_TIMEOUT_S = 15.0
 #: a new column or a transcript scan.
 ROUTING_DECISION_LABEL_KEY = "omnigent.routing.decision_id"
 
+#: Conversation label recording the model Smart Routing pinned so turn-2+
+#: upward escalation can distinguish router-owned picks from manual user picks.
+ROUTING_AUTO_MODEL_LABEL_KEY = "omnigent.routing.auto_model"
+
 #: Conversation label fingerprinting the prompt a create-time route scored.
 #: A native Smart Routing create routes the prompt the user typed on the
 #: landing screen, and that same prompt is then submitted inside the harness —
