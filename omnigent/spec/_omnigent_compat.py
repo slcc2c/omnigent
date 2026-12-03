@@ -42,6 +42,14 @@ import yaml
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_plugins import (
+    accepted_harnesses,
+    missing_install_packages,
+    valid_harnesses,
+)
+from omnigent.harness_plugins import (
+    harness_aliases as registry_harness_aliases,
+)
 
 if TYPE_CHECKING:
     from omnigent.spec.types import AgentSpec
@@ -126,6 +134,13 @@ OMNIGENT_HARNESS_ALIASES = frozenset(
 )
 _OMNIGENT_ACCEPTED_HARNESSES = OMNIGENT_HARNESSES | OMNIGENT_HARNESS_ALIASES
 
+# Dynamic registry overlay. The literals above remain as readable documentation
+# for the built-in set, while the exported constants reflect installed
+# community harness plugins.
+OMNIGENT_HARNESSES = valid_harnesses()
+OMNIGENT_HARNESS_ALIASES = frozenset(registry_harness_aliases())
+_OMNIGENT_ACCEPTED_HARNESSES = accepted_harnesses()
+
 
 # Top-level YAML keys that identify an omnigent single-file
 # agent spec. ``name`` is always required. The system-prompt key
@@ -170,6 +185,30 @@ def validate_omnigent_executor(
             " — harness manages context internally",
         )
     harness = spec.executor.config.get("harness")
+    if "context_files" in spec.executor.config:
+        if not isinstance(spec.executor.config["context_files"], bool):
+            result.add("executor.config.context_files", "must be a boolean")
+        if harness not in ("pi", "pi-native"):
+            result.add(
+                "executor.config.context_files", "only supported with harness 'pi' or 'pi-native'"
+            )
+    if "system_prompt_mode" in spec.executor.config:
+        if spec.executor.config["system_prompt_mode"] not in ("append", "replace"):
+            result.add("executor.config.system_prompt_mode", "must be 'append' or 'replace'")
+        if harness not in ("pi", "pi-native"):
+            result.add(
+                "executor.config.system_prompt_mode",
+                "only supported with harness 'pi' or 'pi-native'",
+            )
+        elif (
+            harness == "pi-native"
+            and spec.executor.config["system_prompt_mode"] == "replace"
+            and not (spec.instructions or "").strip()
+        ):
+            result.add(
+                "instructions",
+                "pi-native system_prompt_mode='replace' requires non-empty authored instructions",
+            )
     if not harness:
         result.add(
             "executor.config.harness",
@@ -177,9 +216,14 @@ def validate_omnigent_executor(
             f"must be one of {sorted(_OMNIGENT_ACCEPTED_HARNESSES)}",
         )
     elif canonicalize_harness(harness) not in OMNIGENT_HARNESSES:
+        package = missing_install_packages().get(harness) or missing_install_packages().get(
+            canonicalize_harness(harness) or harness
+        )
+        install_hint = f"; install `{package}` to add this harness" if package else ""
         result.add(
             "executor.config.harness",
-            f"must be one of {sorted(_OMNIGENT_ACCEPTED_HARNESSES)}, got {harness!r}",
+            f"must be one of {sorted(_OMNIGENT_ACCEPTED_HARNESSES)}, got {harness!r}"
+            f"{install_hint}",
         )
 
 
@@ -288,6 +332,7 @@ def diagnose_yaml_rejection(path: Path) -> str:
 def load_omnigent_yaml(
     path: Path,
     *,
+    expand_env: bool = True,
     enforce_handler_allowlist: bool = False,
     prune_invalid_sub_agents: bool = False,
 ) -> AgentSpec:
@@ -303,6 +348,8 @@ def load_omnigent_yaml(
 
     :param path: Path to an omnigent YAML file. Caller has
         already verified via :func:`is_omnigent_yaml`.
+    :param expand_env: Whether to expand executor auth environment
+        references. Must be ``False`` for tenant-supplied bundles.
     :param enforce_handler_allowlist: Forwarded to
         :func:`omnigent.inner.loader.load_agent_def` — when ``True``,
         unregistered ``type: function`` policy handlers are rejected
@@ -345,7 +392,11 @@ def load_omnigent_yaml(
     from omnigent.spec.omnigent import agent_def_to_agent_spec
     from omnigent.spec.validator import validate
 
-    agent_def = load_agent_def(path, enforce_handler_allowlist=enforce_handler_allowlist)
+    agent_def = load_agent_def(
+        path,
+        expand_env=expand_env,
+        enforce_handler_allowlist=enforce_handler_allowlist,
+    )
     # Read the raw YAML alongside so the translator can preserve
     # policy-level YAML fields that the omnigent loader drops
     # (label policies in particular compile to synthetic
@@ -353,11 +404,10 @@ def load_omnigent_yaml(
     # ``match_tools``, ``action``, ``reason``, ``set_labels``).
     # Non-mapping roots are tolerated as an empty dict — the
     # omnigent loader would already have rejected them above.
-    # Use _OmnigentYamlLoader (not yaml.safe_load) so that
-    # booleans parse consistently — importing load_agent_def
-    # mutates yaml.SafeLoader's implicit resolvers as a side
-    # effect, causing yaml.safe_load to return string "false"
-    # for unquoted ``false`` values (e.g. use_responses: false).
+    # Use _OmnigentYamlLoader (not yaml.safe_load) so this raw
+    # read resolves booleans the same way load_agent_def's YAML
+    # parsing did — both loaders keep on/off as plain strings
+    # instead of the YAML 1.1 bool aliases.
     raw = _yaml.load(path.read_text(), Loader=_OmnigentYamlLoader) or {}
     if not isinstance(raw, dict):
         raw = {}
@@ -398,4 +448,9 @@ def load_omnigent_yaml(
                 "the spec — upgrade the runner to pick up newer harnesses."
             )
         raise OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+    if enforce_handler_allowlist:
+        # Apply the parsed-spec guard to both uploaded bundle formats.
+        from omnigent.spec import _reject_unregistered_spec_policy_handlers
+
+        _reject_unregistered_spec_policy_handlers(spec)
     return spec

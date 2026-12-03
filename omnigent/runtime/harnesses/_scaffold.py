@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import hmac
 import logging
 import os
@@ -50,7 +51,15 @@ from fastapi import APIRouter, FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
+from omnigent.inner.executor import (
+    LiveMcpHarnessNotRunning,
+    LiveMcpReconnectRefused,
+    LiveMcpServerStatus,
+    LiveMcpServerUnknown,
+    NativeTurnAcceptance,
+)
+from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.policies.types import FAIL_CLOSED_PHASES
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.schemas import (
@@ -59,6 +68,7 @@ from omnigent.server.schemas import (
     CreateResponseRequest,
     ElicitationRequestEvent,
     ElicitationRequestParams,
+    ElicitationResolvedEvent,
     ElicitationResult,
     FailedEvent,
     HarnessStreamEvent,
@@ -67,11 +77,20 @@ from omnigent.server.schemas import (
     OutputItemDoneEvent,
     PolicyEvaluationRequestEvent,
     ResponseObject,
+    RetryErrorDetail,
+    RetryEvent,
     ServerStreamEvent,
     Usage,
 )
 
 _logger = logging.getLogger(__name__)
+
+
+class _HarnessCompletedEvent(CompletedEvent):
+    """Optional internal acceptance receipt, consumed by the runner."""
+
+    native_acceptance: NativeTurnAcceptance | None = None
+
 
 # Cadence for ``response.heartbeat`` SSE events while a turn is
 # streaming. Matches the existing Omnigent cadence at
@@ -99,19 +118,86 @@ _SHUTDOWN_GRACE_S = 4.5
 # (DENY), advisory LLM/TOOL_RESULT phases fail OPEN (ALLOW).
 _POLICY_EVAL_TIMEOUT_S = 86400.0
 
+# Only these phases can park server-side on a human ASK (see the
+# ``policies/evaluate`` route). The others answer in seconds, so a verdict
+# lost in delivery must not stall the turn for the full human-wait budget.
+_HUMAN_GATED_POLICY_PHASES = frozenset({"PHASE_TOOL_CALL", "PHASE_LLM_REQUEST", "PHASE_REQUEST"})
+_UNGATED_POLICY_EVAL_TIMEOUT_S = 120.0
+
+# Stable, client-visible error code for a turn-context desync (the inner SDK
+# generation outlived its turn — an orphaned tool/policy callback, or a turn
+# torn down on a dead harness channel). Deliberately ABSENT from AP's
+# retryable-harness-error allowlist so the L2 retry classifier treats it as
+# terminal rather than retry-looping into the same wedge. Mirrors the runner's
+# ``_RUNNER_TURN_CONTEXT_DESYNC_CODE`` and the harness adapter's orphaned-
+# callback safe-fail ``code``.
+_TURN_CONTEXT_DESYNC_CODE = "runner_turn_context_desync"
+
 # Per-turn IDLE watchdog: max gap WITHOUT progress before a wedged
 # ``run_turn`` becomes ``response.failed`` (vs heartbeating forever).
 # Every non-heartbeat ``ctx.emit`` resets the deadline (see
 # ``_guarded_run_turn``), so a long-but-active turn is never killed.
+# The window must clear the longest single progress-free ``await`` a
+# healthy turn can make — notably context compaction, whose summarizing
+# LLM call runs as one long ``await`` emitting no non-heartbeat events
+# (see ``runtime/compaction.py``). On a near-full context that call can
+# exceed the old 240s cap, tripping the watchdog and wedging the session
+# in a "Prompt is too long" → compaction → 240s-timeout loop.
 # Env var name kept for the ops knob; ``<= 0`` disables.
-_TURN_IDLE_TIMEOUT_S = float(os.environ.get("HARNESS_TURN_TIMEOUT_S", "240"))
+_DEFAULT_TURN_IDLE_TIMEOUT_S = 3600.0
+_TURN_IDLE_TIMEOUT_S = float(
+    os.environ.get("HARNESS_TURN_TIMEOUT_S", _DEFAULT_TURN_IDLE_TIMEOUT_S)
+)
 
-# Absolute per-turn ceiling: a hard cap on TOTAL turn duration, backstop
-# to the idle watchdog above. The idle watchdog never trips a turn that
-# keeps emitting, so a runaway-but-active loop (e.g. an infinite tool
-# loop emitting steadily) needs this. Generous so it never clips a real
-# long turn. ``<= 0`` disables. Whichever of (idle, absolute) trips first.
-_TURN_ABSOLUTE_TIMEOUT_S = float(os.environ.get("HARNESS_TURN_ABSOLUTE_TIMEOUT_S", "3600"))
+# Absolute per-turn ceiling on TOTAL turn duration. Progress-aware when
+# the idle watchdog is enabled: every real progress event extends the
+# ceiling to at least one idle window past now, so a turn that keeps
+# emitting is never killed mid-work merely for running long — a stalled
+# turn past the ceiling dies via the idle watchdog instead. Deliberate
+# tradeoff: under the default config a steadily-emitting turn has NO
+# wall-clock cap (this constant does not bound active turns); only when
+# the idle watchdog is disabled (``HARNESS_TURN_TIMEOUT_S <= 0``) does
+# this act as a strict wall-clock cap. ``<= 0`` disables.
+_TURN_ABSOLUTE_TIMEOUT_S = float(os.environ.get("HARNESS_TURN_ABSOLUTE_TIMEOUT_S", "10800"))
+
+# Retry only pre-output wedges after confirmed teardown. Replaying a turn
+# with progress can duplicate tool effects; retries never extend the hard cap.
+_WEDGED_TURN_RECOVERY_RETRIES = 1
+
+# Set by the harness subprocess entrypoint. Executors import their SDKs lazily
+# on the first turn, so that graph is only static once a turn has completed.
+_freeze_gc_after_first_turn = False
+
+
+def arm_gc_freeze_after_first_turn() -> None:
+    """Collect and freeze GC-tracked objects once, after this process's first completed turn.
+
+    Only the harness subprocess arms this; an embedding process keeps normal
+    GC. A failed or cancelled turn leaves the freeze armed, so a later turn
+    still freezes the lazily imported SDK.
+    """
+    global _freeze_gc_after_first_turn
+    _freeze_gc_after_first_turn = True
+
+
+def _freeze_gc_if_armed(run_task: asyncio.Task[None], ctx: TurnContext) -> None:
+    """Run the armed freeze once *run_task* has completed without error.
+
+    Called after the turn's terminal event is sent and its state torn down, so
+    the one-time collection (~25 ms) is off the turn's path and frees the
+    turn's cycles instead of pinning them. A harness that observes
+    ``ctx.cancelled`` and returns normally ended a cancelled turn, not a completed one.
+    """
+    global _freeze_gc_after_first_turn
+    if not _freeze_gc_after_first_turn or not run_task.done() or run_task.cancelled():
+        return
+    if ctx.cancelled.is_set():
+        return
+    if run_task.exception() is not None:
+        return
+    _freeze_gc_after_first_turn = False
+    gc.collect()
+    gc.freeze()
 
 
 @dataclass(frozen=True)
@@ -371,6 +457,7 @@ class TurnContext:
         e.g. ``"resp_abc123"``. Surfaced on the SSE
         ``response.created`` envelope so Omnigent can correlate
         replays / heartbeat-event-seq tracking.
+    :param session_id: Omnigent session validated by the API path, independent of telemetry.
     :param event_queue: The :class:`asyncio.Queue` the SSE
         streaming response reads from. ``ctx.emit`` puts
         events onto this queue; the streaming response
@@ -386,7 +473,9 @@ class TurnContext:
         response_id: str,
         event_queue: asyncio.Queue[HarnessStreamEvent | None],
         cancelled: asyncio.Event,
+        session_id: str | None = None,
     ) -> None:
+        self.session_id = session_id
         self.response_id = response_id
         self._event_queue = event_queue
         self.cancelled = cancelled
@@ -399,6 +488,11 @@ class TurnContext:
         # Future[ElicitationResult]. Populated by ``elicit``;
         # resolved by the ``approval`` /events handler.
         self._pending_elicitations: dict[str, asyncio.Future[ElicitationResult]] = {}
+        # Human-approval waits in flight (elicitation replies, policy
+        # verdicts). While > 0 heartbeats hold the idle window open so an
+        # unanswered approval isn't failed as a wedged turn; the absolute
+        # ceiling still applies.
+        self._pending_human_waits = 0
         # Layer 3 per-policy-evaluation state:
         # ``evaluation_id`` → Future[PolicyVerdictPayload].
         # Populated by ``evaluate_policy``; resolved by the
@@ -415,11 +509,17 @@ class TurnContext:
         # to populate the usage field on the response.completed SSE.
         # ``None`` when the inner executor does not report usage.
         self.provider_usage: dict[str, Any] | None = None
+        self.native_acceptance: NativeTurnAcceptance | None = None
         # Idle-watchdog reset hook. ``_guarded_run_turn`` sets this to
         # push the per-turn idle deadline forward on each real progress
         # event so a long-but-active turn isn't killed mid-turn.
         # ``None`` disables it (watchdog off, or outside a guarded run).
         self._reset_idle_watchdog: Callable[[], None] | None = None
+        # Idle-only keep-alive hook. Unlike ``_reset_idle_watchdog`` it
+        # never extends the absolute ceiling; used by heartbeats while a
+        # human wait is pending so the hard cap still bounds the turn.
+        self._hold_idle_watchdog: Callable[[], None] | None = None
+        self._has_progress = False
 
     def emit(self, event: HarnessStreamEvent) -> None:
         """
@@ -429,6 +529,9 @@ class TurnContext:
         streaming response is consuming. Producers leave
         ``sequence_number`` unset; the streaming wrapper
         assigns it monotonically.
+
+        Output and side-effectful activity permanently prevent turn replay.
+        Heartbeats, retry notices, and the pre-LLM policy handshake do not.
 
         :param event: A typed event from
             :data:`omnigent.server.schemas.ServerStreamEvent`,
@@ -440,9 +543,21 @@ class TurnContext:
         # watchdog deadline forward. Heartbeats are keep-alive, NOT
         # progress — letting them reset the deadline would defeat the
         # watchdog (a wedged turn's 15s heartbeats would keep it alive
-        # forever).
-        if self._reset_idle_watchdog is not None and not isinstance(event, HeartbeatEvent):
-            self._reset_idle_watchdog()
+        # forever). Exception: while a human approval (elicitation reply,
+        # policy verdict) is pending, the turn can legitimately emit nothing
+        # but heartbeats for as long as the human takes, so heartbeats hold
+        # the idle window open then — via the idle-only hook, so the
+        # absolute ceiling stays the hard cap even for an ignored approval.
+        if not isinstance(event, HeartbeatEvent):
+            if not isinstance(event, RetryEvent) and not (
+                isinstance(event, PolicyEvaluationRequestEvent)
+                and event.phase == "PHASE_LLM_REQUEST"
+            ):
+                self._has_progress = True
+            if self._reset_idle_watchdog is not None:
+                self._reset_idle_watchdog()
+        elif self._pending_human_waits > 0 and self._hold_idle_watchdog is not None:
+            self._hold_idle_watchdog()
         self._event_queue.put_nowait(event)
 
     async def dispatch_tool(self, call_id: str, name: str, arguments: str, agent: str) -> str:
@@ -524,6 +639,8 @@ class TurnContext:
         resolves the parked Future when upstream sends the reply.
         See §Elicitation in the design doc.
 
+        Always emits ``response.elicitation_resolved`` on exit; idempotent.
+
         :param elicitation_id: Unique correlation id for this
             elicitation, e.g. ``"elicit_abc123"``. Must appear
             in the URL of the upstream reply.
@@ -535,6 +652,7 @@ class TurnContext:
         """
         future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
         self._pending_elicitations[elicitation_id] = future
+        self._pending_human_waits += 1
         self.emit(
             ElicitationRequestEvent(
                 type="response.elicitation_request",
@@ -542,10 +660,21 @@ class TurnContext:
                 params=params,
             )
         )
+        result: ElicitationResult | None = None
         try:
-            return await future
+            result = await future
+            return result
         finally:
             self._pending_elicitations.pop(elicitation_id, None)
+            self._pending_human_waits -= 1
+            self.emit(
+                ElicitationResolvedEvent(
+                    type="response.elicitation_resolved",
+                    elicitation_id=elicitation_id,
+                    action=result.action if result is not None else None,
+                    reason="unanswered" if result is None else None,
+                )
+            )
 
     async def next_injection(self, timeout: float | None = None) -> CreateResponseRequest | None:
         """
@@ -570,7 +699,7 @@ class TurnContext:
             if timeout is None:
                 return await self._injection_queue.get()
             return await asyncio.wait_for(self._injection_queue.get(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return None
 
     def _complete_tool(self, call_id: str, output: str) -> bool:
@@ -632,6 +761,18 @@ class TurnContext:
         """
         future: asyncio.Future[PolicyVerdictPayload] = asyncio.get_running_loop().create_future()
         self._pending_policy_evaluations[evaluation_id] = future
+        human_gated = phase in _HUMAN_GATED_POLICY_PHASES
+        timeout_s = (
+            _POLICY_EVAL_TIMEOUT_S
+            if human_gated
+            else min(_POLICY_EVAL_TIMEOUT_S, _UNGATED_POLICY_EVAL_TIMEOUT_S)
+        )
+        # Unlike elicit's unbounded park, this wait is already bounded by
+        # the wait_for below; the counter only holds the idle window open,
+        # and only for phases that can actually wait on a human.
+        if human_gated:
+            self._pending_human_waits += 1
+        _logger.info("Policy evaluation %s requested (phase=%s)", evaluation_id, phase)
         self.emit(
             PolicyEvaluationRequestEvent(
                 type="policy_evaluation.requested",
@@ -641,8 +782,10 @@ class TurnContext:
             )
         )
         try:
-            return await asyncio.wait_for(future, timeout=_POLICY_EVAL_TIMEOUT_S)
-        except asyncio.TimeoutError:
+            verdict = await asyncio.wait_for(future, timeout=timeout_s)
+            _logger.info("Policy evaluation %s resolved: %s", evaluation_id, verdict.action)
+            return verdict
+        except TimeoutError:
             # Phase-aware default: advisory LLM phases and TOOL_RESULT (the
             # tool already ran) fail OPEN so a missing verdict never hangs the
             # turn, but TOOL_CALL is the authoritative gate for
@@ -652,7 +795,7 @@ class TurnContext:
             _logger.warning(
                 "Policy evaluation %s timed out after %ds; defaulting to %s",
                 evaluation_id,
-                _POLICY_EVAL_TIMEOUT_S,
+                timeout_s,
                 _action,
             )
             return PolicyVerdictPayload(
@@ -665,6 +808,8 @@ class TurnContext:
             )
         finally:
             self._pending_policy_evaluations.pop(evaluation_id, None)
+            if human_gated:
+                self._pending_human_waits -= 1
 
     def _complete_policy_evaluation(
         self, evaluation_id: str, verdict: PolicyVerdictPayload
@@ -712,6 +857,48 @@ class TurnContext:
                 policy_future.cancel()
 
 
+# Long enough for a harness's reason, short enough for one row of the /mcp panel.
+_LIVE_MCP_DETAIL_MAX_CHARS = 300
+
+
+def _live_mcp_body(statuses: list[LiveMcpServerStatus] | None) -> dict[str, Any]:
+    """The wire body for a harness's MCP connections; ``None`` means none are running."""
+    return {
+        "running": statuses is not None,
+        "servers": [
+            {
+                key: value
+                for key, value in (
+                    ("name", entry.name),
+                    ("status", entry.status),
+                    ("error", entry.error),
+                    ("scope", entry.scope),
+                )
+                if value is not None
+            }
+            for entry in statuses or []
+        ],
+    }
+
+
+async def _live_mcp_server_name(request: Request) -> str | None:
+    """The non-empty ``name`` string in a JSON request body, else ``None``."""
+    try:
+        body = await request.json()
+    except ValueError:
+        return None
+    name = body.get("name") if isinstance(body, dict) else None
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def _live_mcp_detail(exc: BaseException) -> str:
+    return str(exc).strip()[:_LIVE_MCP_DETAIL_MAX_CHARS]
+
+
+def _live_mcp_failure(status_code: int, error: str) -> JSONResponse:
+    return JSONResponse({"error": error}, status_code=status_code)
+
+
 class HarnessApp:
     """
     Base class for harness wraps. Subclasses implement
@@ -723,12 +910,9 @@ class HarnessApp:
     .. code-block:: python
 
         class MyHarnessApp(HarnessApp):
-            async def run_turn(
-                self, request: CreateResponseRequest, ctx: TurnContext
-            ) -> None:
-                ctx.emit(OutputTextDeltaEvent(
-                    type="response.output_text.delta", delta="hi"
-                ))
+            async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
+                ctx.emit(OutputTextDeltaEvent(type="response.output_text.delta", delta="hi"))
+
 
         def create_app() -> FastAPI:
             return MyHarnessApp().build()
@@ -791,6 +975,28 @@ class HarnessApp:
         The base implementation is a no-op.
         """
 
+    def supports_live_mcp_control(self) -> bool:
+        """Whether this harness reports and reconnects its own MCP connections."""
+        return False
+
+    async def live_mcp_statuses(self) -> list[LiveMcpServerStatus] | None:
+        """The harness's MCP connections, or ``None`` while it has none running.
+
+        Only called when :meth:`supports_live_mcp_control` is true.
+        """
+        raise NotImplementedError
+
+    async def reconnect_live_mcp_server(self, name: str) -> None:
+        """Reconnect one of the harness's MCP servers.
+
+        Only called when :meth:`supports_live_mcp_control` is true.
+
+        :raises LiveMcpHarnessNotRunning: The harness has no MCP connections running.
+        :raises LiveMcpServerUnknown: The harness reports no server named *name*.
+        :raises LiveMcpReconnectRefused: The harness tried and gave its reason.
+        """
+        raise NotImplementedError
+
     async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
         """
         Per-harness turn execution.
@@ -842,6 +1048,16 @@ class HarnessApp:
         """
         from omnigent.server.schemas import ErrorDetail
 
+        # P2.11: a turn-context desync (the inner generation outlived its turn)
+        # carries the stable ``runner_turn_context_desync`` code. Surface it
+        # verbatim — it is intentionally absent from AP's retryable-harness-
+        # error allowlist, so the L2 classifier treats it as terminal instead
+        # of retry-looping into the same wedge. Keyed off the exception's
+        # ``code`` attribute so a harness-side raise (vs. the class name) maps
+        # consistently.
+        if getattr(exception, "code", None) == _TURN_CONTEXT_DESYNC_CODE:
+            return ErrorDetail(code=_TURN_CONTEXT_DESYNC_CODE, message=str(exception))
+
         return ErrorDetail(code=type(exception).__name__, message=str(exception))
 
     def build(self) -> FastAPI:
@@ -867,6 +1083,12 @@ class HarnessApp:
             be served by ``omnigent.runtime.harnesses._runner``.
         """
         app = FastAPI(title="omnigent-harness", lifespan=self._lifespan)
+        # Instrument the harness ASGI app so HTTP calls from the runner
+        # (over the per-conversation Unix socket) continue the caller's
+        # trace rather than rooting a fresh one.
+        from omnigent.runtime import telemetry
+
+        telemetry.instrument_fastapi_app(app)
         # FastAPI / Starlette types add_exception_handler narrowly
         # (Callable[[Request, Exception], ...]) — the OmnigentError
         # subclass annotation is what we actually want at runtime, but
@@ -1001,7 +1223,84 @@ class HarnessApp:
             # heterogeneous return type.
             response_model=None,
         )
+        router.add_api_route(
+            "/sessions/{conversation_id}/mcp-status",
+            self._get_live_mcp_status,
+            methods=["GET"],
+            response_model=None,
+        )
+        router.add_api_route(
+            "/sessions/{conversation_id}/mcp-reconnect",
+            self._post_live_mcp_reconnect,
+            methods=["POST"],
+            response_model=None,
+        )
         return router
+
+    def _live_mcp_request_error(self, request: Request, conversation_id: str) -> Response | None:
+        """Authorize a live-MCP request; refuse one this harness cannot answer."""
+        denied = self._check_auth(request)
+        if denied is not None:
+            return denied
+        self._check_conversation_id(request, conversation_id)
+        if not self.supports_live_mcp_control():
+            return JSONResponse(
+                {"error": "unsupported", "detail": "This harness does not report MCP status."},
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        return None
+
+    async def _get_live_mcp_status(self, conversation_id: str, request: Request) -> Response:
+        """Handle ``GET /v1/sessions/{conversation_id}/mcp-status``."""
+        refused = self._live_mcp_request_error(request, conversation_id)
+        if refused is not None:
+            return refused
+        try:
+            statuses = await self.live_mcp_statuses()
+        except TimeoutError:
+            return _live_mcp_failure(status.HTTP_504_GATEWAY_TIMEOUT, "mcp_status_timeout")
+        except Exception:
+            _logger.warning("Reading live MCP status failed", exc_info=True)
+            return _live_mcp_failure(status.HTTP_502_BAD_GATEWAY, "mcp_status_failed")
+        return JSONResponse(_live_mcp_body(statuses))
+
+    async def _post_live_mcp_reconnect(self, conversation_id: str, request: Request) -> Response:
+        """Handle ``POST /v1/sessions/{conversation_id}/mcp-reconnect`` with ``{"name": ...}``.
+
+        Answers with the connections as they stand after the reconnect.
+        """
+        refused = self._live_mcp_request_error(request, conversation_id)
+        if refused is not None:
+            return refused
+        server_name = await _live_mcp_server_name(request)
+        if server_name is None:
+            return _live_mcp_failure(status.HTTP_400_BAD_REQUEST, "invalid_request")
+        reconnect_error: str | None = None
+        try:
+            await self.reconnect_live_mcp_server(server_name)
+        except LiveMcpHarnessNotRunning:
+            return _live_mcp_failure(status.HTTP_409_CONFLICT, "harness_not_running")
+        except LiveMcpServerUnknown:
+            return _live_mcp_failure(status.HTTP_404_NOT_FOUND, "mcp_server_unknown")
+        except TimeoutError:
+            return _live_mcp_failure(status.HTTP_504_GATEWAY_TIMEOUT, "mcp_reconnect_timeout")
+        except LiveMcpReconnectRefused as exc:
+            _logger.info("The harness refused to reconnect MCP server %r: %s", server_name, exc)
+            reconnect_error = _live_mcp_detail(exc) or "Reconnect failed."
+        except Exception:
+            # Other failures can carry internal detail, so only the log gets it.
+            _logger.warning("Reconnecting MCP server %r failed", server_name, exc_info=True)
+            return _live_mcp_failure(status.HTTP_502_BAD_GATEWAY, "mcp_reconnect_failed")
+        body: dict[str, Any]
+        try:
+            body = _live_mcp_body(await self.live_mcp_statuses())
+        except Exception:
+            _logger.warning("Reading live MCP status after reconnect failed", exc_info=True)
+            # The harness is still running; only its status could not be read.
+            body = {"running": True, "servers": [], "status_unavailable": True}
+        if reconnect_error is not None:
+            body["reconnect_error"] = reconnect_error
+        return JSONResponse(body)
 
     def _check_conversation_id(self, request: Request, conversation_id: str) -> None:
         """
@@ -1100,7 +1399,9 @@ class HarnessApp:
             return denied
         self._check_conversation_id(request, conversation_id)
         if isinstance(body, MessageEvent):
-            return await self._start_or_inject_turn(body.to_create_request())
+            return await self._start_or_inject_turn(
+                body.to_create_request(), session_id=conversation_id
+            )
         if isinstance(body, InterruptEvent):
             return await self._handle_interrupt_event()
         if isinstance(body, ToolResultEvent):
@@ -1186,10 +1487,17 @@ class HarnessApp:
         for ctx in self._in_flight.values():
             if ctx._complete_policy_evaluation(body.evaluation_id, verdict):
                 break
+        else:
+            # A dropped verdict leaves its turn parked until the eval timeout.
+            _logger.warning(
+                "Policy verdict %s matched no pending evaluation (%d in-flight turns)",
+                body.evaluation_id,
+                len(self._in_flight),
+            )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     async def _start_or_inject_turn(
-        self, request: CreateResponseRequest
+        self, request: CreateResponseRequest, *, session_id: str | None = None
     ) -> StreamingResponse | Response:
         """
         Start a new turn or inject into the in-flight one.
@@ -1200,8 +1508,11 @@ class HarnessApp:
         1. ``previous_response_id`` matches an in-flight turn →
            in-band injection: enqueue the request body on that
            turn's injection queue, return 204.
-        2. Scaffold is shutting down → refuse with 503.
-        3. Otherwise → start a new turn: allocate ``response_id``,
+        2. A runner steer (``injection_id`` set) with no live turn to
+           inject into → refuse with 409; the runner replays it as its
+           continuation turn.
+        3. Scaffold is shutting down → refuse with 503.
+        4. Otherwise → start a new turn: allocate ``response_id``,
            build a :class:`TurnContext`, register it in
            ``_in_flight``, and return a streaming SSE response
            that runs ``run_turn`` to completion.
@@ -1210,7 +1521,8 @@ class HarnessApp:
         :returns: Either a :class:`StreamingResponse` for the new
             turn or a 204 :class:`Response` for an in-band
             injection.
-        :raises OmnigentError: 503 on shutdown.
+        :raises OmnigentError: 409 for a steer with no live turn; 503 on
+            shutdown.
         """
         if (
             request.previous_response_id is not None
@@ -1235,10 +1547,26 @@ class HarnessApp:
                 self._active_turn_ctx._push_injection(request)
                 return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+            if request.injection_id is not None:
+                # The steered turn already ended or was interrupted. The runner
+                # keeps the message buffered for its continuation turn, so a turn
+                # started here would run unseen and make that continuation a 204.
+                raise OmnigentError(
+                    "no active turn to inject into",
+                    code=ErrorCode.CONFLICT,
+                )
+
             if self._shutting_down.is_set():
                 raise OmnigentError(
                     "harness is shutting down; refusing new turn",
                     code=ErrorCode.CONFLICT,
+                )
+
+            model = request.model
+            if model is None:
+                raise OmnigentError(
+                    "model is required when starting a new turn",
+                    code=ErrorCode.INVALID_INPUT,
                 )
 
             response_id = f"resp_{uuid.uuid4().hex[:24]}"
@@ -1248,17 +1576,18 @@ class HarnessApp:
                 response_id=response_id,
                 event_queue=event_queue,
                 cancelled=cancelled,
+                session_id=session_id,
             )
             self._in_flight[response_id] = ctx
             self._active_turn_ctx = ctx
 
         return StreamingResponse(
-            self._stream_turn(request, ctx),
+            self._stream_turn(request, ctx, model),
             media_type="text/event-stream",
         )
 
     async def _stream_turn(
-        self, request: CreateResponseRequest, ctx: TurnContext
+        self, request: CreateResponseRequest, ctx: TurnContext, model: str
     ) -> AsyncIterator[bytes]:
         """
         Drive ``run_turn`` and yield SSE-formatted events.
@@ -1281,31 +1610,33 @@ class HarnessApp:
             HTTP response.
         """
         sequence = 0
-        for initial_event in self._initial_envelope_events(
-            ctx, model=request.model, start_seq=sequence
-        ):
-            yield _format_sse_event(initial_event)
-            sequence += 1
-
-        run_task = asyncio.create_task(
-            self._guarded_run_turn(request, ctx),
-            name=f"harness-run-turn:{ctx.response_id}",
-        )
-        heartbeat_task = asyncio.create_task(
-            self._heartbeat_loop(ctx),
-            name=f"harness-heartbeat:{ctx.response_id}",
-        )
-        # Track the sequence_number of the last non-heartbeat
-        # event emitted on this stream so we can stamp the
-        # heartbeat's ``last_event_seq`` field at yield time.
-        # Per the contract (§Heartbeats), heartbeats carry the
-        # *previous* user-visible event's sequence number so
-        # consumers can detect dropped events. ``None`` until
-        # the first non-heartbeat event lands; the initial
-        # response.created / response.in_progress envelope
-        # events count, so this populates immediately.
-        last_event_seq: int | None = sequence - 1 if sequence > 0 else None
+        run_task: asyncio.Task[None] | None = None
+        heartbeat_task: asyncio.Task[None] | None = None
         try:
+            for initial_event in self._initial_envelope_events(
+                ctx, model=model, start_seq=sequence
+            ):
+                yield _format_sse_event(initial_event)
+                sequence += 1
+
+            run_task = asyncio.create_task(
+                self._guarded_run_turn(request, ctx),
+                name=f"harness-run-turn:{ctx.response_id}",
+            )
+            heartbeat_task = asyncio.create_task(
+                self._heartbeat_loop(ctx),
+                name=f"harness-heartbeat:{ctx.response_id}",
+            )
+            # Track the sequence_number of the last non-heartbeat
+            # event emitted on this stream so we can stamp the
+            # heartbeat's ``last_event_seq`` field at yield time.
+            # Per the contract (§Heartbeats), heartbeats carry the
+            # *previous* user-visible event's sequence number so
+            # consumers can detect dropped events. ``None`` until
+            # the first non-heartbeat event lands; the initial
+            # response.created / response.in_progress envelope
+            # events count, so this populates immediately.
+            last_event_seq: int | None = sequence - 1 if sequence > 0 else None
             while True:
                 event = await ctx._event_queue.get()
                 if event is None:
@@ -1327,7 +1658,7 @@ class HarnessApp:
                 sequence += 1
                 yield _format_sse_event(event)
             terminal = await self._build_terminal_event(
-                ctx, model=request.model, run_task=run_task, sequence=sequence
+                ctx, model=model, run_task=run_task, sequence=sequence
             )
             # Clear before yielding the terminal event so the next
             # request (continuation turn) sees _active_turn_ctx as
@@ -1339,6 +1670,8 @@ class HarnessApp:
             yield _format_sse_event(terminal)
         finally:
             await self._teardown_turn(ctx, run_task, heartbeat_task)
+            if run_task is not None:
+                _freeze_gc_if_armed(run_task, ctx)
 
     def _initial_envelope_events(
         self, ctx: TurnContext, model: str, start_seq: int
@@ -1387,8 +1720,8 @@ class HarnessApp:
     async def _teardown_turn(
         self,
         ctx: TurnContext,
-        run_task: asyncio.Task[None],
-        heartbeat_task: asyncio.Task[None],
+        run_task: asyncio.Task[None] | None,
+        heartbeat_task: asyncio.Task[None] | None,
     ) -> None:
         """
         Cancel the heartbeat + (defensively) the run task, then
@@ -1400,16 +1733,15 @@ class HarnessApp:
 
         :param ctx: The per-turn context (used for the response_id
             registry key).
-        :param run_task: The completed (or to-be-cancelled)
-            run_turn task.
-        :param heartbeat_task: The heartbeat emitter task; always
-            still running at this point (it loops forever) and
-            needs explicit cancellation.
+        :param run_task: The completed (or to-be-cancelled) run_turn task,
+            or ``None`` if the stream closed during its initial envelope.
+        :param heartbeat_task: The heartbeat emitter task, if started.
         """
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
-        if not run_task.done():
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
+        if run_task is not None and not run_task.done():
             # Defensive: run_turn might still be parked on a
             # Future the cleanup didn't release. Cancel here as a
             # last resort so the task doesn't leak.
@@ -1443,13 +1775,19 @@ class HarnessApp:
           calls) is never killed — only one that emits nothing for the
           whole window. This replaces the prior fixed *cumulative* cap,
           which guillotined long-but-healthy turns mid-stream.
-        - ABSOLUTE (:data:`_TURN_ABSOLUTE_TIMEOUT_S`): a hard ceiling on
-          total duration, never rescheduled. Backstops the idle watchdog
-          against a runaway-but-active loop the idle one never sees as
-          stuck.
+        - ABSOLUTE (:data:`_TURN_ABSOLUTE_TIMEOUT_S`): a ceiling on total
+          duration that real progress extends: each non-heartbeat emit
+          pushes the deadline to at least one idle window past now, so an
+          actively-progressing turn is never killed merely for running
+          long. A turn that outlives the ceiling and then stalls dies via
+          the idle watchdog; only with the idle watchdog disabled does
+          this act as a strict wall-clock cap.
 
-        Either expiry surfaces a wedged/runaway ``run_turn`` as
-        ``response.failed``.
+        Retry a wedged invocation or confirmed transport loss only before
+        progress and after the subclass confirms executor cleanup.
+        Replaying the original request after progress would duplicate output
+        and tool effects. Recovery is bounded by the retry count and the
+        remaining absolute budget; it never extends that budget.
 
         :param request: Forwarded to ``run_turn``.
         :param ctx: Forwarded to ``run_turn``.
@@ -1457,37 +1795,147 @@ class HarnessApp:
         idle_timeout = _TURN_IDLE_TIMEOUT_S
         absolute_timeout = _TURN_ABSOLUTE_TIMEOUT_S
         # ``asyncio.timeout(None)`` is a no-op, so ``<= 0`` disables each.
-        idle_wd = asyncio.timeout(idle_timeout if idle_timeout > 0 else None)
         absolute_wd = asyncio.timeout(absolute_timeout if absolute_timeout > 0 else None)
-        if idle_timeout > 0:
-            loop = asyncio.get_running_loop()
-
-            def _reset() -> None:
-                # Push ONLY the idle deadline ``idle_timeout`` s past now
-                # (the absolute ceiling is never rescheduled). Called from
-                # ``ctx.emit`` during ``run_turn`` (inside the active
-                # context), so the reschedule is always valid.
-                idle_wd.reschedule(loop.time() + idle_timeout)
-
-            ctx._reset_idle_watchdog = _reset
+        attempts = 1 + max(0, _WEDGED_TURN_RECOVERY_RETRIES)
+        idle_wd: asyncio.Timeout | None = None
+        attempt = 0
+        loop = asyncio.get_running_loop()
         try:
-            # Absolute outer, idle inner: ``.expired()`` on each tells which
+            # Absolute outer (spans every recovery attempt), idle inner
+            # (fresh per attempt): ``.expired()`` on each tells which
             # ceiling tripped so the error message is accurate.
-            async with absolute_wd, idle_wd:
-                await self.run_turn(request, ctx)
+            async with absolute_wd:
+                for attempt in range(attempts):
+                    idle_wd = asyncio.timeout(idle_timeout if idle_timeout > 0 else None)
+                    if idle_timeout > 0:
+
+                        def _reset(idle_wd: asyncio.Timeout = idle_wd) -> None:
+                            # Push the idle deadline ``idle_timeout`` s past
+                            # now. Called from ``ctx.emit`` during
+                            # ``run_turn`` (inside the active context).
+                            # ``expired()`` guards a late emit racing a
+                            # just-fired timeout: rescheduling an
+                            # expiring/expired ``asyncio.Timeout`` raises
+                            # RuntimeError out of ``emit``.
+                            now = loop.time()
+                            if not idle_wd.expired():
+                                idle_wd.reschedule(now + idle_timeout)
+                            # Real progress also extends the absolute ceiling
+                            # to at least one idle window past now, so an
+                            # actively-emitting turn is never guillotined
+                            # mid-work for total duration alone. A turn that
+                            # outlives the original ceiling and then stalls
+                            # is failed by the idle watchdog one window later.
+                            absolute_deadline = absolute_wd.when()
+                            if (
+                                not absolute_wd.expired()
+                                and absolute_deadline is not None
+                                and absolute_deadline < now + idle_timeout
+                            ):
+                                absolute_wd.reschedule(now + idle_timeout)
+
+                        def _hold_idle(idle_wd: asyncio.Timeout = idle_wd) -> None:
+                            # Keep-alive during a pending human wait: push
+                            # ONLY the idle deadline, never the absolute
+                            # ceiling — an approval that is never answered
+                            # must still terminate at the hard cap.
+                            if not idle_wd.expired():
+                                idle_wd.reschedule(loop.time() + idle_timeout)
+
+                        ctx._reset_idle_watchdog = _reset
+                        ctx._hold_idle_watchdog = _hold_idle
+                    try:
+                        async with idle_wd:
+                            await self.run_turn(request, ctx)
+                        return
+                    except (TimeoutError, HarnessTransportClosedError) as exc:
+                        transport_closed = isinstance(exc, HarnessTransportClosedError)
+                        if transport_closed and not exc.replay_safe:
+                            raise
+                        if not transport_closed and not idle_wd.expired():
+                            # An inner ``run_turn`` TimeoutError (not the
+                            # watchdog); pass it through unchanged.
+                            raise
+                        # No retry when the absolute ceiling leaves less
+                        # than one idle window: the retry could not even
+                        # wedge again before the hard cap kills it, so a
+                        # post-ceiling stall keeps dying promptly via the
+                        # idle error instead of bouncing into the cap.
+                        absolute_deadline = absolute_wd.when()
+                        out_of_absolute_budget = absolute_wd.expired() or (
+                            absolute_deadline is not None
+                            and absolute_deadline - loop.time() < idle_timeout
+                        )
+                        last_attempt = attempt + 1 >= attempts
+                        if (
+                            last_attempt
+                            or out_of_absolute_budget
+                            or ctx.cancelled.is_set()
+                            or ctx._has_progress
+                        ):
+                            if transport_closed:
+                                raise
+                            raise self._idle_watchdog_error(ctx, idle_timeout, attempt) from exc
+                        # Cleanup and retry notices must not extend the absolute ceiling.
+                        ctx._reset_idle_watchdog = None
+                        ctx._hold_idle_watchdog = None
+                        cleanup_complete = await self._prepare_turn_retry()
+                        absolute_deadline = absolute_wd.when()
+                        if (
+                            not cleanup_complete
+                            or ctx.cancelled.is_set()
+                            or ctx._has_progress
+                            or absolute_wd.expired()
+                            or (
+                                absolute_deadline is not None
+                                and absolute_deadline - loop.time() < idle_timeout
+                            )
+                        ):
+                            if transport_closed:
+                                raise
+                            raise self._idle_watchdog_error(ctx, idle_timeout, attempt) from exc
+                        if transport_closed:
+                            retry_message = (
+                                f"native harness transport closed before progress ({exc}); "
+                                "the stopped invocation is being retried"
+                            )
+                        else:
+                            retry_message = (
+                                f"turn made no progress for {idle_timeout:.0f}s "
+                                "(likely a wedged LLM or tool call); the wedged call "
+                                "was abandoned and the turn is being retried"
+                            )
+                        _logger.warning(
+                            "%s for %s (attempt %d/%d)",
+                            retry_message,
+                            ctx.response_id,
+                            attempt + 2,
+                            attempts,
+                        )
+                        ctx.emit(
+                            RetryEvent(
+                                type="response.retry",
+                                source="llm",
+                                attempt=attempt + 2,
+                                max_attempts=attempts,
+                                delay_seconds=0.0,
+                                error=RetryErrorDetail(
+                                    code="connection_error" if transport_closed else "timeout",
+                                    message=retry_message,
+                                ),
+                            )
+                        )
+                    finally:
+                        # Detach the hooks before this attempt's timeout
+                        # context unwinds so a stray late ``emit`` can't
+                        # reschedule a finished timeout.
+                        ctx._reset_idle_watchdog = None
+                        ctx._hold_idle_watchdog = None
         except TimeoutError as exc:
-            if idle_wd.expired():
-                _logger.warning(
-                    "run_turn for %s made no progress for %.0fs (idle turn watchdog); "
-                    "marking the turn failed",
-                    ctx.response_id,
-                    idle_timeout,
-                )
-                raise RuntimeError(
-                    f"turn exceeded the {idle_timeout:.0f}s harness idle watchdog "
-                    f"(run_turn emitted no events for {idle_timeout:.0f}s; "
-                    f"likely a wedged LLM or tool call)"
-                ) from exc
+            # Prefer the idle cause when both timers fire or cleanup reaches
+            # the absolute ceiling after an idle expiry.
+            if idle_wd is not None and idle_wd.expired():
+                raise self._idle_watchdog_error(ctx, idle_timeout, attempt) from exc
             if absolute_wd.expired():
                 _logger.warning(
                     "run_turn for %s exceeded the %.0fs absolute turn ceiling; "
@@ -1497,7 +1945,7 @@ class HarnessApp:
                 )
                 raise RuntimeError(
                     f"turn exceeded the {absolute_timeout:.0f}s harness absolute watchdog "
-                    f"(total turn duration cap; the turn kept emitting but never finished)"
+                    f"(total turn duration cap)"
                 ) from exc
             # Neither ceiling tripped — an inner ``run_turn`` TimeoutError;
             # pass it through unchanged.
@@ -1509,12 +1957,67 @@ class HarnessApp:
             # ``response.cancelled`` event.
             raise
         finally:
-            # Detach the reset hook before the timeout context unwinds so
-            # a stray late ``emit`` can't reschedule a finished timeout.
-            ctx._reset_idle_watchdog = None
             # Sentinel that tells ``_stream_turn`` to stop reading
             # the queue and emit the terminal event.
             ctx._event_queue.put_nowait(None)
+
+    async def _prepare_turn_retry(self) -> bool:
+        """Confirm abandoned work is stopped before replaying a no-progress turn.
+
+        Subclasses with detached cleanup must await it here and return False
+        if teardown could not be confirmed. Otherwise cancellation of run_turn
+        must have stopped all work belonging to that invocation.
+        """
+        return True
+
+    def _idle_watchdog_error(
+        self, ctx: TurnContext, idle_timeout: float, attempt: int
+    ) -> RuntimeError:
+        """
+        Build the terminal error for an idle-watchdog expiry.
+
+        :param ctx: The per-turn context (used for logging).
+        :param idle_timeout: The idle window that expired, in seconds.
+        :param attempt: 0-based index of the attempt that wedged, so the
+            message can say recovery was already tried.
+        :returns: The ``RuntimeError`` to surface as ``response.failed``.
+        """
+        _logger.warning(
+            "run_turn for %s made no progress for %.0fs (idle turn watchdog); "
+            "marking the turn failed",
+            ctx.response_id,
+            idle_timeout,
+        )
+        # A native forwarder that can't reach the server (e.g.
+        # ``No route to host``) starves the turn of progress events, so
+        # the idle watchdog — not the connectivity error — is what fails
+        # the turn. If such a POST failure was recorded recently, attach
+        # it so the user sees the real cause rather than a generic
+        # "wedged LLM" reason. The window is one idle window per wedged
+        # attempt plus one of slack: the failure that began the stall is
+        # already ~idle_timeout × attempts old when the final watchdog
+        # fires (each recovery retry consumed another window), so a
+        # window equal to the stall would race past it; the extra window
+        # captures it while still ignoring a long-resolved earlier blip.
+        forwarder_failure = native_forwarder_health.recent_post_failure(
+            idle_timeout * (attempt + 2)
+        )
+        cause = (
+            f"likely a wedged LLM or tool call; "
+            f"recent forwarder POST failure ({forwarder_failure})"
+            if forwarder_failure is not None
+            else "likely a wedged LLM or tool call"
+        )
+        retried = (
+            f"; {attempt} recovery retr{'y was' if attempt == 1 else 'ies were'} "
+            f"attempted and also wedged"
+            if attempt > 0
+            else ""
+        )
+        return RuntimeError(
+            f"turn exceeded the {idle_timeout:.0f}s harness idle watchdog "
+            f"(run_turn emitted no events for {idle_timeout:.0f}s; {cause}{retried})"
+        )
 
     async def _heartbeat_loop(self, ctx: TurnContext) -> None:
         """
@@ -1622,12 +2125,18 @@ class HarnessApp:
         )
         terminal: ServerStreamEvent
         if status_value == "completed":
-            terminal = CompletedEvent(
-                type="response.completed", response=response, sequence_number=sequence
+            terminal = _HarnessCompletedEvent(
+                type="response.completed",
+                response=response,
+                sequence_number=sequence,
+                native_acceptance=ctx.native_acceptance,
             )
         elif status_value == "failed":
             terminal = FailedEvent(
-                type="response.failed", response=response, sequence_number=sequence
+                type="response.failed",
+                source="harness",
+                response=response,
+                sequence_number=sequence,
             )
         else:
             from omnigent.server.schemas import CancelledEvent
@@ -1698,7 +2207,7 @@ def _utc_now_iso() -> str:
     """
     import datetime
 
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # Note: ``HarnessApp._build_error_detail`` is the canonical

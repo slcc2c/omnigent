@@ -2,7 +2,8 @@
 
 Covers the user journey of creating a custom agent from the agent picker
 dropdown, configuring it (name, description, MCP tools), and submitting the
-form to create a session with the bundled agent.
+form to create a session with the bundled agent. Form and target-state variants
+are covered in ``web/src/shell/NewChatDialog.test.tsx``.
 
 Uses the same route-stubbing approach as ``test_start_session.py``: the
 server's ``/v1/hosts``, ``/v1/agents``, and ``POST /v1/sessions`` are faked
@@ -12,46 +13,21 @@ capture the multipart request body for assertion.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
-import threading
-from collections.abc import Coroutine
 from typing import Any
 
 from playwright.async_api import Route, async_playwright, expect
+
+from tests._helpers.async_thread import run_in_fresh_loop as _run_in_fresh_loop
+from tests._helpers.picker_routes import OWN_AGENTS
+from tests._helpers.polling import poll_until_async
+from tests.e2e_ui.start_session.helpers import stub_empty_host_picker_data
 
 # Stubbed host the composer auto-selects.
 _HOST_ID = "host_e2e"
 # Bare create endpoint — intercepts POST but lets GET through.
 _SESSIONS_RE = re.compile(r"/v1/sessions(\?.*)?$")
-
-
-def _run_in_fresh_loop(coro: Coroutine[Any, Any, None]) -> None:
-    """Run *coro* in a dedicated thread with its own event loop."""
-    captured: dict[str, Exception] = {}
-
-    def _worker() -> None:
-        try:
-            asyncio.run(coro)
-        except Exception as exc:
-            captured["error"] = exc
-
-    thread = threading.Thread(target=_worker)
-    thread.start()
-    thread.join()
-    if "error" in captured:
-        raise captured["error"]
-
-
-async def _wait_until(predicate, *, timeout_s: float = 15.0) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    while loop.time() < deadline:
-        if predicate():
-            return
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"condition not met within {timeout_s:.0f}s")
 
 
 def _agents_body() -> str:
@@ -126,10 +102,29 @@ async def _register_routes(
         else:
             await route.continue_()
 
+    async def handle_agent_scan(route: Route) -> None:
+        # Neutralize agent discovery so only the stubbed Claude agent feeds the
+        # picker. On the shared e2e_ui server, sessions other tests left behind
+        # would otherwise leak in as discovered custom agents — flipping the
+        # picker's custom-agent "Other..." group on and folding "Create custom agent"
+        # into a submenu, so the top-level create row this test clicks is absent.
+        await route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"data": []}),
+        )
+
     await page.route("**/v1/hosts", handle_hosts)
+    await stub_empty_host_picker_data(page, _HOST_ID)
     await page.route("**/v1/agents", handle_agents)
     await page.route("**/v1/sessions/*/events", handle_events)
     await page.route(_SESSIONS_RE, handle_sessions)
+    # Registered after the broad sessions glob so it wins the visibility=mine discovery
+    # scan; the bare conversation-list GET still falls through to handle_sessions.
+    await page.route(
+        re.compile(r"/v1/sessions\?(?!.*pinned=).*visibility=mine"), handle_agent_scan
+    )
+    await page.route(OWN_AGENTS, lambda route: route.fulfill(json={"data": []}))
 
 
 async def _seed_workspace(page) -> None:
@@ -142,53 +137,19 @@ async def _seed_workspace(page) -> None:
     )
 
 
+async def _open_create_agent(page) -> None:
+    """Open the agent picker and click "Create custom agent".
+
+    With no custom agents registered, the create action is a top-level row in
+    the picker (it only folds into an "Other..." submenu once custom agents
+    exist), so open the dropdown and click the create item directly.
+    """
+    await page.get_by_test_id("new-chat-landing-agent-select").click()
+    await page.get_by_test_id("new-chat-landing-custom-agents").click()
+    await page.get_by_test_id("new-chat-landing-create-agent").click()
+
+
 # ── Tests ──────────────────────────────────────────────────────────
-
-
-def test_create_agent_dialog_opens_from_dropdown(
-    seeded_session: tuple[str, str],
-) -> None:
-    """The agent dropdown shows a "Create custom agent" item that opens the dialog."""
-    base_url, session_id = seeded_session
-    _run_in_fresh_loop(_drive_dialog_opens(base_url, session_id))
-
-
-async def _drive_dialog_opens(base_url: str, session_id: str) -> None:
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        page = await browser.new_page()
-        try:
-            create_requests: list[dict[str, Any]] = []
-            await _register_routes(
-                page, created_session_id=session_id, create_requests=create_requests
-            )
-            await _seed_workspace(page)
-
-            await page.goto(f"{base_url}/")
-            await page.get_by_test_id("new-chat-landing-input").wait_for(
-                state="visible", timeout=30_000
-            )
-
-            # Open the agent dropdown.
-            await page.get_by_test_id("new-chat-landing-agent-select").click()
-
-            # "Create custom agent" item should be visible.
-            create_item = page.get_by_test_id("new-chat-landing-create-agent")
-            await expect(create_item).to_be_visible()
-
-            # Click it — dialog should open.
-            await create_item.click()
-            dialog = page.get_by_test_id("create-agent-dialog")
-            await expect(dialog).to_be_visible(timeout=5_000)
-
-            # Verify form fields are present.
-            await expect(page.get_by_test_id("create-agent-name")).to_be_visible()
-            await expect(page.get_by_test_id("create-agent-description")).to_be_visible()
-            await expect(page.get_by_test_id("create-agent-harness")).to_be_visible()
-            await expect(page.get_by_test_id("create-agent-instructions")).to_be_visible()
-            await expect(page.get_by_test_id("create-agent-add-mcp")).to_be_visible()
-        finally:
-            await browser.close()
 
 
 def test_create_agent_submits_multipart_bundle(
@@ -216,8 +177,7 @@ async def _drive_create_and_submit(base_url: str, session_id: str) -> None:
             )
 
             # Open dropdown → Create custom agent.
-            await page.get_by_test_id("new-chat-landing-agent-select").click()
-            await page.get_by_test_id("new-chat-landing-create-agent").click()
+            await _open_create_agent(page)
 
             dialog = page.get_by_test_id("create-agent-dialog")
             await expect(dialog).to_be_visible(timeout=5_000)
@@ -246,7 +206,7 @@ async def _drive_create_and_submit(base_url: str, session_id: str) -> None:
             await page.get_by_test_id("new-chat-landing-submit").click()
 
             # The create POST should have been a multipart request (the bundle).
-            await _wait_until(lambda: len(create_requests) == 1)
+            await poll_until_async(lambda: len(create_requests) == 1)
             assert create_requests[0].get("__multipart__") is True, (
                 f"Expected multipart POST, got: {create_requests[0]}"
             )
@@ -279,8 +239,7 @@ async def _drive_mcp_server(base_url: str, session_id: str) -> None:
             )
 
             # Open dropdown → Create custom agent.
-            await page.get_by_test_id("new-chat-landing-agent-select").click()
-            await page.get_by_test_id("new-chat-landing-create-agent").click()
+            await _open_create_agent(page)
 
             dialog = page.get_by_test_id("create-agent-dialog")
             await expect(dialog).to_be_visible(timeout=5_000)
@@ -312,56 +271,7 @@ async def _drive_mcp_server(base_url: str, session_id: str) -> None:
             await page.get_by_test_id("new-chat-landing-input").fill("list repos")
             await page.get_by_test_id("new-chat-landing-submit").click()
 
-            await _wait_until(lambda: len(create_requests) == 1)
+            await poll_until_async(lambda: len(create_requests) == 1)
             assert create_requests[0].get("__multipart__") is True
-        finally:
-            await browser.close()
-
-
-def test_create_agent_cancel_closes_dialog(
-    seeded_session: tuple[str, str],
-) -> None:
-    """Cancelling the dialog closes it without creating an agent."""
-    base_url, session_id = seeded_session
-    _run_in_fresh_loop(_drive_cancel(base_url, session_id))
-
-
-async def _drive_cancel(base_url: str, session_id: str) -> None:
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        page = await browser.new_page()
-        try:
-            create_requests: list[dict[str, Any]] = []
-            await _register_routes(
-                page, created_session_id=session_id, create_requests=create_requests
-            )
-            await _seed_workspace(page)
-
-            await page.goto(f"{base_url}/")
-            await page.get_by_test_id("new-chat-landing-input").wait_for(
-                state="visible", timeout=30_000
-            )
-
-            # Open dropdown → Create custom agent.
-            await page.get_by_test_id("new-chat-landing-agent-select").click()
-            await page.get_by_test_id("new-chat-landing-create-agent").click()
-
-            dialog = page.get_by_test_id("create-agent-dialog")
-            await expect(dialog).to_be_visible(timeout=5_000)
-
-            # Fill some fields.
-            await page.get_by_test_id("create-agent-name").fill("should-not-persist")
-
-            # Cancel.
-            cancel_btn = dialog.get_by_role("button", name="Cancel")
-            await cancel_btn.click()
-
-            # Dialog should close.
-            await expect(dialog).to_be_hidden(timeout=5_000)
-
-            # The agent chip should still show the original agent (Claude Code).
-            await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_contain_text(
-                "Claude Code"
-            )
         finally:
             await browser.close()

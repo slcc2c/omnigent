@@ -31,6 +31,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests._helpers.messages import all_message_text as _extract_all_text
 from tests.e2e.conftest import (
     configure_mock_llm,
     create_runner_bound_session,
@@ -38,37 +39,19 @@ from tests.e2e.conftest import (
     register_inline_agent,
     reset_mock_llm,
     send_user_message_to_session,
+    set_fallback_mock_llm,
 )
 
-# The fork-switch TARGET. Only BUILT-IN agents (``session_id IS NULL``)
-# are bindable fork targets — agents uploaded via multipart
-# ``POST /v1/sessions`` are session-scoped and the route rejects them.
-# The live-server fixture seeds this one via OMNIGENT_BUILTIN_AGENT_DIRS
-# precisely for fork/switch e2e tests (see conftest).
+# The fork-switch TARGET. A built-in agent, seeded by the live-server
+# fixture via OMNIGENT_BUILTIN_AGENT_DIRS precisely for fork/switch e2e
+# tests (see conftest) — session-scoped targets are bindable too,
+# but this fixture only has a built-in one on hand.
 _BUILTIN_TARGET = "sdk-chat-builtin"
 
 # Codewords the LLM could not produce unless they came through the
 # copied history — nonsense token pairs, not real words it might guess.
 _CODEWORD_1 = "aurora-zebra-17"
 _CODEWORD_2 = "breeze-falcon-42"
-
-
-def _extract_all_text(body: dict[str, Any]) -> str:
-    """
-    Concatenate all output_text blocks from a response body.
-
-    :param body: The terminal response body from
-        :func:`poll_session_until_terminal`.
-    :returns: All assistant text joined by newlines.
-    """
-    parts: list[str] = []
-    for item in body.get("output", []):
-        if item.get("type") == "message":
-            for block in item.get("content", []):
-                text = block.get("text")
-                if text:
-                    parts.append(text)
-    return "\n".join(parts)
 
 
 def _session_item_texts(client: httpx.Client, session_id: str) -> str:
@@ -200,6 +183,7 @@ def _fork_session(
     return fork
 
 
+@pytest.mark.compat_smoke
 def test_full_fork_replays_whole_history(
     http_client: httpx.Client,
     live_runner_id: str,
@@ -261,6 +245,134 @@ def test_full_fork_replays_whole_history(
     assert _CODEWORD_1 in text and _CODEWORD_2 in text, (
         f"fork's agent should recall both codewords from replayed history, got: {text!r}"
     )
+
+
+# Per-session run-config overrides on fork are new server-side behavior — an
+# older server ignores the new request fields and copies the source's settings
+# verbatim, so these assertions can't hold there.
+@pytest.mark.min_server_version("0.12.0")
+def test_fork_run_config_overrides_persist_on_clone(
+    http_client: httpx.Client,
+    live_runner_id: str,
+    mock_llm_server_url: str,
+) -> None:
+    """The fork dialog's model / effort / launch-arg picks land on the clone.
+
+    Drives exactly what the Web UI's clone dialog sends — ``model_override``,
+    ``reasoning_effort``, and ``terminal_launch_args`` in the fork body — and
+    reads them back off the clone's ``SessionResponse``.
+
+    **What breaks if wrong:**
+
+    - The route drops the new fields → the clone inherits the source's model
+      settings instead of the picks (first block).
+    - A cleared model/effort (``"default"``) isn't treated as a reset → the
+      clone keeps the source's override (second block).
+    - Omitting the fields no longer inherits → a plain fork silently loses the
+      source's settings (third block, guarding the old contract).
+    """
+    reset_mock_llm(mock_llm_server_url)
+    agent_name, model = _register_mock_fork_agent(http_client, mock_llm_server_url, prefix="cfg")
+    configure_mock_llm(mock_llm_server_url, [{"text": "OK"}, {"text": "OK"}], key=model)
+    source_id = _seed_two_codeword_turns(
+        http_client, agent_name=agent_name, runner_id=live_runner_id
+    )
+    # Give the source its own model settings so "inherit" is observable — a
+    # plain fork must carry these, an override must replace them.
+    patched = http_client.patch(
+        f"/v1/sessions/{source_id}",
+        json={"model_override": "source-model", "reasoning_effort": "low"},
+    )
+    patched.raise_for_status()
+
+    # Explicit picks win over the source's settings.
+    overridden = _fork_session(
+        http_client,
+        source_id,
+        runner_id=live_runner_id,
+        body={
+            "model_override": "picked-model",
+            "reasoning_effort": "high",
+            "terminal_launch_args": ["--permission-mode", "plan"],
+        },
+    )
+    assert overridden["model_override"] == "picked-model"
+    assert overridden["reasoning_effort"] == "high"
+    assert overridden["terminal_launch_args"] == ["--permission-mode", "plan"]
+
+    # A "default" clear alias resets model/effort to the agent default even
+    # though a same-agent fork would otherwise copy the source's.
+    cleared = _fork_session(
+        http_client,
+        source_id,
+        runner_id=live_runner_id,
+        body={"model_override": "default", "reasoning_effort": "default"},
+    )
+    assert cleared["model_override"] is None
+    assert cleared["reasoning_effort"] is None
+
+    # Omitting the fields keeps the pre-existing inherit behavior.
+    inherited = _fork_session(http_client, source_id, runner_id=live_runner_id)
+    assert inherited["model_override"] == "source-model"
+    assert inherited["reasoning_effort"] == "low"
+
+
+# Compaction-cursor remapping is server-side behavior introduced after v0.11.
+# A new runner paired with an old server must skip this new-server contract.
+@pytest.mark.compat_smoke
+@pytest.mark.min_server_version("0.12.0")
+def test_fork_preserves_compacted_context_boundary(
+    http_client: httpx.Client,
+    live_runner_id: str,
+    mock_llm_server_url: str,
+) -> None:
+    """Forking a compacted session remaps its cursor and remains executable."""
+    reset_mock_llm(mock_llm_server_url)
+    agent_name, model = _register_mock_fork_agent(
+        http_client, mock_llm_server_url, prefix="compacted"
+    )
+    configure_mock_llm(
+        mock_llm_server_url,
+        [{"text": "OK"}, {"text": "OK"}, {"text": "context preserved"}],
+        key=model,
+    )
+    source_id = _seed_two_codeword_turns(
+        http_client, agent_name=agent_name, runner_id=live_runner_id
+    )
+    source = http_client.get(f"/v1/sessions/{source_id}").json()
+    boundary = next(
+        item
+        for item in source["items"]
+        if item.get("type") == "message" and (item.get("data") or {}).get("role") == "assistant"
+    )
+    compact = http_client.post(
+        f"/v1/sessions/{source_id}/events",
+        json={
+            "type": "compaction",
+            "data": {
+                "summary": f"The user mentioned {_CODEWORD_1}.",
+                "last_item_id": boundary["id"],
+                "token_count": 12,
+            },
+        },
+    )
+    assert compact.status_code == 202, compact.text
+
+    fork = _fork_session(http_client, source_id, runner_id=live_runner_id)
+    fork_items = fork["items"]
+    fork_compaction = next(item for item in fork_items if item.get("type") == "compaction")
+    fork_ids = {item["id"] for item in fork_items}
+    fork_boundary_id = fork_compaction["data"]["last_item_id"]
+    assert fork_boundary_id in fork_ids
+    assert fork_boundary_id != boundary["id"]
+
+    response_id = send_user_message_to_session(
+        http_client,
+        session_id=fork["id"],
+        content="Confirm that the compacted fork can continue.",
+    )
+    body = poll_session_until_terminal(http_client, session_id=fork["id"], response_id=response_id)
+    assert body["status"] == "completed", body.get("error")
 
 
 # Truncating a fork at a mid-conversation cutoff (dropping the post-cutoff turn)
@@ -391,8 +503,10 @@ def test_fork_with_agent_switch_carries_history(
     In mock mode the source agent is an inline ``openai-agents`` agent
     pointed at the mock LLM server, and the ``sdk-chat-builtin`` built-in
     is wired to the mock server via ``executor.auth.base_url`` (seeded in
-    ``conftest._materialize_builtin_sdk_chat_spec``). The mock server
-    keys responses by model name so each agent gets its own queue.
+    ``conftest._materialize_builtin_sdk_chat_spec``). The source agent's
+    queue is keyed by its unique model; the recall queue is claimed by a
+    token unique to the recall turn (content-routing ``match``) so a
+    stray request under the shared target model cannot drain it.
 
     **What breaks if wrong:**
 
@@ -413,23 +527,36 @@ def test_fork_with_agent_switch_carries_history(
             prompt="You are a terse assistant.",
             mock_llm_base_url=f"{mock_llm_server_url}/v1",
         )
-        # Target: the sdk-chat-builtin built-in uses model
-        # "claude-sonnet-4-20250514" — key the mock queue on that.
-        target_model = "claude-sonnet-4-20250514"
+        # The sdk-chat-builtin built-in uses the SHARED model name
+        # "claude-sonnet-4-20250514", and the recall turn makes MORE than
+        # one call to it: newer claude-code follows the recall with a
+        # skills/system-reminder call. Two fragilities follow, both fixed
+        # here:
+        #   1. Keying the recall queue on the shared model name lets a
+        #      stray request under the same model drain it. Instead claim
+        #      the queue by a token unique to the recall turn (the #523
+        #      content-routing "match"), carried only in the recall
+        #      message, so only this turn's calls can draw it.
+        #   2. A single queued entry is consumed by the first recall call;
+        #      the follow-up call then falls through to the mock's default
+        #      "Mock LLM response", which becomes the final assistant text
+        #      and fails the assertion. A fallback on the same key answers
+        #      every recall-turn call with the codeword, robust to count.
+        recall_token = f"recall-{uid}"
+        recall_key = f"fork-tgt-{uid}"
         reset_mock_llm(mock_llm_server_url)
         configure_mock_llm(
             mock_llm_server_url,
             [{"text": "OK"}],
             key=source_model,
         )
-        # The fork+switch passes the copied transcript as context to the
-        # first real LLM call (the recall turn itself) — no separate
-        # replay request is made. Queue only the codeword for the recall.
         configure_mock_llm(
             mock_llm_server_url,
             [{"text": _CODEWORD_1}],
-            key=target_model,
+            key=recall_key,
+            match=recall_token,
         )
+        set_fallback_mock_llm(mock_llm_server_url, key=recall_key, text=_CODEWORD_1)
     else:
         source_agent = claude_coder_agent
 
@@ -461,10 +588,15 @@ def test_fork_with_agent_switch_carries_history(
     # History carried across the switch — items and live context.
     fork_text = _session_item_texts(http_client, fork["id"])
     assert _CODEWORD_1 in fork_text, f"switched fork lost the source history: {fork_text!r}"
+    recall_prompt = "What is the nickname of my project? Reply with just the nickname."
+    if using_mock_llm:
+        # Carry the recall-only token so this request claims its own mock
+        # queue regardless of the shared target model name.
+        recall_prompt = f"{recall_prompt} ({recall_token})"
     recall_id = send_user_message_to_session(
         http_client,
         session_id=fork["id"],
-        content="What is the nickname of my project? Reply with just the nickname.",
+        content=recall_prompt,
     )
     recall = poll_session_until_terminal(http_client, session_id=fork["id"], response_id=recall_id)
     assert recall["status"] == "completed", f"switched fork turn failed: {recall.get('error')}"

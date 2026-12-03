@@ -21,15 +21,25 @@ handlers *in its own event loop* (``CopilotSession._execute_tool_and_respond``),
 so the bridged handler is a plain coroutine that ``await``\\s ``_tool_executor``
 directly — no ``run_coroutine_threadsafe`` hop.
 
-Known limitation — Copilot's **native** tools (its own ``create`` / ``view`` /
-``edit`` / ``bash``) run *inside* the SDK and never flow through Omnigent's
-bridged-tool dispatch, so (a) they are NOT gated by ``on:[tool_call]`` policies
-(e.g. ``blast_radius``) and (b) they leave no ``function_call`` item in the
-persisted transcript — only the streamed narration is recorded. This mirrors the
-cursor harness's built-in tools. Bridged ``sys_*`` tools ARE policy-gated and
-recorded. Don't rely on ``on:[tool_call]`` guardrails to constrain Copilot's
-built-in file/shell tools; gate at the LLM phase (``PHASE_LLM_REQUEST`` /
-``PHASE_LLM_RESPONSE``, which DO fire) or via the OS-env sandbox instead.
+Native tools — Copilot's built-in ``create`` / ``view`` / ``edit`` / ``bash`` run
+*inside* the SDK rather than through Omnigent's bridged-tool dispatch. They are
+gated through a two-stage check inside the SDK ``on_permission_request`` handler
+(:meth:`CopilotExecutor._on_permission_request`, parity with the cursor harness):
+
+1. **Policy hard-deny**: if the policy evaluator returns ``POLICY_ACTION_DENY``
+   the call is rejected immediately (the model sees the denial and continues,
+   rather than aborting the whole turn).
+2. **User elicitation**: for any other outcome (ALLOW, ASK, or no evaluator
+   wired), ``_elicitation_handler`` is invoked so the user can approve or
+   reject from the web-UI approval card. If no handler is wired (single-process
+   / pre-turn paths) the call is approved, preserving prior behavior.
+
+Native tool calls still leave no ``function_call`` item in the persisted
+transcript — only the streamed narration is recorded — so an ``on:[tool_call]``
+guardrail won't *see* them as items, but the policy IS evaluated for them at
+permission time. Bridged ``sys_*`` tools are gated + recorded server-side via
+``_tool_executor`` (and registered ``skip_permission=True``, so they never reach
+the permission handler).
 
 Auth: a **GitHub token** that carries Copilot access — a fine-grained PAT with
 the "Copilot Requests" permission, or an OAuth token from the GitHub CLI (``gh``)
@@ -53,12 +63,15 @@ import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import Any, Protocol, TypeAlias
 
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
+from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.util.reasoning_effort import COPILOT_EFFORTS, validate_effort
 
 from .datamodel import OSEnvSpec
 from .executor import (
+    CompactionComplete,
     Executor,
     ExecutorConfig,
     ExecutorError,
@@ -73,6 +86,7 @@ from .executor import (
     TurnComplete,
     classify_tool_result,
 )
+from .sandbox import reject_unsupported_harness_sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +99,15 @@ ToolExecutor: TypeAlias = Callable[[str, dict[str, Any]], Awaitable[Any]]  # typ
 # honors (``copilot login --help``): a fine-grained PAT with the "Copilot
 # Requests" permission, or an OAuth token from the gh / Copilot CLI app.
 GITHUB_TOKEN_ENV_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+
+# The Copilot CLI's GHE hostname override (``copilot help environment``). Spelled
+# here rather than imported from ``omnigent.onboarding.copilot_auth``: onboarding
+# pulls in the secret store / keyring, which this path imports lazily. A test
+# pins the two spellings equal.
+COPILOT_HOST_ENV_VAR = "COPILOT_GH_HOST"
+
+# The user's ambient host, captured before we ever write the var ourselves.
+_AMBIENT_HOST = os.environ.get(COPILOT_HOST_ENV_VAR) or None
 
 # Upper bound (seconds) on one ``send_and_wait``. The SDK default is 60s, far
 # too short for an agentic turn (sub-agent dispatches, long tool calls), so we
@@ -114,6 +137,36 @@ def _resolve_model(model: str | None) -> str | None:
             )
         return None
     return model
+
+
+def _resolve_reasoning_effort(config: ExecutorConfig | None) -> str | None:
+    """Resolve the per-turn Copilot reasoning effort from ``config.extra``.
+
+    The runtime adapter threads a web ``/reasoning`` pick into
+    ``config.extra["reasoning_effort"]`` (see
+    :class:`~omnigent.runtime.harnesses._executor_adapter.ExecutorAdapter`).
+    The Copilot SDK exposes it only as ``create_session(reasoning_effort=...)``,
+    so like the model it is fixed at session creation (a change recreates the
+    session in :meth:`run_turn`). ``None`` lets the model use its default.
+
+    A value Copilot can't honor is dropped with a warning rather than raising:
+    an unsupported effort must not sink the whole turn (parity with the codex
+    native path). Per-model support is enforced by the Copilot backend.
+
+    Note: ``config.extra`` may also carry ``max_tokens`` (set by the adapter),
+    but the Copilot SDK has no per-turn output-token cap — the only
+    ``max_output_tokens`` lever is a model *capability* override folded into
+    context-window math, not a generation limit — so it is intentionally not
+    forwarded here.
+    """
+    if config is None:
+        return None
+    raw_effort = config.extra.get("reasoning_effort")
+    try:
+        return validate_effort(raw_effort, "copilot", COPILOT_EFFORTS)
+    except ValueError:
+        logger.warning("Ignoring unsupported copilot reasoning effort: %r", raw_effort)
+        return None
 
 
 def _tools_fingerprint(tools: list[ToolSpec]) -> str:
@@ -191,18 +244,21 @@ def _build_copilot_prompt(messages: list[Message], *, is_first_turn: bool) -> st
 # ---------------------------------------------------------------------------
 
 
-def _encode_tool_result(result: Any) -> Any:  # type: ignore[explicit-any]
+def _encode_tool_result(result: object) -> object:
     """Encode a bridged-tool result as a :class:`copilot.ToolResult`.
 
-    A dict carrying a truthy ``error`` or ``blocked`` is a dispatch failure or a
-    policy block (the shapes ``_bridge_one_dispatch`` / the policy layer return):
-    surface it as a ``failure`` result so the Copilot model sees the failure —
-    parity with the claude-sdk / cursor handlers. Everything else is a success:
-    a ``str`` is passed through; anything else is JSON-encoded.
+    Top-level dispatch failures, policy blocks, and errored image envelopes
+    surface as failures. Payloads remain text-only: strings pass through and
+    other values are JSON-encoded, preserving the complete tool evidence.
     """
     from copilot import ToolResult  # lazy: optional dependency
 
-    if isinstance(result, dict) and (result.get("error") or result.get("blocked")):
+    image_result = decode_mcp_image_result(result)
+    if isinstance(result, dict) and (
+        result.get("error")
+        or result.get("blocked")
+        or (image_result is not None and image_result.is_error)
+    ):
         text = json.dumps(result, default=str)
         return ToolResult(text_result_for_llm=text, result_type="failure", error=text)
     if isinstance(result, str):
@@ -219,14 +275,28 @@ def _encode_tool_result(result: Any) -> Any:  # type: ignore[explicit-any]
 # ---------------------------------------------------------------------------
 
 
+class _CopilotSession(Protocol):
+    """SDK session methods used by the executor."""
+
+    def on(self, callback: Callable[[object], None]) -> Callable[[], None]:
+        pass
+
+    async def send_and_wait(self, prompt: str, *, timeout: float) -> object:
+        pass
+
+    async def abort(self) -> object:
+        pass
+
+
 @dataclass
 class _CopilotSessionState:
     """Per-Omnigent-conversation SDK session state."""
 
-    client: Any = None  # copilot.CopilotClient
-    session: Any = None  # copilot.CopilotSession
+    client: object | None = None
+    session: _CopilotSession | None = None
     system_prompt: str | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     tools_fingerprint: str | None = None
     has_sent_prompt: bool = False
     # call_id -> tool name, populated on TOOL_EXECUTION_START so the matching
@@ -244,6 +314,7 @@ class CopilotExecutor(Executor):
         os_env: OSEnvSpec | None = None,
         model: str | None = None,
         github_token: str | None = None,
+        github_host: str | None = None,
         bundle_dir: Path | None = None,
         agent_name: str | None = None,
         skills_filter: str | list[str] = "all",
@@ -258,16 +329,22 @@ class CopilotExecutor(Executor):
             gateway-routed id or ``None`` falls back to Copilot's auto-select.
         :param github_token: GitHub token carrying Copilot access. ``None``
             falls back to ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` /
-            ``GITHUB_TOKEN`` in the environment.
+            ``GITHUB_TOKEN`` in the environment, then the ``gh`` CLI login.
+        :param github_host: GitHub Enterprise hostname (e.g. ``"acme.ghe.com"``)
+            to authenticate against. ``None`` falls back to the configured
+            ``copilot.github_host``, then Copilot's default ``github.com``.
         :param bundle_dir: Reserved for future skill wiring; unused in v1.
         :param agent_name: Optional agent name (reserved for parity).
         :param skills_filter: Accepted for parity; copilot has no skill
             mechanism wired here.
         """
+        reject_unsupported_harness_sandbox(os_env, "Copilot")
         self._cwd = cwd or (os_env.cwd if os_env is not None else None)
         self._os_env_spec = os_env
         self._model_override = model
-        self._github_token = github_token or _ambient_github_token()
+        # Resolved before the token: a GHE user's token must come from that host.
+        self._github_host = github_host or _configured_github_host()
+        self._github_token = github_token or _ambient_github_token(self._github_host)
         self._bundle_dir = bundle_dir
         self._agent_name = agent_name
         self._skills_filter = skills_filter
@@ -278,7 +355,13 @@ class CopilotExecutor(Executor):
         # Installed by the runtime adapter; evaluates PHASE_LLM_REQUEST /
         # PHASE_LLM_RESPONSE policies (the same round-trip pi / claude-sdk /
         # cursor use). ``None`` on single-process / pre-turn paths (no-op).
-        self._policy_evaluator: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None
+        self._policy_evaluator: Callable[[str, dict[str, object]], Awaitable[object]] | None = None
+        # Installed by the runtime adapter; surfaces native-tool calls to the
+        # user via the web-UI elicitation approval card. ``None`` when no
+        # handler is wired (single-process / test paths → default approve).
+        self._elicitation_handler: Callable[[str, dict[str, object]], Awaitable[bool]] | None = (
+            None
+        )
 
     def supports_streaming(self) -> bool:
         return True
@@ -376,12 +459,63 @@ class CopilotExecutor(Executor):
 
     # -- session lifecycle --------------------------------------------------
 
+    async def _on_permission_request(
+        self,
+        request: object,
+        _invocation: dict[str, str],
+    ) -> object:
+        """Gate a Copilot NATIVE-tool permission request through policy + elicitation.
+
+        Installed as ``create_session(on_permission_request=...)``. The SDK awaits
+        this in its own event loop, so it ``await``\\s ``_policy_evaluator`` and
+        ``_elicitation_handler`` directly (no thread hop). Only Copilot's built-in
+        tools (``bash`` / ``edit`` / ``view`` / ``create`` / ``url``) reach here;
+        bridged ``sys_*`` tools are registered ``skip_permission=True`` and are
+        gated + recorded server-side via ``_tool_executor`` instead.
+
+        Two-stage gate (parity with the cursor harness):
+
+        1. **Policy hard-deny**: if the policy evaluator returns
+           ``POLICY_ACTION_DENY``, reject immediately without prompting the user.
+           The model sees the denial and continues (individual call blocked, not
+           the whole turn).
+        2. **User elicitation**: for any other outcome (ALLOW, ASK, or no
+           evaluator wired), invoke ``_elicitation_handler`` so the user can
+           approve or reject from the web-UI card. When no handler is wired
+           (single-process / pre-turn paths) the call is approved by default,
+           preserving prior behavior.
+        """
+        from copilot.rpc import (  # lazy: optional dependency
+            PermissionDecisionApproveOnce,
+            PermissionDecisionReject,
+        )
+
+        name, args = _permission_policy_input(request)
+
+        # Stage 1 — hard policy deny: block immediately, no elicitation.
+        evaluator = self._policy_evaluator
+        if evaluator is not None:
+            verdict = await evaluator("PHASE_TOOL_CALL", {"name": name, "arguments": args})
+            if getattr(verdict, "action", "") == "POLICY_ACTION_DENY":
+                reason = getattr(verdict, "reason", "") or "blocked by policy"
+                return PermissionDecisionReject(feedback=f"Denied by Omnigent policy: {reason}")
+
+        # Stage 2 — user elicitation: surface an approval card.
+        handler = self._elicitation_handler
+        if handler is not None:
+            approved = await handler(name, args)
+            if not approved:
+                return PermissionDecisionReject(feedback="Denied via Omnigent approval UI")
+
+        return PermissionDecisionApproveOnce()
+
     async def _ensure_session(
         self,
         state: _CopilotSessionState,
         model: str | None,
         tools: list[ToolSpec],
         system_prompt: str,
+        reasoning_effort: str | None = None,
     ) -> None:
         """Start the SDK client and create the session if not already live.
 
@@ -392,18 +526,30 @@ class CopilotExecutor(Executor):
         if state.session is not None:
             return
         try:
-            from copilot import CopilotClient, PermissionHandler
+            from copilot import CopilotClient
         except ImportError as exc:
+            from omnigent.onboarding.copilot_auth import COPILOT_EXTRA
+            from omnigent.onboarding.extra_install import extra_install_display
+
             raise ImportError(
                 "CopilotExecutor requires the 'github-copilot-sdk' package. "
-                "Install it with: uv pip install github-copilot-sdk "
-                "(or `pip install 'omnigent[copilot]'`)."
+                f"Install it with: {extra_install_display(COPILOT_EXTRA)}"
             ) from exc
 
         # The Copilot SDK rejects a relative working_directory ("Directory path
         # must be absolute"), and a spec / os_env can hand us a relative cwd
         # (e.g. ``.``), so always resolve to an absolute path.
         cwd = os.path.abspath(self._cwd or os.getcwd())
+        # A GHE hostname reaches the bundled CLI only as an env var; the SDK has
+        # no host parameter. Set it in our own environment rather than passing
+        # ``env=`` — the SDK inherits ``os.environ`` only when ``env`` is None,
+        # so handing it a dict would strip everything else from the subprocess.
+        # Assign both ways so a hostless executor can't inherit a host another
+        # one left behind.
+        if self._github_host:
+            os.environ[COPILOT_HOST_ENV_VAR] = self._github_host
+        else:
+            os.environ.pop(COPILOT_HOST_ENV_VAR, None)
         client = CopilotClient(
             github_token=self._github_token,
             working_directory=cwd,
@@ -428,8 +574,9 @@ class CopilotExecutor(Executor):
                 streaming=True,
                 system_message=system_message,
                 tools=self._make_tools(tools) or None,
-                on_permission_request=PermissionHandler.approve_all,
+                on_permission_request=self._on_permission_request,
                 working_directory=cwd,
+                reasoning_effort=reasoning_effort or None,
             )
         except BaseException:
             await _safe_stop(client)
@@ -446,15 +593,18 @@ class CopilotExecutor(Executor):
     ) -> AsyncIterator[ExecutorEvent]:
         session_key = self._session_key(messages)
         model = _resolve_model((config.model if config else None) or self._model_override)
+        reasoning_effort = _resolve_reasoning_effort(config)
         tools_fp = _tools_fingerprint(tools)
         state = self._session_states.setdefault(session_key, _CopilotSessionState())
 
-        # System prompt, model, and tool set are all fixed at session creation,
-        # so a change to any of them means a fresh session (otherwise a changed
-        # tool set would leave the initial ``tools`` stale for the conversation).
+        # System prompt, model, reasoning effort, and tool set are all fixed at
+        # session creation, so a change to any of them means a fresh session
+        # (otherwise a changed tool set would leave the initial ``tools`` stale
+        # for the conversation, and a new ``/reasoning`` pick would never apply).
         if state.session is not None and (
             state.system_prompt != system_prompt
             or state.model != model
+            or state.reasoning_effort != reasoning_effort
             or state.tools_fingerprint != tools_fp
         ):
             await self._close_state(state)
@@ -463,10 +613,11 @@ class CopilotExecutor(Executor):
         is_first_turn = not state.has_sent_prompt
         state.system_prompt = system_prompt
         state.model = model
+        state.reasoning_effort = reasoning_effort
         state.tools_fingerprint = tools_fp
 
         try:
-            await self._ensure_session(state, model, tools, system_prompt)
+            await self._ensure_session(state, model, tools, system_prompt, reasoning_effort)
         except Exception as exc:  # noqa: BLE001 — surfaced as ExecutorError (CancelledError propagates)
             await self.close_session(session_key)
             yield ExecutorError(message=f"Failed to start copilot-sdk session: {exc}")
@@ -498,6 +649,7 @@ class CopilotExecutor(Executor):
 
         state.has_sent_prompt = True
         session = state.session
+        assert session is not None
 
         # Stream the session's events into a queue from the SDK's ``on`` callback
         # (invoked in the SDK loop), then drain-and-translate them here while the
@@ -580,6 +732,32 @@ class CopilotExecutor(Executor):
                 turn_error = str(
                     data.get("message") or data.get("errorMessage") or "copilot session error"
                 )
+            elif etype.endswith("SESSION_COMPACTION_COMPLETE"):
+                # The Copilot SDK auto-compacted the session's context window.
+                # Surface it as a CompactionComplete so the runner persists a
+                # compaction item and a resumed session gets the pre-compacted
+                # summary instead of replaying the full transcript (parity with
+                # claude-sdk / openai-agents). Only a *successful* compaction
+                # counts; ``success`` is False on a failed/aborted attempt.
+                if data.get("success"):
+                    post_tokens = data.get("postCompactionTokens")
+                    yield CompactionComplete(
+                        # Copilot uniquely reports the real summary text; fall
+                        # back to a synthetic placeholder like the peers do.
+                        summary=str(
+                            data.get("summaryContent")
+                            or "[GitHub Copilot compaction: context was automatically compacted]"
+                        ),
+                        # Post-compaction context size (same semantic as the
+                        # peers' ``context_tokens``).
+                        token_count=(
+                            int(post_tokens) if isinstance(post_tokens, (int, float)) else 0
+                        ),
+                        model=usage_model or model,
+                        # The event carries no message list; resume falls back to
+                        # the summary (allowed by the field's contract).
+                        compacted_messages=None,
+                    )
 
         try:
             while True:
@@ -602,7 +780,8 @@ class CopilotExecutor(Executor):
             final_event = send_task.result()
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 — the SDK turn failed mid-stream
+        except Exception as exc:
+            logger.exception("copilot-sdk turn failed mid-stream")
             await self.close_session(session_key)
             yield ExecutorError(message=f"copilot-sdk turn failed: {exc}", retryable=True)
             return
@@ -666,9 +845,22 @@ class CopilotExecutor(Executor):
         state = self._session_states.get(session_key)
         if state is None:
             return False
-        # Drop the session so the next turn starts a fresh one — mirrors the
-        # cursor / pi executors (a resumed turn would bypass the runner's
-        # interrupt marker).
+        # Best-effort SDK abort first, to cleanly cancel the in-flight turn on
+        # the bundled CLI *before* teardown. ``session.abort()`` is the SDK's
+        # blessed cancel (it keeps the session valid), so it stops the next
+        # ``stop()`` from racing a live generation — which can orphan the CLI's
+        # tool subprocesses or dump a post-cancel stream. Mirrors pi / claude-sdk.
+        if state.session is not None:
+            try:
+                await asyncio.wait_for(state.session.abort(), timeout=0.5)
+            except Exception as exc:  # noqa: BLE001 — abort is best-effort
+                logger.debug("CopilotExecutor: interrupt abort failed: %s", exc)
+        # Always drop the session so the next turn starts a fresh one — mirrors
+        # the cursor / pi executors. A resumed Copilot session sends only the
+        # latest user message (see ``_build_copilot_prompt``), which would bypass
+        # the runner's "[System: interrupted]" marker and silently continue the
+        # abandoned request; a fresh session replays full history (marker
+        # included). See ``claude_sdk_executor.interrupt_session`` for the rationale.
         try:
             await self.close_session(session_key)
             return True
@@ -686,13 +878,38 @@ class CopilotExecutor(Executor):
 # ---------------------------------------------------------------------------
 
 
-def _ambient_github_token() -> str | None:
-    """Return the first set ambient GitHub token, in CLI precedence order."""
+def _ambient_github_token(host: str | None = None) -> str | None:
+    """Return an ambient GitHub token: env vars first, then the ``gh`` CLI login.
+
+    The env vars come first because the Copilot CLI honors them in this same
+    precedence. The ``gh`` fallback covers the common "I ran ``gh auth login``"
+    case: Copilot only picks a ``gh`` login up by reading ``oauth_token`` from
+    ``~/.config/gh/hosts.yml``, which is absent whenever ``gh`` stores the token
+    in an OS keychain instead (the default on macOS).
+
+    :param host: GHE hostname whose ``gh`` token to fetch; ``None`` resolves the
+        configured host, so a GHE user's token comes from their own instance.
+    """
     for var in GITHUB_TOKEN_ENV_VARS:
         value = os.environ.get(var)
         if value:
             return value
-    return None
+    from omnigent.onboarding.copilot_auth import gh_cli_github_token
+
+    return gh_cli_github_token(host if host is not None else _configured_github_host())
+
+
+def _configured_github_host() -> str | None:
+    """Return the configured GHE hostname: env var first, then the config block.
+
+    Reads the *ambient* env var captured at import, not the live one — the
+    executor writes ``COPILOT_HOST_ENV_VAR`` to hand the host to the bundled CLI,
+    and reading that back would let one executor's host leak into a later
+    hostless one.
+    """
+    from omnigent.onboarding.copilot_auth import copilot_github_host
+
+    return _AMBIENT_HOST or copilot_github_host()
 
 
 def _coerce_args(raw: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
@@ -710,6 +927,23 @@ def _coerce_args(raw: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+def _permission_policy_input(request: Any) -> tuple[str, dict[str, Any]]:  # type: ignore[explicit-any]
+    """Map a Copilot ``PermissionRequest`` variant to a (name, arguments) policy input.
+
+    The permission-request union is non-uniform: only the ``mcp`` / ``custom-tool``
+    / ``hook`` variants carry ``tool_name``, while ``shell`` / ``read`` / ``write``
+    / ``url`` identify themselves by their ``kind`` discriminator. Fall back to
+    ``kind`` for the name, and pass the variant's ``to_dict()`` (camelCase wire
+    form, carrying all fields) as the policy ``arguments``.
+    """
+    name = getattr(request, "tool_name", None) or getattr(request, "kind", None) or "tool"
+    try:
+        args = request.to_dict()
+    except Exception:  # noqa: BLE001 — defensive: hand the policy a best-effort dict
+        args = {}
+    return str(name), args if isinstance(args, dict) else {}
 
 
 def _event_data(event: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
@@ -796,6 +1030,7 @@ def _accumulate_usage(acc: dict[str, int], data: dict[str, Any]) -> None:  # typ
         "inputTokens": "input_tokens",
         "outputTokens": "output_tokens",
         "cacheReadTokens": "cache_read_input_tokens",
+        "cacheWriteTokens": "cache_creation_input_tokens",
     }
     for wire_key, usage_key in mapping.items():
         value = data.get(wire_key)

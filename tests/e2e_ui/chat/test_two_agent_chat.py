@@ -51,9 +51,9 @@ Beyond the relay itself, this journey covers the SPA's multi-agent surfaces,
 none of which any other UI test touches:
 
 - the `sys_session_send` tool call rendering in the transcript
-  (ap-web/src/components/blocks/ToolCard.tsx);
+  (web/src/components/blocks/ToolCard.tsx);
 - the right-rail Agents tab and SubagentsPanel child row + status dot
-  (ap-web/src/shell/SubagentsPanel.tsx);
+  (web/src/shell/SubagentsPanel.tsx);
 - navigation into the child's own `/c/<child-id>` session and back;
 - round 2: a follow-up relayed to the SAME child (named continuation —
   one child row after two rounds, the D6 ambient-hint behavior that was
@@ -78,11 +78,11 @@ from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import TwoAgentChatSession, open_right_rail
 
-_COMPOSER = "Ask the agent anything…"
+_COMPOSER = "Send a message…"
 _ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
 _WORKING = '[data-testid="working-indicator"]'
 _SUBAGENT_ROW = '[data-testid="subagent-row"]'
-_SUBAGENT_STATUS_DOT = '[data-testid="subagent-status-dot"]'
+_SUBAGENT_STATUS_AVATAR = '[data-testid="subagent-status-avatar"]'
 
 # One relay = dispatch turn + sub-agent turn + auto-wake continuation,
 # three serial LLM calls, so nonce assertions get a generous budget.
@@ -116,23 +116,25 @@ def _expect_relayed_reply(page: Page, nonce: str) -> None:
 def _expect_dispatch_tool_call_rendered(page: Page) -> None:
     """Assert the `sys_session_send` dispatch shows as a transcript tool call.
 
-    Completed turns fold their tool calls into a collapsed "See N steps"
-    group (ToolCard.tsx ToolGroupSummary), so every group is expanded
-    first. The trigger renders toolTitle.ts's raw-name fallback
-    ("sys_session_send(...)"), not the friendly "Start child session:"
-    verb: sessionTitle() reads `tool`/`session` args while the named
-    spawn schema (omnigent/tools/builtins/spawn.py) sends `agent`/`title`,
-    so the formatter never matches. If this starts failing with the
-    friendly verb present instead, that mismatch was fixed and this
-    should assert "Start child session:".
+    A lone call can render directly; completed multi-step turns fold calls
+    into a collapsed summary group labeled by formatToolRunLabel (generic
+    "Called N tools" for unrecognized sys_* names). Expand groups when
+    present. The trigger shows toolTitle.ts's "Start child session:" title,
+    built from the named spawn schema's `agent`/`title` args
+    (omnigent/tools/builtins/spawn.py).
 
     :param page: The Playwright page, on the parent session.
     """
-    step_groups = page.get_by_text(re.compile(r"^See \d+ steps?$"))
+    direct_call = page.get_by_role("button", name=re.compile(r"^Start child session:"))
+    if direct_call.count():
+        expect(direct_call.first).to_be_visible()
+        return
+
+    step_groups = page.get_by_text(re.compile(r"^Called \d+ tools?$"))
     expect(step_groups.first).to_be_visible()
     for group in step_groups.all():
         group.click()
-    expect(page.get_by_text(re.compile(r"sys_session_send")).first).to_be_visible()
+    expect(page.get_by_text("Start child session:", exact=True).first).to_be_visible()
 
 
 def _expect_single_deep_thought_row(page: Page) -> str:
@@ -159,7 +161,7 @@ def _expect_single_deep_thought_row(page: Page) -> str:
     rows = rail.locator(_SUBAGENT_ROW)
     expect(rows).to_have_count(1, timeout=30_000)
     expect(rows.first).to_contain_text("deep_thought")
-    expect(rows.first.locator(_SUBAGENT_STATUS_DOT)).to_be_visible()
+    expect(rows.first.locator(_SUBAGENT_STATUS_AVATAR)).to_be_visible()
     child_session_id = rows.first.get_attribute("data-child-session-id")
     assert child_session_id, "subagent row is missing data-child-session-id"
     return child_session_id
@@ -186,11 +188,9 @@ def _expect_child_transcript(page: Page, child_session_id: str, nonces: list[str
         expect(page.locator(_ASSISTANT, has_text=nonce).first).to_be_visible(timeout=30_000)
 
 
-# Nightly: six serial real-LLM turns (two rounds of dispatch + sub-agent +
-# auto-wake continuation), so it is too heavy and 429-sensitive for the PR
-# gate. The 600s budget overrides the suite-wide 300s default for the same
-# reason tests/e2e/test_named_sub_agent_persistence.py uses it: FMAPI
-# backoff stacks multiplicatively across the serial turns.
+# Nightly: two full dispatch + child + auto-wake rounds exercise a heavier
+# multi-session browser journey than the PR gate needs. Scripted LLM queues
+# preserve the orchestration coverage without gateway cost or 429 flakes.
 @pytest.mark.nightly
 @pytest.mark.timeout(600)
 def test_two_agents_discuss_hitchhikers_guide(
@@ -207,7 +207,7 @@ def test_two_agents_discuss_hitchhikers_guide(
         "Let's talk about The Hitchhiker's Guide to the Galaxy. Ask Deep "
         "Thought for the Answer to the Ultimate Question of Life, the "
         "Universe, and Everything, then tell me exactly what it said, "
-        "including its verification code.",
+        f"including its verification code. Routing marker: {chat.routing_token}",
     )
     _expect_relayed_reply(page, chat.verification_code)
     # Deep Thought's Answer itself rendered too — the relay was verbatim.
@@ -224,7 +224,8 @@ def test_two_agents_discuss_hitchhikers_guide(
     _send(
         page,
         "Now ask Deep Thought what the Ultimate Question actually IS, and "
-        "report back exactly what it says, including any code.",
+        "report back exactly what it says, including any code. "
+        f"Routing marker: {chat.routing_token}",
     )
     _expect_relayed_reply(page, chat.question_code)
 

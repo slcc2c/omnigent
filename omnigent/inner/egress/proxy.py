@@ -26,21 +26,26 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import email.policy
 import hmac
 import ipaddress
 import logging
 import socket
 import ssl
+import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.message import Message
 from email.parser import BytesParser
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import cast
+from urllib.parse import unquote, urlparse
 
 from omnigent.inner.credential_proxy import (
     SYNTHETIC_CREDENTIAL_PREFIX,
     CredentialRewriteRule,
+    CredentialSourceUnavailable,
 )
 from omnigent.inner.egress.certs import HostCertCache
 from omnigent.inner.egress.rules import (
@@ -52,13 +57,46 @@ from omnigent.inner.egress.rules import (
 
 logger = logging.getLogger(__name__)
 
+RequestBodyTransform = Callable[[str, str, int, str, bytes], bytes]
+
+
+@dataclass(frozen=True)
+class HostScopedRequestBodyTransform:
+    """Apply a trusted body transform only to one destination host."""
+
+    host: str
+    transform: RequestBodyTransform
+
+    def __call__(self, method: str, host: str, port: int, path: str, body: bytes) -> bytes:
+        if host.lower() != self.host.lower():
+            return body
+        return self.transform(method, host, port, path, body)
+
+
 _CONNECT_RESPONSE = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+_HTTP2_PREFACE_FIRST_LINE = b"PRI * HTTP/2.0\r\n"
 _BUF_SIZE = 65536
 _HEADER_MAX = 65536
 # S6 (security): the smallest printable ASCII byte (SP). Any byte below
 # this is a control byte and is rejected in the inner request line — see
 # ``_handle_connect`` for the request-line-smuggling rationale.
 _MIN_PRINTABLE_BYTE = 0x20
+
+# Verbs that can never legitimately need an injected credential, so the
+# proxy refuses to attach (or swap in) the real secret on them regardless
+# of the allowlist. TRACE is a loopback diagnostic — the final recipient
+# reflects the request back to the caller, so a credential injected here
+# would be echoed straight into the sandbox. OPTIONS only negotiates
+# capabilities and has no business carrying a bound-host secret. Keeping
+# this independent of the allowlist means a permissive ``* host/**`` rule
+# can't accidentally re-open the leak.
+_CREDENTIAL_INJECTION_FORBIDDEN_METHODS = frozenset({"TRACE", "OPTIONS"})
+
+# Verbs governed by ``Max-Forwards`` (RFC 7231 §5.1.2). A conformant
+# intermediary must decrement the hop count on these before forwarding and
+# answer directly once it reaches zero; the header is ignored on every
+# other method.
+_MAX_FORWARDS_METHODS = frozenset({"TRACE", "OPTIONS"})
 
 
 def _parse_http_headers(headers_raw: bytes) -> Message:
@@ -95,12 +133,14 @@ class _AuthRewriteResult:
         when a synthetic placeholder matched, otherwise the input bytes
         unchanged.
     :param error: A human-readable reason to reject the request with
-        ``403`` (a placeholder was sent to the wrong host or is unknown),
+        ``403`` (placeholder misuse) or ``502`` (credential source failure),
         or ``None`` when the request may proceed.
+    :param status_code: HTTP error status when ``error`` is set.
     """
 
     headers: bytes
     error: str | None
+    status_code: int = 403
 
 
 # S2 (security): CSP-internal endpoints that present as globally
@@ -128,6 +168,70 @@ _CLOUD_TRAP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] 
     # See: https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16
     ipaddress.ip_network("168.63.129.16/32"),
 )
+
+
+async def _open_upstream(
+    host: str, connect_host: str, port: int, ssl_ctx: ssl.SSLContext | None = None
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Dial the destination, tunnelling via the ambient HTTP(S)_PROXY when set.
+
+    ``NO_PROXY`` hosts connect directly. TLS (when ``ssl_ctx`` is given) is
+    negotiated end-to-end with ``host`` over the CONNECT tunnel. Only env
+    vars are read (``ALL_PROXY`` is the fallback); OS proxy settings are ignored.
+
+    The CONNECT target is the DNS-pinned IP, and plain HTTP also uses CONNECT
+    (to port 80). Proxies that deny CONNECT to non-TLS ports (Squid's default)
+    or filter by hostname will refuse. Schemeless proxy values are read as
+    ``http://``; any other scheme is logged as an error and ignored (direct dial).
+    """
+    proxies = urllib.request.getproxies_environment()
+    proxy = proxies.get("https" if ssl_ctx else "http") or proxies.get("all")
+    # Missing from typeshed stubs; present at runtime.
+    bypass = urllib.request.proxy_bypass_environment  # type: ignore[missing-attribute]
+    if proxy and bypass(f"{host}:{port}", proxies):
+        proxy = None
+    try:
+        parsed_proxy = urlparse(proxy if "://" in proxy else f"http://{proxy}") if proxy else None
+        if parsed_proxy and (parsed_proxy.scheme != "http" or not parsed_proxy.hostname):
+            logger.error(
+                "Unsupported upstream proxy scheme %r; connecting directly", parsed_proxy.scheme
+            )
+            parsed_proxy = None
+        proxy_port = (parsed_proxy.port or 80) if parsed_proxy else 80
+    except ValueError:
+        # URL parsing errors can contain the credential-bearing authority.
+        raise OSError("Invalid upstream proxy configuration") from None
+    if parsed_proxy is None:
+        return await asyncio.open_connection(
+            connect_host, port, ssl=ssl_ctx, server_hostname=host if ssl_ctx else None
+        )
+    reader, writer = await asyncio.open_connection(parsed_proxy.hostname, proxy_port)
+    try:
+        auth = b""
+        if parsed_proxy.username:  # basic auth only; no NTLM/Kerberos
+            cred = (
+                f"{unquote(parsed_proxy.username)}:{unquote(parsed_proxy.password or '')}".encode()
+            )
+            auth = b"Proxy-Authorization: Basic " + base64.b64encode(cred) + b"\r\n"
+        target = (
+            f"{connect_host}:{port}" if ":" not in connect_host else f"[{connect_host}]:{port}"
+        )
+        writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n".encode() + auth + b"\r\n")
+        await writer.drain()
+        head = await reader.readuntil(b"\r\n\r\n")
+        version, _, rest = head.split(b"\r\n", 1)[0].partition(b" ")
+        code = rest.partition(b" ")[0]
+        if version not in (b"HTTP/1.0", b"HTTP/1.1") or len(code) != 3 or not code.isdigit():
+            raise OSError("upstream proxy refused CONNECT: invalid response")
+        if not code.startswith(b"2"):
+            # Status code only: the proxy's reason text is untrusted.
+            raise OSError(f"upstream proxy refused CONNECT: {code.decode('ascii')}")
+        if ssl_ctx:
+            await writer.start_tls(ssl_ctx, server_hostname=host)
+    except BaseException:
+        writer.close()
+        raise
+    return reader, writer
 
 
 class EgressProxy:
@@ -201,8 +305,10 @@ class EgressProxy:
         block_private_destinations: bool = True,
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        request_body_transform: RequestBodyTransform | None = None,
     ) -> None:
         self._rules = rules
+        self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
         # Build the upstream TLS verification context ONCE, at
         # construction time, from the configured bundle path. The
@@ -217,8 +323,11 @@ class EgressProxy:
         # agent-controlled trust store entirely.
         if upstream_ca_bundle is not None:
             self._upstream_ssl_ctx = ssl.create_default_context(cafile=str(upstream_ca_bundle))
+            self._upstream_h2_ssl_ctx = ssl.create_default_context(cafile=str(upstream_ca_bundle))
         else:
             self._upstream_ssl_ctx = ssl.create_default_context()
+            self._upstream_h2_ssl_ctx = ssl.create_default_context()
+        self._upstream_h2_ssl_ctx.set_alpn_protocols(["h2"])
         self._block_private_destinations = block_private_destinations
         self._auth_token = auth_token
         # Two indexes over the rewrite rules:
@@ -228,21 +337,22 @@ class EgressProxy:
         #   injects the real credential. Exactly one rule per host — the
         #   parser rejects duplicate-host bindings, so this map never
         #   silently drops a rule.
-        # - ``_cred_by_synthetic``: the opt-in placeholder path. Only
-        #   entries that injected an ``oa_cred_*`` env var register here;
-        #   the synthetic is globally unique so it alone identifies the
-        #   rule (and thus the bound host) for the swap + leak guard.
+        # - ``_cred_by_synthetic``: the opt-in placeholder path. One
+        #   placeholder may intentionally serve several configured hosts.
         self._cred_by_host: dict[str, CredentialRewriteRule] = {}
-        self._cred_by_synthetic: dict[str, CredentialRewriteRule] = {}
+        self._cred_by_synthetic: dict[str, dict[str, CredentialRewriteRule]] = {}
+        self._credential_resolutions: dict[tuple[int, int], asyncio.Future[str]] = {}
         for rule in credential_rewrites or []:
-            self._cred_by_host[rule.host.lower()] = rule
+            host = rule.host.lower()
+            self._cred_by_host[host] = rule
             if rule.synthetic is not None:
-                self._cred_by_synthetic[rule.synthetic] = rule
+                self._cred_by_synthetic.setdefault(rule.synthetic, {})[host] = rule
         # Precompute the expected header bytes ONCE so the per-request
         # comparison is a constant-time memcmp instead of repeating
         # the base64 round-trip on every connection. Stored as bytes
         # so we can ``hmac.compare_digest`` against the raw header
         # value lifted from the request without re-encoding.
+        self._expected_auth_value: bytes | None
         if auth_token is not None:
             self._expected_auth_value = b"Basic " + base64.b64encode(
                 f"omnigent:{auth_token}".encode()
@@ -402,7 +512,7 @@ class EgressProxy:
                 await self._handle_connect(writer, reader, target, headers)
             else:
                 await self._handle_http(writer, reader, method, target, first_line, headers)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.debug("Client connection timed out")
         except (ConnectionResetError, BrokenPipeError):
             pass
@@ -430,6 +540,11 @@ class EgressProxy:
     ) -> None:
         """Handle CONNECT — TLS MITM, inspect inner HTTP, enforce rules."""
         host, port = self._parse_host_port(target, default_port=443)
+        host_rule = self._cred_by_host.get(host.lower())
+        if host_rule is not None and host_rule.required_tls_port is not None:
+            if port != host_rule.required_tls_port:
+                await self._send_forbidden(writer, "credential-bound host has invalid TLS port")
+                return
 
         # S5 (security): hostname canonicalization. Reject any host
         # carrying a byte outside the DNS grammar ``[A-Za-z0-9.-]``
@@ -484,12 +599,17 @@ class EgressProxy:
             await self._send_forbidden(writer, str(exc))
             return
 
-        writer.transport.pause_reading()
+        cast(asyncio.ReadTransport, writer.transport).pause_reading()
 
         writer.write(_CONNECT_RESPONSE)
         await writer.drain()
 
         ssl_ctx = self._cert_cache.get_ssl_context(host)
+        self._configure_server_ssl_context(host, ssl_ctx)
+        if self._allows_http2_passthrough(host):
+            ssl_ctx.set_alpn_protocols(["h2", "http/1.1"])
+        else:
+            ssl_ctx.set_alpn_protocols(["http/1.1"])
 
         # Wire the post-handshake reader / protocol *before* calling
         # ``start_tls`` and pass them in directly, rather than calling
@@ -523,8 +643,9 @@ class EgressProxy:
         transport = writer.transport
         loop = asyncio.get_event_loop()
         try:
-            tls_transport = await loop.start_tls(
-                transport, tls_protocol, ssl_ctx, server_side=True
+            tls_transport = cast(
+                asyncio.WriteTransport,
+                await loop.start_tls(transport, tls_protocol, ssl_ctx, server_side=True),
             )
         except (ssl.SSLError, ConnectionResetError, OSError) as exc:
             # WARNING (was DEBUG) so a client that drops mid-handshake
@@ -544,81 +665,102 @@ class EgressProxy:
             return
 
         tls_writer = asyncio.StreamWriter(tls_transport, tls_protocol, tls_reader, loop)
+        self._tls_handshake_completed(tls_writer)
 
         try:
-            inner_first = await asyncio.wait_for(tls_reader.readline(), timeout=30)
-            if not inner_first:
-                return
+            while True:
+                inner_first = await asyncio.wait_for(tls_reader.readline(), timeout=30)
+                if not inner_first:
+                    return
 
-            inner_line = inner_first.decode("latin-1", errors="replace").strip()
+                if inner_first == _HTTP2_PREFACE_FIRST_LINE:
+                    if not self._allows_unrestricted_host(host):
+                        logger.warning(
+                            "BLOCKED-H2 https://%s — HTTP/2 requires an unrestricted host rule",
+                            host,
+                        )
+                        await self._send_forbidden(
+                            tls_writer, "HTTP/2 requires an unrestricted host rule"
+                        )
+                        return
+                    if host.lower() in self._cred_by_host:
+                        logger.warning(
+                            "BLOCKED-H2-CREDENTIAL https://%s — opaque HTTP/2 "
+                            "cannot rewrite credentials",
+                            host,
+                        )
+                        await self._send_forbidden(
+                            tls_writer, "HTTP/2 cannot use a credential rewrite rule"
+                        )
+                        return
+                    if not self._allows_http2_passthrough(host):
+                        await self._send_forbidden(
+                            tls_writer, "HTTP/2 cannot bypass request inspection"
+                        )
+                        return
+                    logger.info("ALLOW-H2 https://%s/**", host)
+                    await self._forward_http2(tls_reader, tls_writer, host, port, inner_first)
+                    return
 
-            # S6 (security): a sandboxed agent controls these
-            # MITM-decrypted bytes, so the policy parse and the bytes we
-            # forward upstream MUST NOT be able to diverge. The primary
-            # guard is re-serializing the forwarded request line from the
-            # parsed (method, path) below — that makes the upstream
-            # receive byte-for-byte what the policy authorized, no matter
-            # how ``str.split()`` tokenized the line. (``str.split()`` with
-            # no argument splits on *any* Unicode whitespace, which after
-            # the ``latin-1`` decode includes not just bare
-            # ``\r``/``\t``/``\v``/``\f`` but also NEL ``0x85`` and NBSP
-            # ``0xa0`` — so a control-byte filter alone would be
-            # insufficient.) As defense in depth we additionally reject
-            # any control byte (< SP) here, which gives a clean 403 for
-            # the classic bare-``\r``/``\t`` request-line smuggle instead
-            # of silently normalizing it.
-            if any(ord(ch) < _MIN_PRINTABLE_BYTE for ch in inner_line):
-                logger.warning(
-                    "REJECT-CONTROL-CHAR CONNECT %s — inner request line contains a control byte",
+                try:
+                    inner_method, inner_path = self._parse_tunnel_request_line(host, inner_first)
+                    inner_headers_raw = await self._read_headers(tls_reader)
+                    content_length = self._parse_tunnel_content_length(host, inner_headers_raw)
+                except ValueError:
+                    await self._send_forbidden(tls_writer, "malformed inner request")
+                    return
+
+                if not check_request(self._rules, inner_method, host, inner_path):
+                    logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
+                    msg = f"{inner_method} https://{host}{inner_path} denied by policy"
+                    await self._send_forbidden(tls_writer, msg)
+                    return
+
+                logger.info("ALLOW %s https://%s%s", inner_method, host, inner_path)
+
+                # Forward a request line re-serialized from the parsed
+                # method/path rather than the raw ``inner_first`` bytes, so
+                # the upstream always receives exactly the (method, path)
+                # the policy authorized. Mirrors the plain-HTTP path in
+                # ``_handle_http`` (``relative_line``); closes the
+                # policy-vs-forwarded byte differential.
+                inner_request_line = f"{inner_method} {inner_path} HTTP/1.1\r\n".encode("latin-1")
+
+                # Max-Forwards conformance (RFC 7231 §5.1.2): terminate an
+                # exhausted TRACE / OPTIONS at the proxy over the MITM tunnel
+                # (never forwarding it into the credential-injection path);
+                # decrement a positive budget on the forwarded headers.
+                terminate, inner_headers_raw = self._apply_max_forwards(
+                    inner_method, inner_headers_raw
+                )
+                if terminate:
+                    logger.info(
+                        "MAX-FORWARDS-TERMINATE %s https://%s%s", inner_method, host, inner_path
+                    )
+                    await self._send_max_forwards_reply(
+                        tls_writer, inner_method, inner_request_line, inner_headers_raw
+                    )
+                    return
+
+                body = b""
+                if content_length > 0:
+                    body = await asyncio.wait_for(
+                        tls_reader.readexactly(content_length), timeout=30
+                    )
+
+                keep_alive = await self._forward_https(
+                    tls_writer,
                     host,
+                    port,
+                    inner_method,
+                    inner_path,
+                    inner_request_line,
+                    inner_headers_raw,
+                    body,
                 )
-                await self._send_forbidden(
-                    tls_writer, "inner request line contains forbidden character"
-                )
-                return
-
-            inner_parts = inner_line.split()
-            if len(inner_parts) < 2:
-                return
-
-            inner_method = inner_parts[0].upper()
-            inner_path = inner_parts[1]
-
-            inner_headers_raw = await self._read_headers(tls_reader)
-            inner_headers = self._parse_header_dict(inner_headers_raw)
-
-            if not check_request(self._rules, inner_method, host, inner_path):
-                logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
-                msg = f"{inner_method} https://{host}{inner_path} denied by policy"
-                await self._send_forbidden(tls_writer, msg)
-                return
-
-            logger.info("ALLOW %s https://%s%s", inner_method, host, inner_path)
-
-            content_length = int(inner_headers.get("content-length", "0"))
-            body = b""
-            if content_length > 0:
-                body = await asyncio.wait_for(tls_reader.readexactly(content_length), timeout=30)
-
-            # Forward a request line re-serialized from the parsed
-            # method/path rather than the raw ``inner_first`` bytes, so
-            # the upstream always receives exactly the (method, path)
-            # the policy authorized. Mirrors the plain-HTTP path in
-            # ``_handle_http`` (``relative_line``); closes the
-            # policy-vs-forwarded byte differential.
-            inner_request_line = f"{inner_method} {inner_path} HTTP/1.1\r\n".encode("latin-1")
-
-            await self._forward_https(
-                tls_writer,
-                host,
-                port,
-                inner_method,
-                inner_path,
-                inner_request_line,
-                inner_headers_raw,
-                body,
-            )
-        except asyncio.TimeoutError:
+                if not keep_alive:
+                    return
+        except TimeoutError:
             # WARNING (was DEBUG) so this is visible without raising
             # caplog levels: with the protocol-swap race fixed above,
             # this branch now only fires on a genuine anomaly (TLS
@@ -638,11 +780,129 @@ class EgressProxy:
         except Exception:
             logger.exception("Error handling CONNECT inner request for %s", host)
         finally:
+            self._tls_connection_closed()
             try:
                 tls_writer.close()
                 await asyncio.wait_for(tls_writer.wait_closed(), timeout=2)
             except Exception:  # noqa: BLE001 — TLS close is best-effort
                 pass
+
+    def _allows_unrestricted_host(self, host: str) -> bool:
+        """Return whether one rule allows every method and path for *host*."""
+        return any(rule.allows_all_requests_to(host) for rule in self._rules)
+
+    def _configure_server_ssl_context(self, host: str, ssl_ctx: ssl.SSLContext) -> None:
+        """Allow a specialized relay to observe its inbound TLS handshake."""
+        del host, ssl_ctx
+
+    def _tls_handshake_completed(self, writer: asyncio.StreamWriter) -> None:
+        """Notify a specialized relay after inbound TLS is established."""
+        del writer
+
+    def _tls_connection_closed(self) -> None:
+        """Notify a specialized relay when the inbound TLS tunnel ends."""
+
+    def _parse_tunnel_request_line(self, host: str, raw: bytes) -> tuple[str, str]:
+        """Parse a CONNECT request line using the relay's existing parser."""
+        del host
+        return self._parse_inner_request_line(raw)
+
+    def _parse_tunnel_content_length(self, host: str, headers_raw: bytes) -> int:
+        """Parse CONNECT body framing using the relay's existing parser."""
+        del host
+        return self._parse_inner_content_length(headers_raw)
+
+    @staticmethod
+    def _parse_inner_request_line(raw: bytes) -> tuple[str, str]:
+        """Parse the generic proxy's inner HTTP request line."""
+        line = raw.decode("latin-1", errors="replace").strip()
+        if any(ord(char) < _MIN_PRINTABLE_BYTE for char in line):
+            raise ValueError("inner request line contains a control byte")
+        parts = line.split()
+        if len(parts) < 2:
+            raise ValueError("inner request line is malformed")
+        return parts[0].upper(), parts[1]
+
+    @staticmethod
+    def _parse_inner_content_length(headers_raw: bytes) -> int:
+        """Parse body framing for the generic proxy."""
+        headers = EgressProxy._parse_header_dict(headers_raw)
+        return int(headers.get("content-length", "0"))
+
+    def _allows_http2_passthrough(self, host: str) -> bool:
+        """Return whether opaque HTTP/2 relay is safe for *host*."""
+        return (
+            (
+                self._request_body_transform is None
+                or (
+                    isinstance(self._request_body_transform, HostScopedRequestBodyTransform)
+                    and host.lower() != self._request_body_transform.host.lower()
+                )
+            )
+            and self._allows_unrestricted_host(host)
+            and host.lower() not in self._cred_by_host
+        )
+
+    def _transform_request_body(
+        self, method: str, host: str, port: int, path: str, headers: bytes, body: bytes
+    ) -> tuple[bytes, bytes]:
+        """Apply a trusted compatibility patch after request policy checks."""
+        if self._request_body_transform is None:
+            return headers, body
+        transformed = self._request_body_transform(method, host, port, path, body)
+        if transformed == body:
+            return headers, body
+        message = _parse_http_headers(headers)
+        del message["Content-Length"]
+        del message["Transfer-Encoding"]
+        message["Content-Length"] = str(len(transformed))
+        return message.as_bytes(policy=email.policy.HTTP), transformed
+
+    async def _forward_http2(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+        host: str,
+        port: int,
+        initial_data: bytes,
+    ) -> None:
+        """Relay an opaque HTTP/2 connection for an unrestricted host."""
+        try:
+            pinned_ip = await self._assert_destination_allowed(host, port)
+        except PermissionError as exc:
+            logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
+            return
+
+        connect_host = pinned_ip or host
+        try:
+            upstream_reader, upstream_writer = await asyncio.wait_for(
+                _open_upstream(host, connect_host, port, self._upstream_h2_ssl_ctx),
+                timeout=30,
+            )
+        except Exception as exc:  # noqa: BLE001 — closing the h2 stream signals failure
+            logger.warning("Cannot connect HTTP/2 upstream %s:%d - %s", host, port, exc)
+            return
+
+        async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            while data := await reader.read(_BUF_SIZE):
+                writer.write(data)
+                await writer.drain()
+
+        try:
+            upstream_writer.write(initial_data)
+            await upstream_writer.drain()
+            tasks = {
+                asyncio.create_task(relay(client_reader, upstream_writer)),
+                asyncio.create_task(relay(upstream_reader, client_writer)),
+            }
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*done, *pending, return_exceptions=True)
+        finally:
+            upstream_writer.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(upstream_writer.wait_closed(), timeout=2)
 
     async def _forward_https(
         self,
@@ -654,14 +914,17 @@ class EgressProxy:
         request_line: bytes,
         headers_raw: bytes,
         body: bytes,
-    ) -> None:
+    ) -> bool:
         """Open a real TLS connection to the target and relay."""
+        headers_raw, body = self._transform_request_body(
+            method, host, port, path, headers_raw, body
+        )
         try:
             pinned_ip = await self._assert_destination_allowed(host, port)
         except PermissionError as exc:
             logger.warning("BLOCKED-DEST https://%s:%d - %s", host, port, exc)
             await self._send_forbidden(client_writer, str(exc))
-            return
+            return False
         # Reuse the context pinned at construction. Do NOT rebuild from
         # a cafile here — that re-read of a (potentially sandbox-writable)
         # file on every request was the vulnerability this guards against.
@@ -676,13 +939,18 @@ class EgressProxy:
         connect_host = pinned_ip or host
         # Swap any synthetic credential placeholder for the real secret,
         # bound to this host (rejects cross-host replay with 403).
-        rewrite = self._rewrite_authorization(host=host, headers_raw=headers_raw)
+        rewrite = await self._rewrite_authorization_async(
+            method=method, host=host, headers_raw=headers_raw
+        )
         if rewrite.error is not None:
+            if rewrite.status_code == 502:
+                await self._send_bad_gateway(client_writer, rewrite.error)
+                return False
             logger.warning(
                 "BLOCKED-CREDENTIAL %s https://%s%s — %s", method, host, path, rewrite.error
             )
             await self._send_forbidden(client_writer, rewrite.error)
-            return
+            return False
         # Single-shot the upstream so ``_relay_response`` gets a prompt EOF
         # instead of blocking on a keep-alive socket — and so pipelining
         # clients (git's libcurl) don't stall waiting to reuse a tunnel the
@@ -690,18 +958,13 @@ class EgressProxy:
         headers_raw = self._force_connection_close(rewrite.headers)
         try:
             upstream_reader, upstream_writer = await asyncio.wait_for(
-                asyncio.open_connection(
-                    connect_host,
-                    port,
-                    ssl=ssl_ctx,
-                    server_hostname=host,
-                ),
+                _open_upstream(host, connect_host, port, ssl_ctx),
                 timeout=30,
             )
         except Exception as exc:  # noqa: BLE001 — upstream connect failure maps to 502
             logger.warning("Cannot connect to %s:%d - %s", host, port, exc)
             await self._send_bad_gateway(client_writer, str(exc))
-            return
+            return False
 
         try:
             upstream_writer.write(request_line)
@@ -741,6 +1004,7 @@ class EgressProxy:
                 await upstream_writer.wait_closed()
             except Exception:  # noqa: BLE001 — upstream close is best-effort
                 pass
+        return False
 
     # ------------------------------------------------------------------
     # Plain HTTP handling
@@ -795,12 +1059,31 @@ class EgressProxy:
             await self._send_forbidden(writer, "host contains forbidden character")
             return
 
+        if (
+            host_rule := self._cred_by_host.get(host.lower())
+        ) is not None and host_rule.https_only:
+            await self._send_forbidden(writer, "credential-bound hosts require HTTPS")
+            return
+
         if not check_request(self._rules, method, host, path):
             logger.warning("BLOCKED %s http://%s%s", method, host, path)
             await self._send_forbidden(writer, f"{method} http://{host}{path} denied by policy")
             return
 
         logger.info("ALLOW %s http://%s%s", method, host, path)
+
+        # Max-Forwards conformance (RFC 7231 §5.1.2): a TRACE / OPTIONS
+        # request whose hop budget is exhausted terminates at the proxy —
+        # answered here as the final recipient, never forwarded (and so
+        # never reaching the credential-injection path). A positive budget
+        # is decremented on the forwarded header block.
+        terminate, headers_raw = self._apply_max_forwards(method, headers_raw)
+        if terminate:
+            logger.info("MAX-FORWARDS-TERMINATE %s http://%s%s", method, host, path)
+            await self._send_max_forwards_reply(
+                writer, method, f"{method} {path} HTTP/1.1\r\n".encode("latin-1"), headers_raw
+            )
+            return
 
         try:
             pinned_ip = await self._assert_destination_allowed(host, port)
@@ -815,9 +1098,18 @@ class EgressProxy:
         if content_length > 0:
             body = await asyncio.wait_for(reader.readexactly(content_length), timeout=30)
 
+        headers_raw, body = self._transform_request_body(
+            method, host, port, path, headers_raw, body
+        )
+
         relative_line = f"{method} {path} HTTP/1.1\r\n".encode("latin-1")
-        rewrite = self._rewrite_authorization(host=host, headers_raw=headers_raw)
+        rewrite = await self._rewrite_authorization_async(
+            method=method, host=host, headers_raw=headers_raw
+        )
         if rewrite.error is not None:
+            if rewrite.status_code == 502:
+                await self._send_bad_gateway(writer, rewrite.error)
+                return
             logger.warning(
                 "BLOCKED-CREDENTIAL %s http://%s%s — %s", method, host, path, rewrite.error
             )
@@ -836,7 +1128,7 @@ class EgressProxy:
         connect_host = pinned_ip or host
         try:
             upstream_reader, upstream_writer = await asyncio.wait_for(
-                asyncio.open_connection(connect_host, port),
+                _open_upstream(host, connect_host, port),
                 timeout=30,
             )
         except Exception as exc:  # noqa: BLE001 — upstream connect failure maps to 502
@@ -975,16 +1267,19 @@ class EgressProxy:
             ) from exc
         pinned_ip: str | None = None
         for family, _type, _proto, _canon, sockaddr in infos:
-            if family == socket.AF_INET:
-                ip_str = sockaddr[0]
-            elif family == socket.AF_INET6:
-                ip_str = sockaddr[0]
+            if family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            raw_ip = sockaddr[0]
+            if not isinstance(raw_ip, str):
+                raise PermissionError(
+                    f"unparseable address {raw_ip!r} for host {host!r}"
+                ) from None
+            ip_str = raw_ip
+            if family == socket.AF_INET6:
                 # IPv6 stores the address as the first tuple element
                 # already; strip any zone-id suffix like "%en0".
                 if "%" in ip_str:
                     ip_str = ip_str.split("%", 1)[0]
-            else:
-                continue
             try:
                 addr = ipaddress.ip_address(ip_str)
             except ValueError:
@@ -1060,7 +1355,7 @@ class EgressProxy:
                 client_writer.write(data)
                 await client_writer.drain()
                 bytes_written += len(data)
-        except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError) as e:
+        except (TimeoutError, ConnectionResetError, BrokenPipeError) as e:
             exc = e
         return bytes_written, exc
 
@@ -1081,7 +1376,81 @@ class EgressProxy:
         except Exception:  # noqa: BLE001 — response write is best-effort
             pass
 
-    def _rewrite_authorization(self, *, host: str, headers_raw: bytes) -> _AuthRewriteResult:
+    async def _rewrite_authorization_async(
+        self, *, method: str, host: str, headers_raw: bytes
+    ) -> _AuthRewriteResult:
+        """
+        Async wrapper around :meth:`_rewrite_authorization`.
+
+        Resolve matching secrets off-loop. Concurrent requests share one
+        in-flight resolution per provider, including its failure; waiting
+        requests do not occupy executor threads.
+
+        :param method: HTTP method (case-insensitive), e.g. ``"GET"``.
+        :param host: Upstream request host (case-insensitive).
+        :param headers_raw: Raw HTTP header block (CRLF-separated).
+        :returns: The rewrite result.
+        """
+        if not self._cred_by_host:
+            return _AuthRewriteResult(headers=headers_raw, error=None)
+        pending: dict[int, CredentialRewriteRule] = {}
+
+        def defer_auth(rule: CredentialRewriteRule) -> str:
+            pending[id(rule)] = rule
+            return ""
+
+        result = self._rewrite_authorization(
+            method=method, host=host, headers_raw=headers_raw, format_auth=defer_auth
+        )
+        if result.error is not None or not pending:
+            return result
+        try:
+            auth_values = {
+                key: self._format_real_auth(rule, secret=await self._resolve_credential(rule))
+                for key, rule in pending.items()
+            }
+            return self._rewrite_authorization(
+                method=method,
+                host=host,
+                headers_raw=headers_raw,
+                format_auth=lambda rule: auth_values[id(rule)],
+            )
+        except CredentialSourceUnavailable:
+            logger.warning("CREDENTIAL-REFRESH-FAILED %s %s", method, host)
+            return _AuthRewriteResult(
+                headers=b"", error="Credential source unavailable", status_code=502
+            )
+
+    async def _resolve_credential(self, rule: CredentialRewriteRule) -> str:
+        provider = rule.secret_provider
+        if provider is None:
+            return rule.resolve_secret()
+        key = (
+            id(getattr(provider, "__self__", provider)),
+            id(getattr(provider, "__func__", None)),
+        )
+        future = self._credential_resolutions.get(key)
+        if future is None:
+            future = asyncio.get_running_loop().run_in_executor(None, rule.resolve_secret)
+            self._credential_resolutions[key] = future
+
+            def completed(result: asyncio.Future[str]) -> None:
+                if self._credential_resolutions.get(key) is result:
+                    self._credential_resolutions.pop(key)
+                if not result.cancelled():
+                    result.exception()
+
+            future.add_done_callback(completed)
+        return await asyncio.shield(future)
+
+    def _rewrite_authorization(
+        self,
+        *,
+        method: str,
+        host: str,
+        headers_raw: bytes,
+        format_auth: Callable[[CredentialRewriteRule], str] | None = None,
+    ) -> _AuthRewriteResult:
         """
         Attach the real credential to a bound-host request.
 
@@ -1104,14 +1473,28 @@ class EgressProxy:
         left untouched (and suppresses injection), so the proxy never
         clobbers an unrelated credential a tool deliberately sent.
 
+        No injection or swap happens on the loopback/diagnostic verbs in
+        :data:`_CREDENTIAL_INJECTION_FORBIDDEN_METHODS` (``TRACE`` /
+        ``OPTIONS``) — TRACE would reflect the injected secret back into
+        the sandbox, and neither verb can legitimately carry a bound-host
+        credential. The headers are forwarded untouched so any synthetic
+        placeholder the sandbox holds (a harmless fake) passes through
+        without being upgraded to the real secret.
+
+        :param method: HTTP method (case-insensitive), e.g. ``"GET"``.
         :param host: Upstream request host (case-insensitive).
         :param headers_raw: Raw HTTP header block (CRLF-separated).
         :returns: An :class:`_AuthRewriteResult` carrying either the
             (possibly rewritten / injected) headers or a rejection reason.
         """
+        if method.upper() in _CREDENTIAL_INJECTION_FORBIDDEN_METHODS:
+            # Independent of the allowlist and of whether a rule binds this
+            # host: these verbs never receive the real credential.
+            return _AuthRewriteResult(headers=headers_raw, error=None)
         if not self._cred_by_host:
             return _AuthRewriteResult(headers=headers_raw, error=None)
 
+        format_auth = format_auth or self._format_real_auth
         host_key = host.lower()
         host_rule = self._cred_by_host.get(host_key)
         msg = _parse_http_headers(headers_raw)
@@ -1126,8 +1509,9 @@ class EgressProxy:
                     # leave it alone (and don't also inject over it).
                     rewritten.append(value)
                     continue
-                rule = self._cred_by_synthetic.get(synthetic)
-                if rule is None or rule.host != host_key:
+                rules = self._cred_by_synthetic.get(synthetic)
+                rule = rules.get(host_key) if rules is not None else None
+                if rule is None:
                     # A value carrying our placeholder prefix that we don't
                     # recognise for this host. Refuse rather than forward —
                     # this is the leak guard for a compromised sandbox that
@@ -1136,16 +1520,16 @@ class EgressProxy:
                         headers=headers_raw,
                         error="synthetic credential is not allowed for this host",
                     )
-                rewritten.append(self._format_real_auth(rule))
+                rewritten.append(format_auth(rule))
                 changed = True
             if changed:
                 del msg["Authorization"]
                 for value in rewritten:
                     msg["Authorization"] = value
-        elif host_rule is not None:
+        elif host_rule is not None and host_rule.inject_on_missing:
             # Swap-on-access: the request reached a bound host with no
             # Authorization header, so attach the real credential now.
-            msg["Authorization"] = self._format_real_auth(host_rule)
+            msg["Authorization"] = format_auth(host_rule)
             changed = True
         if not changed:
             # Nothing matched — forward the client's bytes untouched rather
@@ -1185,7 +1569,7 @@ class EgressProxy:
         return candidate if candidate.startswith(SYNTHETIC_CREDENTIAL_PREFIX) else None
 
     @staticmethod
-    def _format_real_auth(rule: CredentialRewriteRule) -> str:
+    def _format_real_auth(rule: CredentialRewriteRule, *, secret: str | None = None) -> str:
         """
         Format the real ``Authorization`` value for a matched rule.
 
@@ -1202,10 +1586,11 @@ class EgressProxy:
             ``"Basic <base64(username:real)>"``.
         :raises ValueError: If the rule carries an unsupported scheme.
         """
+        real_secret = rule.resolve_secret() if secret is None else secret
         if rule.scheme == "bearer":
-            return f"Bearer {rule.real_secret}"
+            return f"Bearer {real_secret}"
         if rule.scheme == "token":
-            return f"token {rule.real_secret}"
+            return f"token {real_secret}"
         if rule.scheme == "basic":
             # The parser always populates ``username`` for Basic
             # bindings; fail loud rather than invent one if a malformed
@@ -1214,7 +1599,7 @@ class EgressProxy:
                 raise ValueError(
                     f"basic credential rewrite for host {rule.host!r} is missing a username"
                 )
-            pair = f"{rule.username}:{rule.real_secret}".encode()
+            pair = f"{rule.username}:{real_secret}".encode()
             return "Basic " + base64.b64encode(pair).decode("ascii")
         raise ValueError(f"unsupported credential rewrite scheme: {rule.scheme!r}")
 
@@ -1372,3 +1757,125 @@ class EgressProxy:
         del msg["Keep-Alive"]
         msg["Connection"] = "close"
         return msg.as_bytes(policy=email.policy.HTTP)
+
+    @staticmethod
+    def _apply_max_forwards(method: str, headers_raw: bytes) -> tuple[bool, bytes]:
+        """
+        Enforce ``Max-Forwards`` (RFC 7231 §5.1.2) for TRACE / OPTIONS.
+
+        ``Max-Forwards`` bounds how many intermediaries a TRACE or OPTIONS
+        request may traverse. A conformant intermediary that receives one
+        of these verbs MUST inspect the header before forwarding:
+
+        - value ``0`` (or a malformed value): the proxy is the final
+          recipient and MUST NOT forward — it answers directly.
+        - value ``> 0``: decrement by one, then forward.
+
+        The header is ignored on every other method, so those requests
+        pass through untouched.
+
+        :param method: HTTP method (case-insensitive), e.g. ``"TRACE"``.
+        :param headers_raw: Raw request header block (CRLF-separated).
+        :returns: ``(terminate, headers)``. ``terminate`` is ``True`` when
+            the proxy must answer as the final recipient (the caller must
+            not forward upstream); otherwise ``headers`` is the block to
+            forward, with ``Max-Forwards`` decremented when it was present.
+        """
+        # Normalize here so the guard holds even if a future caller forgets
+        # to upper-case the verb (both current callers already do).
+        if method.upper() not in _MAX_FORWARDS_METHODS:
+            return False, headers_raw
+        msg = _parse_http_headers(headers_raw)
+        raw = msg.get("Max-Forwards")
+        if raw is None:
+            # No hop limit expressed — forward as a transparent hop.
+            return False, headers_raw
+        try:
+            remaining = int(raw.strip())
+        except ValueError:
+            # A malformed count is treated as exhausted: terminate at the
+            # proxy rather than forward an ambiguous hop budget upstream.
+            remaining = 0
+        if remaining <= 0:
+            return True, headers_raw
+        del msg["Max-Forwards"]
+        msg["Max-Forwards"] = str(remaining - 1)
+        return False, msg.as_bytes(policy=email.policy.HTTP)
+
+    @staticmethod
+    def _build_trace_echo(request_line: bytes, headers_raw: bytes) -> bytes:
+        """
+        Reflect a TRACE request as a ``message/http`` payload.
+
+        RFC 7231 §4.3.8 has the final recipient echo the received request
+        so the client can see what arrived. We drop the headers that could
+        carry a secret (``Authorization`` / ``Cookie`` /
+        ``Proxy-Authorization``) so the reflection can never hand a
+        credential back to the caller — the exact leak this hardening
+        exists to prevent.
+
+        :param request_line: The origin-form request line to echo, e.g.
+            ``b"TRACE /path HTTP/1.1\\r\\n"``.
+        :param headers_raw: Raw request header block (CRLF-separated).
+        :returns: The ``message/http`` body: the request line followed by
+            the (sensitive-stripped) header block.
+        """
+        msg = _parse_http_headers(headers_raw)
+        del msg["Authorization"]
+        del msg["Cookie"]
+        del msg["Proxy-Authorization"]
+        return request_line + msg.as_bytes(policy=email.policy.HTTP)
+
+    async def _send_max_forwards_reply(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        request_line: bytes,
+        headers_raw: bytes,
+    ) -> None:
+        """
+        Answer a TRACE / OPTIONS request as the final recipient.
+
+        Called when ``Max-Forwards`` reached zero and the proxy must halt
+        the request instead of forwarding (see :meth:`_apply_max_forwards`).
+        TRACE reflects the received message (``message/http``) with any
+        sensitive headers stripped; OPTIONS reports the proxy's own
+        communication options via ``Allow``.
+
+        Any request body (e.g. an ``OPTIONS`` with ``Content-Length``) is
+        intentionally left undrained: the reply sets ``Connection: close``
+        and the caller tears the connection down, so leftover bytes are
+        discarded rather than mistaken for a pipelined request.
+
+        :param writer: Stream to write the response to (the plaintext
+            client writer, or the MITM ``tls_writer`` inside CONNECT).
+        :param method: ``"TRACE"`` or ``"OPTIONS"`` (upper-case).
+        :param request_line: Origin-form request line, echoed for TRACE.
+        :param headers_raw: Raw request header block, echoed for TRACE.
+        """
+        if method == "TRACE":
+            body = self._build_trace_echo(request_line, headers_raw)
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: message/http\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                b"Connection: close\r\n"
+                b"\r\n" + body
+            )
+        else:  # OPTIONS
+            # This ``Allow`` list is intentionally static and proxy-scoped:
+            # it advertises the verbs the proxy itself answers for as the
+            # final recipient of a ``Max-Forwards: 0`` request, NOT the
+            # origin's capabilities (which are never queried on this path).
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n"
+                b"\r\n"
+            )
+        try:
+            writer.write(resp)
+            await writer.drain()
+        except Exception:  # noqa: BLE001 — response write is best-effort
+            pass

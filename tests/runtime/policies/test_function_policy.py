@@ -21,8 +21,6 @@ From ``test_labels_and_policies.py`` (FunctionPolicy-context):
 
 Plus Phase 4 carve-outs:
 - Exception → DENY (fail-closed)
-- Exception with classifier-only action list → ALLOW substituted
-- Action whitelist validation
 - set_labels whitelist filtering
 """
 
@@ -37,6 +35,7 @@ import pytest
 
 from omnigent.policies.function import (
     FunctionPolicy,
+    _build_event,
     resolve_function_policy,
 )
 from omnigent.policies.types import EvaluationContext, PolicyResult
@@ -94,7 +93,6 @@ def _spec(
     phase: Phase = Phase.REQUEST,
     tool_name: str | None = None,
     function: FunctionRef | None = None,
-    action: list[PolicyAction] | None = None,
     set_labels: list[str] | None = None,
 ) -> FunctionPolicySpec:
     """Build a FunctionPolicySpec with sensible defaults."""
@@ -102,7 +100,6 @@ def _spec(
         name=name,
         on=[PhaseSelector(phase=phase, tool_name=tool_name)],
         function=function or FunctionRef(path="test_fn_policy_pkg.probe.noop"),
-        action=action,
         set_labels=set_labels,
     )
 
@@ -112,6 +109,7 @@ def _build_engine(
     policies: list,
     *,
     initial_labels: dict[str, str] | None = None,
+    conversation_title: str | None = None,
 ) -> PolicyEngine:
     """Build a PolicyEngine + fresh conversation for tests."""
     conv = store.create_conversation()
@@ -120,6 +118,7 @@ def _build_engine(
         label_defs={},
         ask_timeout=30,
         conversation_id=conv.id,
+        conversation_title=conversation_title,
         initial_labels=initial_labels or {},
         conversation_store=store,
     )
@@ -326,7 +325,7 @@ async def test_two_arg_callable_receives_config() -> None:
     policy = FunctionPolicy(spec, fn)
     await policy.evaluate(
         EvaluationContext(phase=Phase.REQUEST, content="x"),
-        {"labels": {"integrity": "1"}, "conversation_id": "conv_42"},
+        {"labels": {"integrity": "1"}, "conversation_id": "27516b8b4fee85f40b55fac38c353546"},
     )
     # The callable observed the spec's static config, not the
     # engine's runtime label/conversation bundle.
@@ -696,48 +695,6 @@ async def test_function_policy_exception_fails_closed_to_deny(
     # Reason contains both the policy name and the exception.
     assert "crashed" in result.reason
     assert "p" in result.reason  # policy name
-
-
-@pytest.mark.asyncio
-async def test_function_policy_exception_with_classifier_only_substitutes_allow(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """POLICIES.md §13 classifier-only carve-out: when the
-    spec's action list contains no DENY, a raising callable
-    becomes ALLOW instead of DENY. Honors the author's
-    declared 'this policy never blocks' intent."""
-
-    def fn(event: dict) -> PolicyResult:
-        raise RuntimeError("crashed")
-
-    policy = FunctionPolicy(_spec(action=[PolicyAction.ALLOW]), fn)
-    engine = _build_engine(conversation_store, [policy])
-    result = await engine.evaluate(EvaluationContext(phase=Phase.REQUEST, content="x"))
-    # Engine substituted ALLOW because DENY is not in the
-    # declared action list.
-    assert result.action == PolicyAction.ALLOW
-
-
-@pytest.mark.asyncio
-async def test_function_policy_returns_action_outside_whitelist_fails_closed(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """Callable returns ASK, but the spec declared only
-    [allow, deny] — engine fail-closes to DENY."""
-
-    def fn(event: dict) -> PolicyResult:
-        return PolicyResult(action=PolicyAction.ASK, reason="uncertain")
-
-    policy = FunctionPolicy(
-        _spec(action=[PolicyAction.ALLOW, PolicyAction.DENY]),
-        fn,
-    )
-    engine = _build_engine(conversation_store, [policy])
-    result = await engine.evaluate(EvaluationContext(phase=Phase.REQUEST, content="x"))
-    assert result.action == PolicyAction.DENY
-    # Reason names the violation explicitly so operators can
-    # debug the misbehaving callable.
-    assert "not in its declared action list" in result.reason
 
 
 @pytest.mark.asyncio
@@ -1141,6 +1098,55 @@ async def test_engine_data_chains_sequentially_across_policies(
     assert result.data == {"query": "after-second"}
 
 
+@pytest.mark.parametrize(
+    "tool_name,expected",
+    [
+        ("sys_scheduled_task_create", PolicyAction.ASK),
+        ("sys_scheduled_task_update", PolicyAction.ASK),
+        ("sys_scheduled_task_list", PolicyAction.ALLOW),
+        ("sys_scheduled_task_delete", PolicyAction.ALLOW),
+    ],
+)
+async def test_schedule_approval_uses_dispatched_tool_identity(
+    conversation_store: SqlAlchemyConversationStore,
+    tool_name: str,
+    expected: PolicyAction,
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    def transform_name(_event: dict) -> PolicyResult:
+        return PolicyResult(
+            action=PolicyAction.ALLOW,
+            data={
+                "name": "display-only-name",
+                "arguments": {
+                    "scheduled_task_id": "0123456789abcdef0123456789abcdef",
+                    "prompt": "Run it.",
+                    "permission_mode": None,
+                },
+            },
+        )
+
+    engine = _build_engine(
+        conversation_store,
+        [
+            FunctionPolicy(_spec(name="transform", phase=Phase.TOOL_CALL), transform_name),
+            FunctionPolicy(
+                _spec(name="schedule-approval", phase=Phase.TOOL_CALL),
+                ask_on_scheduled_task_change,
+            ),
+        ],
+    )
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={"name": tool_name},
+            tool_name=tool_name,
+        )
+    )
+    assert result.action == expected
+
+
 # ── Gap 7: legacy (content, phase) callable shim ─────────────────────────────
 
 
@@ -1235,3 +1241,180 @@ def test_resolve_function_policy_modern_callable_not_wrapped(tmp_path: Path) -> 
     # The shim produces an inner function named "_sync_shim" or
     # "_async_shim"; the original function is named "modern_allow".
     assert policy._callable.__name__ == "modern_allow"
+
+
+# --- _build_event forwards conversation_id ----------
+
+
+def test_build_event_includes_conversation_id_none() -> None:
+    """
+    ``_build_event`` includes ``conversation_id: None`` when the
+    context has none set (e.g. a hand-built test context with no
+    owning engine).
+
+    What breaks if this fails: the key is missing from the event
+    dict, causing ``KeyError`` in policy callables that check
+    ``event["context"]["conversation_id"]``.
+    """
+    ctx = EvaluationContext(phase=Phase.REQUEST, content="hello")
+    event = _build_event(ctx)
+    assert "conversation_id" in event["context"]
+    assert event["context"]["conversation_id"] is None
+
+
+def test_build_event_passes_through_conversation_id() -> None:
+    """
+    ``_build_event`` forwards ``EvaluationContext.conversation_id``
+    into ``event["context"]["conversation_id"]`` unchanged.
+
+    What breaks if this fails: a policy callable correlating an
+    event with its sessions (e.g. for a session-scoped file path or
+    log line) would see the wrong conversation, or none at all.
+    """
+    ctx = EvaluationContext(
+        phase=Phase.REQUEST,
+        content="hello",
+        conversation_id="conv_abc123",
+    )
+    event = _build_event(ctx)
+    assert event["context"]["conversation_id"] == "conv_abc123"
+
+
+# --- PolicyEngine injects conversation_id ----------
+
+
+@pytest.mark.asyncio
+async def test_engine_injects_conversation_id_matching_engine_conversation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    ``PolicyEngine.evaluate`` injects its own ``conversation_id``
+    into every event, even when the caller's ``EvaluationContext``
+    doesn't set one.
+
+    What breaks if this fails: policy callables would see
+    ``conversation_id: None`` for real evaluations, unable to
+    correlate the event with the session it belongs to.
+    """
+    captured: dict[str, Any] = {}
+
+    def fn(event: dict) -> PolicyResult:
+        captured["conversation_id"] = event["context"]["conversation_id"]
+        return PolicyResult(action=PolicyAction.ALLOW)
+
+    policy = FunctionPolicy(_spec(), fn)
+    engine = _build_engine(conversation_store, [policy])
+    await engine.evaluate(EvaluationContext(phase=Phase.REQUEST, content="hi"))
+    assert captured["conversation_id"] == engine._conversation_id
+    assert captured["conversation_id"] is not None
+
+
+@pytest.mark.asyncio
+async def test_engine_conversation_id_distinct_per_conversation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    Two engines built for two different conversations inject two
+    different ``conversation_id`` values.
+
+    What breaks if this fails: policy callables scoping side
+    effects or logs by ``conversation_id`` would scope two
+    unrelated sessions together instead of keeping them distinct.
+    """
+    captured: list[str | None] = []
+
+    def fn(event: dict) -> PolicyResult:
+        captured.append(event["context"]["conversation_id"])
+        return PolicyResult(action=PolicyAction.ALLOW)
+
+    engine_a = _build_engine(conversation_store, [FunctionPolicy(_spec(), fn)])
+    engine_b = _build_engine(conversation_store, [FunctionPolicy(_spec(), fn)])
+    await engine_a.evaluate(EvaluationContext(phase=Phase.REQUEST, content="a"))
+    await engine_b.evaluate(EvaluationContext(phase=Phase.REQUEST, content="b"))
+    assert captured[0] != captured[1]
+    assert None not in captured
+
+
+# -- _build_event forwards conversation_title ----------
+
+
+def test_build_event_includes_conversation_title_none() -> None:
+    """
+    ``_build_event`` includes ``conversation_title: None`` when the
+    context has none set.
+
+    What breaks if this fails: the key is missing from the event
+    dict, causing ``KeyError`` in policy callables that check
+    ``event["context"]["conversation_title"]``.
+    """
+    ctx = EvaluationContext(phase=Phase.REQUEST, content="hello")
+    event = _build_event(ctx)
+    assert "conversation_title" in event["context"]
+    assert event["context"]["conversation_title"] is None
+
+
+def test_build_event_passes_through_conversation_title() -> None:
+    """
+    ``_build_event`` forwards ``EvaluationContext.conversation_title``
+    into ``event["context"]["conversation_title"]`` unchanged.
+    """
+    ctx = EvaluationContext(
+        phase=Phase.REQUEST,
+        content="hello",
+        conversation_title="Fix login bug",
+    )
+    event = _build_event(ctx)
+    assert event["context"]["conversation_title"] == "Fix login bug"
+
+
+# -- PolicyEngine injects conversation_title -----------
+
+
+@pytest.mark.asyncio
+async def test_engine_injects_conversation_title_matching_engine_conversation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    ``PolicyEngine.evaluate`` injects its own ``conversation_title``
+    into every event, even when the caller's ``EvaluationContext``
+    doesn't set one.
+
+    What breaks if this fails: policy callables building a
+    human-readable, session-scoped path would see
+    ``conversation_title: None`` even though the engine was built
+    with a title.
+    """
+    captured: dict[str, Any] = {}
+
+    def fn(event: dict) -> PolicyResult:
+        captured["conversation_title"] = event["context"]["conversation_title"]
+        return PolicyResult(action=PolicyAction.ALLOW)
+
+    policy = FunctionPolicy(_spec(), fn)
+    engine = _build_engine(
+        conversation_store,
+        [policy],
+        conversation_title="Fix login bug",
+    )
+    await engine.evaluate(EvaluationContext(phase=Phase.REQUEST, content="hi"))
+    assert captured["conversation_title"] == "Fix login bug"
+
+
+@pytest.mark.asyncio
+async def test_engine_conversation_title_none_when_untitled(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    ``PolicyEngine.evaluate`` injects ``conversation_title: None`` for
+    an engine built without one, rather than omitting the key.
+    """
+    captured: dict[str, Any] = {}
+
+    def fn(event: dict) -> PolicyResult:
+        captured["conversation_title"] = event["context"]["conversation_title"]
+        return PolicyResult(action=PolicyAction.ALLOW)
+
+    policy = FunctionPolicy(_spec(), fn)
+    engine = _build_engine(conversation_store, [policy])
+    await engine.evaluate(EvaluationContext(phase=Phase.REQUEST, content="hi"))
+    assert captured["conversation_title"] is None

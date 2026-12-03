@@ -6,6 +6,22 @@ import json
 from typing import Any
 
 from omnigent.tools.base import Tool, ToolContext
+from omnigent.tools.builtins._arguments import parse_json_object_arguments
+
+
+def _parse_limit(value: Any) -> tuple[int | None, str | None]:
+    """
+    Validate and clamp the optional result limit.
+
+    Matches the public contract: default 20, maximum 100, positive integers only.
+    """
+    if value is None:
+        return 20, None
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None, "'limit' must be an integer"
+    if value < 1:
+        return None, "'limit' must be at least 1"
+    return min(value, 100), None
 
 
 class ListFilesTool(Tool):
@@ -20,9 +36,9 @@ class ListFilesTool(Tool):
     @classmethod
     def name(cls) -> str:
         """
-        :returns: ``"list_files"``.
+        :returns: ``"sys_files_list"``.
         """
-        return "list_files"
+        return "sys_files_list"
 
     @classmethod
     def description(cls) -> str:
@@ -33,7 +49,7 @@ class ListFilesTool(Tool):
             "List files that have been uploaded or created. "
             "Returns file metadata: ID, filename, size, and "
             "creation time. Use the file_id to download content "
-            "with download_file."
+            "with sys_files_download."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -45,12 +61,12 @@ class ListFilesTool(Tool):
         return {
             "type": "function",
             "function": {
-                "name": "list_files",
+                "name": "sys_files_list",
                 "description": (
                     "List files that have been uploaded or created. "
                     "Returns file metadata: ID, filename, size, and "
                     "creation time. Use the file_id to download content "
-                    "with download_file."
+                    "with sys_files_download."
                 ),
                 "parameters": {
                     "type": "object",
@@ -82,9 +98,23 @@ class ListFilesTool(Tool):
         :param ctx: Server-side execution context (unused).
         :returns: JSON string with file list and pagination info.
         """
-        args: dict[str, Any] = json.loads(arguments)
-        limit = min(args.get("limit", 20), 100)
+        args, error = parse_json_object_arguments(arguments)
+        if error is not None:
+            return json.dumps({"error": error})
+        assert args is not None
+
+        limit, error = _parse_limit(args.get("limit"))
+        if error is not None:
+            return json.dumps({"error": error})
+        assert limit is not None
+
         after = args.get("after")
+        if after is not None and not isinstance(after, str):
+            return json.dumps({"error": "'after' must be a string"})
+
+        conversation_id = ctx.conversation_id
+        if conversation_id is None:
+            return json.dumps({"error": "sys_files_list requires a conversation_id"})
 
         from omnigent.runtime import get_file_store
 
@@ -99,7 +129,7 @@ class ListFilesTool(Tool):
             after=after,
             before=None,
             order="desc",
-            session_id=ctx.conversation_id,
+            session_id=conversation_id,
             include_unscoped=True,
         )
 

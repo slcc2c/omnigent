@@ -1,4 +1,4 @@
-"""Unit tests for list_files and download_file builtin tools."""
+"""Unit tests for the sys_files_list and sys_files_download tools."""
 
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ class _FakeFile:
     :param created_at: Unix timestamp.
     :param session_id: Owning session/conversation id, or ``None``
         for global (unscoped) files.
+    :param blob_key: Artifact-store key for the bytes, or ``None`` to
+        read them under ``id`` (matches :class:`StoredFile`).
     """
 
     id: str
@@ -36,6 +38,7 @@ class _FakeFile:
     content_type: str | None
     created_at: int
     session_id: str | None = None
+    blob_key: str | None = None
 
 
 @dataclass
@@ -146,7 +149,7 @@ def tool_ctx(tmp_path: Path) -> ToolContext:
     )
 
 
-# ── list_files tests ─────────────────────────────────────
+# ── sys_files_list tests ─────────────────────────────────────
 
 
 def test_list_files_returns_metadata(
@@ -154,7 +157,7 @@ def test_list_files_returns_metadata(
     tool_ctx: ToolContext,
 ) -> None:
     """
-    list_files returns file metadata for session-owned files.
+    sys_files_list returns file metadata for session-owned files.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tool_ctx: Tool execution context.
@@ -184,7 +187,7 @@ def test_list_files_empty(
     tool_ctx: ToolContext,
 ) -> None:
     """
-    list_files returns empty list when no files exist.
+    sys_files_list returns empty list when no files exist.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tool_ctx: Tool execution context.
@@ -200,12 +203,63 @@ def test_list_files_empty(
     assert result["files"] == []
 
 
+def test_list_files_allows_empty_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_ctx: ToolContext,
+) -> None:
+    """
+    sys_files_list has no required arguments, so an empty argument
+    string should behave like an empty JSON object.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tool_ctx: Tool execution context.
+    """
+    monkeypatch.setattr(
+        "omnigent.runtime.get_file_store",
+        lambda: _FakeFileStore(
+            [
+                _FakeFile(
+                    "file_1",
+                    "report.pdf",
+                    1024,
+                    "application/pdf",
+                    1000,
+                    session_id="conv_alice",
+                ),
+            ]
+        ),
+    )
+
+    tool = ListFilesTool()
+    result = json.loads(tool.invoke("", tool_ctx))
+
+    assert result["files"][0]["file_id"] == "file_1"
+
+
+@pytest.mark.parametrize("arguments", ["not-json", "[]"])
+def test_list_files_rejects_malformed_arguments(
+    arguments: str,
+    tool_ctx: ToolContext,
+) -> None:
+    """
+    Malformed or non-object arguments return a JSON error instead
+    of raising out of the tool invocation.
+
+    :param arguments: Raw tool argument string.
+    :param tool_ctx: Tool execution context.
+    """
+    tool = ListFilesTool()
+    result = json.loads(tool.invoke(arguments, tool_ctx))
+
+    assert "error" in result
+
+
 def test_list_files_respects_limit(
     monkeypatch: pytest.MonkeyPatch,
     tool_ctx: ToolContext,
 ) -> None:
     """
-    list_files caps at the requested limit.
+    sys_files_list caps at the requested limit.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tool_ctx: Tool execution context.
@@ -225,12 +279,76 @@ def test_list_files_respects_limit(
     assert len(result["files"]) == 5
 
 
+def test_list_files_caps_limit_at_100(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_ctx: ToolContext,
+) -> None:
+    """
+    sys_files_list clamps oversized limits to the documented maximum.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tool_ctx: Tool execution context.
+    """
+    files = [
+        _FakeFile(f"file_{i}", f"f{i}.txt", 100, None, i, session_id="conv_alice")
+        for i in range(150)
+    ]
+    monkeypatch.setattr(
+        "omnigent.runtime.get_file_store",
+        lambda: _FakeFileStore(files),
+    )
+
+    tool = ListFilesTool()
+    result = json.loads(tool.invoke('{"limit": 150}', tool_ctx))
+
+    assert len(result["files"]) == 100
+
+
+@pytest.mark.parametrize("limit", [0, -1, "5", True])
+def test_list_files_rejects_invalid_limit(
+    limit: object,
+    tool_ctx: ToolContext,
+) -> None:
+    """
+    Invalid limits are rejected before they reach the store.
+
+    :param limit: Invalid limit value to encode in the tool call.
+    :param tool_ctx: Tool execution context.
+    """
+    tool = ListFilesTool()
+    result = json.loads(tool.invoke(json.dumps({"limit": limit}), tool_ctx))
+
+    assert "error" in result
+    assert "limit" in result["error"]
+
+
+def test_list_files_rejects_non_string_after(tool_ctx: ToolContext) -> None:
+    """
+    The pagination cursor must be a string file id.
+
+    :param tool_ctx: Tool execution context.
+    """
+    tool = ListFilesTool()
+    result = json.loads(tool.invoke('{"after": 123}', tool_ctx))
+
+    assert result == {"error": "'after' must be a string"}
+
+
+def test_list_files_requires_conversation_id() -> None:
+    tool = ListFilesTool()
+    ctx = ToolContext(task_id="task_test", agent_id="agent_test")
+
+    result = json.loads(tool.invoke("{}", ctx))
+
+    assert result == {"error": "sys_files_list requires a conversation_id"}
+
+
 def test_list_files_excludes_other_sessions(
     monkeypatch: pytest.MonkeyPatch,
     tool_ctx: ToolContext,
 ) -> None:
     """
-    list_files only returns files belonging to the calling
+    sys_files_list only returns files belonging to the calling
     conversation — files from other sessions are invisible.
 
     Regression test for file enumeration across sessions.
@@ -259,7 +377,20 @@ def test_list_files_excludes_other_sessions(
     assert "file_g" in returned_ids, "Global (unscoped) files must be visible"
 
 
-# ── download_file tests ──────────────────────────────────
+# ── sys_files_download tests ──────────────────────────────────
+
+
+def test_download_schema_describes_the_text_result_agents_receive() -> None:
+    """
+    The advertised description matches the runner's result, the file's content as
+    text, and promises neither a saved local path nor intact binary content.
+    """
+    function = DownloadFileTool().get_schema()["function"]
+
+    assert function["description"] == DownloadFileTool.description()
+    assert "return its content as text" in function["description"]
+    assert "binary content is not returned intact" in function["description"]
+    assert "path" not in function["description"]
 
 
 def test_download_file_saves_to_workspace(
@@ -267,7 +398,7 @@ def test_download_file_saves_to_workspace(
     tool_ctx: ToolContext,
 ) -> None:
     """
-    download_file retrieves content and writes it to the workspace.
+    sys_files_download retrieves content and writes it to the workspace.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tool_ctx: Tool execution context.
@@ -307,27 +438,60 @@ def test_download_file_saves_to_workspace(
 
 
 @pytest.mark.parametrize(
+    "destination",
+    [
+        "/root/.ssh/authorized_keys",
+        "../../etc/cron.d/x",
+    ],
+)
+def test_download_file_rejects_unsupported_destination(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_ctx: ToolContext,
+    destination: str,
+) -> None:
+    """
+    A removed ``destination`` argument is rejected before any write.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tool_ctx: Tool execution context.
+    :param destination: Absolute or traversing destination to reject.
+    """
+
+    def fail_on_write(path: Path, _data: bytes) -> int:
+        pytest.fail(f"unexpected write to {path}")
+
+    monkeypatch.setattr(Path, "write_bytes", fail_on_write)
+
+    tool = DownloadFileTool()
+    assert tool.get_schema()["function"]["parameters"]["additionalProperties"] is False
+    result = json.loads(
+        tool.invoke(
+            json.dumps({"file_id": "file_evil", "destination": destination}),
+            tool_ctx,
+        )
+    )
+
+    assert result == {"error": "unsupported argument(s): 'destination'"}
+
+
+@pytest.mark.parametrize(
     "malicious_filename",
     [
         "../escape.txt",
         "../../escape.txt",
-        "foo/../../bar.txt",
+        "../../etc/cron.d/x",
+        "nested/file.txt",
+        r"nested\file.txt",
         "/etc/passwd",
-        "/tmp/abs-escape.txt",
     ],
 )
-def test_download_file_confines_untrusted_filename_to_workspace(
+def test_download_file_rejects_path_bearing_store_filename(
     monkeypatch: pytest.MonkeyPatch,
     tool_ctx: ToolContext,
     malicious_filename: str,
 ) -> None:
     """
-    A malicious stored filename cannot write outside the workspace.
-
-    The stored filename is untrusted metadata (persisted verbatim from
-    whoever uploaded the file). Traversal sequences and absolute paths
-    must be reduced to a basename and confined to the workspace, never
-    escaping it.
+    A path-bearing stored filename is rejected before any write.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tool_ctx: Tool execution context.
@@ -354,60 +518,15 @@ def test_download_file_confines_untrusted_filename_to_workspace(
         lambda: _FakeArtifactStore({"file_evil": content}),
     )
 
+    def fail_on_write(path: Path, _data: bytes) -> int:
+        pytest.fail(f"unexpected write to {path}")
+
+    monkeypatch.setattr(Path, "write_bytes", fail_on_write)
+
     tool = DownloadFileTool()
     result = json.loads(tool.invoke('{"file_id": "file_evil"}', tool_ctx))
 
-    # The write must land strictly inside the workspace.
-    saved = Path(result["path"])
-    workspace = tool_ctx.workspace
-    assert workspace is not None
-    assert saved.resolve().is_relative_to(workspace.resolve())
-    # Nothing was written outside the workspace.
-    assert not Path("/etc/passwd").is_symlink()
-    assert saved.exists()
-    assert saved.read_bytes() == content
-
-
-def test_download_file_basenames_store_filename(
-    monkeypatch: pytest.MonkeyPatch,
-    tool_ctx: ToolContext,
-) -> None:
-    """
-    A filename with leading directory components is saved by basename.
-
-    :param monkeypatch: Pytest monkeypatch fixture.
-    :param tool_ctx: Tool execution context.
-    """
-    content = b"report-bytes"
-    monkeypatch.setattr(
-        "omnigent.runtime.get_file_store",
-        lambda: _FakeFileStore(
-            [
-                _FakeFile(
-                    "file_nested",
-                    "reports/2026/q2.csv",
-                    len(content),
-                    "text/csv",
-                    1000,
-                    session_id="conv_alice",
-                ),
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        "omnigent.runtime.get_artifact_store",
-        lambda: _FakeArtifactStore({"file_nested": content}),
-    )
-
-    tool = DownloadFileTool()
-    result = json.loads(tool.invoke('{"file_id": "file_nested"}', tool_ctx))
-
-    saved = Path(result["path"])
-    workspace = tool_ctx.workspace
-    assert workspace is not None
-    assert saved.name == "q2.csv"
-    assert saved.parent.resolve() == workspace.resolve()
-    assert saved.read_bytes() == content
+    assert result == {"error": "Stored filename must be a single path component."}
 
 
 def test_download_file_not_found(
@@ -415,7 +534,7 @@ def test_download_file_not_found(
     tool_ctx: ToolContext,
 ) -> None:
     """
-    download_file returns error for unknown file_id.
+    sys_files_download returns error for unknown file_id.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tool_ctx: Tool execution context.
@@ -436,12 +555,46 @@ def test_download_file_not_found(
     assert "not found" in result["error"].lower()
 
 
+@pytest.mark.parametrize("arguments", ["", "not-json", "[]"])
+def test_download_file_rejects_invalid_arguments(
+    arguments: str,
+    tool_ctx: ToolContext,
+) -> None:
+    """
+    Invalid raw arguments return a JSON error instead of raising.
+
+    :param arguments: Raw tool argument string.
+    :param tool_ctx: Tool execution context.
+    """
+    tool = DownloadFileTool()
+    result = json.loads(tool.invoke(arguments, tool_ctx))
+
+    assert "error" in result
+
+
+@pytest.mark.parametrize("file_id", [123, True])
+def test_download_file_rejects_non_string_file_id(
+    file_id: object,
+    tool_ctx: ToolContext,
+) -> None:
+    """
+    ``file_id`` must be a string before querying the file store.
+
+    :param file_id: Invalid file id value.
+    :param tool_ctx: Tool execution context.
+    """
+    tool = DownloadFileTool()
+    result = json.loads(tool.invoke(json.dumps({"file_id": file_id}), tool_ctx))
+
+    assert result == {"error": "'file_id' must be a string"}
+
+
 def test_download_file_missing_content(
     monkeypatch: pytest.MonkeyPatch,
     tool_ctx: ToolContext,
 ) -> None:
     """
-    download_file returns error when metadata exists but content is missing.
+    sys_files_download returns error when metadata exists but content is missing.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tool_ctx: Tool execution context.
@@ -478,7 +631,7 @@ def test_download_file_rejects_cross_session_file(
     tool_ctx: ToolContext,
 ) -> None:
     """
-    download_file rejects a file that belongs to a different session.
+    sys_files_download rejects a file that belongs to a different session.
 
     Regression test for cross-user file download via
     leaked file_id.
@@ -520,7 +673,7 @@ def test_download_file_allows_global_file(
     tool_ctx: ToolContext,
 ) -> None:
     """
-    download_file allows access to global (unscoped) files from
+    sys_files_download allows access to global (unscoped) files from
     any session.
 
     :param monkeypatch: Pytest monkeypatch fixture.

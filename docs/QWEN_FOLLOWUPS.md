@@ -40,21 +40,17 @@ Tracks pending work and known limitations for the Qwen Code harness
   catalog, so without it they fell back to the wrong 128K default
   (qwen3-coder-plus is 1M). A spec's `executor.context_window` still overrides;
   unrecognized qwen models keep the 128K fallback.
-- **In-session model selection (`/model`).** Switching models mid-session
-  works. The model is fixed in the `qwen --acp` subprocess env
-  (`HARNESS_QWEN_MODEL`) at spawn, so on a `/model` change the runner's
-  `HarnessProcessManager` respawns the harness with the new value — a fresh
-  `QwenExecutor` then opens a new `session/new` carrying the new model. Context
-  survives the respawn because the first turn of the new session replays the
-  prior conversation (see History replay below).
+- **In-session model selection (`/model`).** The requested model is applied to
+  the live ACP session with the standard `session/set_config_option` method and
+  Qwen's advertised `model` config option. The transcript stays in the existing
+  session; `session/new.model` is not used.
 - **History replay on a fresh ACP session.** When the `qwen --acp` subprocess
-  is (re)spawned — first turn, a `/model` switch, or a `Session not found`
+  is (re)spawned — first turn, a process restart, or a `Session not found`
   reset — qwen holds none of the earlier conversation (it lived in the dead
   process). `run_turn` normally sends only the latest user turn, so the first
   turn of any fresh session folds the prior transcript into the prompt as a
   labeled `Conversation so far:` block (`_history_prefix`), mirroring
-  `ClaudeSDKExecutor._build_prompt`. Keeps a mid-conversation model switch from
-  dropping the thread. (Same fix applied to the goose ACP harness.)
+  `ClaudeSDKExecutor._build_prompt`. (Same fix applied to the goose ACP harness.)
 - **OS sandbox.** When the spec's `os_env.sandbox` is not `none`, the whole
   `qwen` process tree is wrapped in the platform sandbox (bwrap / seatbelt) at
   spawn (`_sandbox_launch_path`), confining qwen's own file/shell tools to the
@@ -129,7 +125,7 @@ comments; this is the *what*, not the *how*.)
 - [ ] **Composer status line: real model + context ring (Web UI).** For
   native-qwen the composer's model/effort chip is currently **hidden** (web UI
   flag `nativeVendorOwnsModel` in `chatStore.sessionBindingPatch` →
-  `ComposerStatusLine` in `ap-web/src/pages/ChatPage.tsx`). It was showing the
+  `ComposerStatusLine` in `web/src/pages/ChatPage.tsx`). It was showing the
   bound spec's *default* model (`claude-sonnet-4-6`) because the qwen-native-ui
   spec sets no model and qwen picks its model inside the vendor TUI (OpenAI-compat
   env / qwen's own `/model`), so Omnigent's `llmModel` was a misleading default.
@@ -182,6 +178,32 @@ comments; this is the *what*, not the *how*.)
   its own checkpoint and emits *only new* events to `--json-file`, so the
   transcript is never re-mirrored — qwen sidesteps the double-mirror problem that
   forced goose-native to start fresh.
+
+- [x] **Carry history into qwen on fork / switch-agent (incl. cross-harness).**
+  Forking a session — or switching its agent — into qwen-native now seeds the new
+  qwen session with the prior conversation, the same way claude-/codex-/pi-native
+  do. qwen-native is registered in `_FORK_HISTORY_NATIVE_HARNESSES`
+  (`server/routes/sessions.py`), so both the fork and switch-agent routes stamp
+  `omnigent.fork.carry_history` and clear `external_session_id` on the clone. On
+  the clone's first launch, `_auto_create_qwen_terminal` calls
+  `_build_qwen_fork_recording`, which fetches the clone's copied Omnigent items
+  (`fetch_all_session_items_for_pi_resume` — harness-neutral) and rebuilds qwen's
+  on-disk recording via `qwen_session_records_from_session_items` +
+  `write_qwen_session_recording`, then forces `--resume`. Because it rebuilds from
+  Omnigent items (not the source's vendor transcript), it works **cross-harness**
+  (claude/pi/codex → qwen). **Key on-disk-format finding:** qwen resolves
+  `--resume <id>` from *three* files, not the `.jsonl` alone — it also needs
+  `chats/<id>.runtime.json` (session index entry) and the project `meta.json`; a
+  bare recording yields the blocking "No saved session found" screen (verified on
+  v0.18.2). The synthesized recording emits only `user`/`assistant` message
+  records (the `system` snapshot records qwen writes live are optional for
+  resume); tool calls are dropped (text turns carry the context). The rebuild is
+  gated on a NULL `external_session_id` so it runs only on the first launch — once
+  the minted id is persisted, later relaunches take the normal resume path and
+  never clobber qwen's live recording (which by then holds post-fork turns). The
+  minted id is the clone's own deterministic `qwen_session_id_for_conversation`,
+  so the resume path recomputes it. Mirrors pi-native's fork rebuild
+  (`_resolve_pi_external_session_id` case 2).
 
 ### Medium
 
@@ -245,17 +267,30 @@ comments; this is the *what*, not the *how*.)
   - *Full route:* spec with `executor.profile: <db-profile>` (or a
     `databricks-*` model), then `omni run`; confirm the runner log's
     `qwen gateway routing:` line shows the Databricks base URL + profile.
-- [ ] **Omnigent tools.** Qwen can only call its own built-in tools; tools
-  defined by Omnigent aren't exposed to it (so they can't be invoked or
-  recorded). Permission gating on qwen's *own* tool calls already works.
-- [ ] **File I/O recording / content policy.** Omnigent now *executes* delegated
+- [x] **Omnigent tools.** Qwen-native now exposes the shared Omnigent MCP relay
+  (`omnigent.claude_native_bridge serve-mcp`, `mcpServers.omnigent`,
+  `trust: true`) to qwen via the `--mcp-config <path>` launch flag (the
+  claude-native model). qwen connects to it on boot, `/mcp` lists it, and the
+  model can call Omnigent's builtin tools (`sys_*`, `load_skill`, `web_fetch`, …).
+  The config lives in the per-session bridge dir, **not** the workspace, so we
+  drop no file in the user's repo, concurrent same-workspace sessions can't
+  collide, and CLI-provided servers are ungated (no "Untrusted MCP server"
+  prompt → no pre-approval step). The token + config are written by
+  `qwen_native_bridge.write_mcp_config`; the live tool surface is advertised by
+  the `tool_relay.json` that `ensure_comment_relay` writes. The `bridge.json`
+  bearer token is written through `_ensure_secure_bridge_dir` (the same
+  owner-only ancestor validation the shared relay applies to token-bearing
+  trees). Permission gating on qwen's *own* tool calls already works.
+- [x] **File I/O recording / content policy.** Omnigent *executes* delegated
   file reads/writes through the `OSEnvironment` (see "File I/O delegation" in
   What works today), so the bytes flow through Omnigent and the sandbox roots are
-  enforced. Still missing on top of that: (a) emitting the I/O into Omnigent's
-  event stream (ToolCall-style records) so it shows in history, and (b) running
-  TOOL_RESULT-phase content policy on the read/written content. Both build on the
-  `_handle_fs_read` / `_handle_fs_write` handlers — the byte-level hook now
-  exists; this is wiring the recording/policy layers onto it.
+  enforced. On top of that the `_handle_fs_read` / `_handle_fs_write` handlers now
+  (a) emit ToolCall-style records onto the turn stream so the I/O shows in
+  history, and (b) run `PHASE_TOOL_RESULT` content policy on the read/written
+  bytes — an explicit deny refuses the op (a write is gated before it happens),
+  failing open otherwise. Result-phase policy here gates on content only: the
+  harness round-trip doesn't carry `request_data`, so the fs tool's identity
+  isn't surfaced to result-phase policy.
 
 > LLM-phase policy (`PHASE_LLM_REQUEST` / `PHASE_LLM_RESPONSE`) is intentionally
 > out of scope: qwen's model calls happen internally over ACP and are opaque to
@@ -265,8 +300,10 @@ comments; this is the *what*, not the *how*.)
 
 - [ ] **More attachment types.** Text files and images now reach the agent;
   still unsupported are binary documents (PDF, etc.) and audio input.
-- [ ] **Session resilience:** cancel a turn mid-flight, recover when the `qwen`
-  subprocess crashes, and resume a session across separate runs.
+- [ ] **Session resilience:** recover when the `qwen` subprocess crashes and
+  resume an ACP session across separate runs. Mid-turn cancellation now sends
+  Qwen's ACP `session/cancel` notification after session setup, with SIGTERM as
+  the fallback before setup or when the notification cannot be sent.
   - *Done in this pass:* dead qwen-native terminals now recreate on attach
     instead of failing 4404, so the embedded pane recovers after a crash or
     deferred-start failure.
@@ -309,7 +346,9 @@ leaves `login_args` / `logout_args` / `status_args` unset so
 
 ### ACP constraints
 
-- Qwen runs its own tools internally (not yet bridged — see Pending work).
+- Qwen runs its own tools internally. ACP `tool_call` / `tool_call_update`
+  notifications are forwarded as informational tool request/completion events,
+  and `agent_thought_chunk` is forwarded as reasoning output.
 - Qwen assigns its own `sessionId`; ours is a hint.
 - ACP has no system-prompt field, so the spec `prompt:` is folded into the
   first user turn.

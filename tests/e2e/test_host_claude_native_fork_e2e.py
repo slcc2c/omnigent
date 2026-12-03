@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import signal
 import subprocess
 import time
 import uuid
@@ -51,6 +50,17 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.e2e._claude_host_support import (
+    _builtin_agent_id,
+    _host_daemon,
+    _launch_runner,
+    _placement,
+    _plant_code_words,
+    _prompt_item_id,
+    _recall_code_words,
+    _rewind,
+    _send_user_message,
+)
 from tests.e2e.conftest import (
     _CLAUDE_CODER_DIR,
     configure_mock_llm,
@@ -64,7 +74,6 @@ from tests.e2e.test_host_claude_native_e2e import (
     _claude_native_agent_id,
     _online_host_id,
     _poll_for_assistant_marker,
-    _spawn_host_daemon,
     _workspace_trusted_in_claude_config,
 )
 
@@ -152,26 +161,6 @@ def _create_native_session(
     return str(resp.json()["id"])
 
 
-def _send_user_message(client: httpx.Client, *, session_id: str, text: str) -> None:
-    """
-    Inject a user message into a claude-native session.
-
-    :param client: HTTP client pointed at the test server.
-    :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
-    :param text: The message body to type into Claude's terminal.
-    :returns: None.
-    """
-    resp = client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
-        },
-        timeout=30.0,
-    )
-    resp.raise_for_status()
-
-
 def _wait_for_external_session_id(client: httpx.Client, *, session_id: str, timeout: float) -> str:
     """
     Poll a session until its ``external_session_id`` is captured.
@@ -203,6 +192,41 @@ def _wait_for_external_session_id(client: httpx.Client, *, session_id: str, time
     )
 
 
+def _wait_for_compaction_item(
+    client: httpx.Client,
+    *,
+    session_id: str,
+    timeout: float,
+) -> dict[str, object]:
+    """Wait until Claude Code's real ``/compact`` persists its boundary.
+
+    :param client: HTTP client pointed at the test server.
+    :param session_id: Source session being compacted.
+    :param timeout: Maximum seconds to wait for the transcript forwarder.
+    :returns: The flattened compaction item from ``GET /items``.
+    :raises AssertionError: If no compaction item appears in time.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = client.get(
+            f"/v1/sessions/{session_id}/items",
+            params={"limit": 100, "order": "desc"},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        compaction = next(
+            (item for item in resp.json().get("data", []) if item.get("type") == "compaction"),
+            None,
+        )
+        if compaction is not None:
+            return dict(compaction)
+        time.sleep(POLL_INTERVAL_S)
+    raise AssertionError(
+        f"Claude Code /compact did not persist a compaction item for "
+        f"{session_id} within {timeout}s"
+    )
+
+
 def _fork_session(
     client: httpx.Client, *, source_id: str, title: str, agent_id: str | None = None
 ) -> str:
@@ -227,76 +251,6 @@ def _fork_session(
     )
     resp.raise_for_status()
     return str(resp.json()["id"])
-
-
-def _builtin_agent_id(client: httpx.Client, name: str) -> str:
-    """
-    Return the id of a built-in agent by name from ``GET /v1/agents``.
-
-    :param client: HTTP client pointed at the test server.
-    :param name: Built-in agent name, e.g. ``"sdk-chat-builtin"``.
-    :returns: The agent id.
-    :raises AssertionError: If no built-in with that name is registered.
-    """
-    resp = client.get("/v1/agents")
-    resp.raise_for_status()
-    for agent in resp.json()["data"]:
-        if agent["name"] == name:
-            return str(agent["id"])
-    raise AssertionError(f"built-in agent {name!r} not registered on the server")
-
-
-def _launch_runner(
-    client: httpx.Client,
-    *,
-    host_id: str,
-    session_id: str,
-    workspace: Path,
-    git: dict[str, str] | None = None,
-) -> dict[str, object]:
-    """
-    Bind a clone to a host by launching a runner (the resume step).
-
-    Mirrors the directory-picker's ``POST /v1/hosts/{id}/runners`` call.
-    When *git* is set the host creates a worktree off *workspace* and the
-    runner starts there instead.
-
-    :param client: HTTP client pointed at the test server.
-    :param host_id: The online host's id.
-    :param session_id: The clone's session id to bind.
-    :param workspace: Source repo / working directory on the host.
-    :param git: Optional ``{"branch_name": ...}`` worktree block. ``None``
-        binds *workspace* directly (same-dir resume).
-    :returns: The launch response JSON.
-    """
-    body: dict[str, object] = {"session_id": session_id, "workspace": str(workspace)}
-    if git is not None:
-        body["git"] = git
-    resp = client.post(f"/v1/hosts/{host_id}/runners", json=body, timeout=120.0)
-    resp.raise_for_status()
-    return dict(resp.json())
-
-
-@contextmanager
-def _host_daemon(tmp_path: Path, live_server: str) -> Iterator[None]:
-    """
-    Spawn an ``omnigent connect`` daemon for the test's duration.
-
-    :param tmp_path: Per-test temp dir for the daemon log.
-    :param live_server: Test server URL the daemon registers with.
-    :returns: Iterator yielding once the daemon is spawned; SIGTERM'd on
-        exit.
-    """
-    daemon = _spawn_host_daemon(tmp_path=tmp_path, live_server=live_server)
-    try:
-        yield
-    finally:
-        daemon.send_signal(signal.SIGTERM)
-        try:
-            daemon.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            daemon.kill()
-            daemon.wait()
 
 
 def _run_fork_resume_history_check(
@@ -402,6 +356,223 @@ def test_fork_resume_same_dir_carries_history(
                 source_workspace=workspace,
                 resume_workspace=workspace,
                 git=None,
+            )
+
+
+def test_compacted_fork_remaps_boundary_and_continues_with_claude(
+    live_server: str,
+    http_client: httpx.Client,
+    tmp_path: Path,
+) -> None:
+    """A real Claude Code compaction remains valid after fork and resume.
+
+    Runs an actual Claude turn, invokes ``/compact`` in its live TUI,
+    waits for the hook/transcript forwarder to persist the boundary, and
+    forks through the public session API. The fork must remap the boundary
+    to one of its fresh item IDs, then its cloned Claude session must resume
+    and recall the pre-compaction marker.
+    """
+    workspace = tmp_path / "compacted-fork-workspace"
+    workspace.mkdir()
+    marker = f"COMPACT_FORK_{uuid.uuid4().hex[:6].upper()}"
+
+    with _workspaces_trusted_in_claude_config([workspace]):
+        with _host_daemon(tmp_path, live_server):
+            # 1. Launch a real Claude Code session and seed history that must
+            # survive both compaction and the subsequent fork.
+            host_id = _online_host_id(http_client, timeout=30.0)
+            agent_id = _claude_native_agent_id(http_client)
+            source_id = _create_native_session(
+                http_client,
+                agent_id=agent_id,
+                host_id=host_id,
+                workspace=workspace,
+            )
+            _send_user_message(
+                http_client,
+                session_id=source_id,
+                text=f"Remember {marker}. Reply with exactly ACK.",
+            )
+            _poll_for_assistant_marker(
+                http_client,
+                session_id=source_id,
+                marker="ACK",
+                timeout=180.0,
+            )
+            _wait_for_external_session_id(http_client, session_id=source_id, timeout=60.0)
+
+            # 2. Complete the second real turn Claude requires before it will
+            # accept /compact, even with substantial startup instructions.
+            second_ack = f"SECOND_ACK_{uuid.uuid4().hex[:6].upper()}"
+            _send_user_message(
+                http_client,
+                session_id=source_id,
+                text=f"Reply with exactly {second_ack}.",
+            )
+            _poll_for_assistant_marker(
+                http_client,
+                session_id=source_id,
+                marker=second_ack,
+                timeout=180.0,
+            )
+
+            # 3. Invoke Claude Code's real /compact flow and validate the
+            # source cursor before forking through the public session API.
+            compact = http_client.post(
+                f"/v1/sessions/{source_id}/events",
+                json={"type": "compact", "data": {}},
+                timeout=30.0,
+            )
+            assert compact.status_code == 202, (
+                f"compact request returned {compact.status_code}: {compact.text}"
+            )
+            assert compact.json() == {"queued": False}, (
+                f"compact request returned an unexpected acknowledgement: {compact.json()!r}"
+            )
+            source_compaction = _wait_for_compaction_item(
+                http_client,
+                session_id=source_id,
+                timeout=180.0,
+            )
+            source_summary = source_compaction.get("summary")
+            assert isinstance(source_summary, str) and source_summary.strip(), (
+                f"source compaction did not persist a non-empty summary: {source_compaction!r}"
+            )
+            source_boundary_id = source_compaction.get("last_item_id")
+            assert isinstance(source_boundary_id, str) and source_boundary_id, (
+                f"source compaction did not persist a string boundary: {source_compaction!r}"
+            )
+
+            source_items_resp = http_client.get(
+                f"/v1/sessions/{source_id}/items",
+                params={"limit": 100, "order": "asc"},
+                timeout=30.0,
+            )
+            source_items_resp.raise_for_status()
+            source_items = source_items_resp.json()["data"]
+            source_ids = {item["id"] for item in source_items}
+            assert len(source_ids) == len(source_items), "source item IDs must be unique"
+            assert source_boundary_id in source_ids, (
+                f"source compaction boundary {source_boundary_id!r} does not reference a "
+                f"source item; source IDs: {sorted(source_ids)!r}"
+            )
+            source_compactions = [
+                item for item in source_items if item.get("type") == "compaction"
+            ]
+            assert len(source_compactions) == 1, (
+                f"expected exactly one source compaction, got {len(source_compactions)}"
+            )
+
+            # 4. Fork the compacted session and prove every item received a
+            # fresh ID while type/response ordering and the cursor position
+            # were preserved exactly.
+            fork_id = _fork_session(
+                http_client,
+                source_id=source_id,
+                title=f"compacted clone of {source_id}",
+            )
+            assert fork_id != source_id, "fork endpoint returned the source session ID"
+            fork_items_resp = http_client.get(
+                f"/v1/sessions/{fork_id}/items",
+                params={"limit": 100, "order": "asc"},
+                timeout=30.0,
+            )
+            fork_items_resp.raise_for_status()
+            fork_items = fork_items_resp.json()["data"]
+            fork_ids = {item["id"] for item in fork_items}
+            assert len(fork_ids) == len(fork_items), "fork item IDs must be unique"
+            assert len(fork_items) == len(source_items), (
+                f"fork copied {len(fork_items)} items from a {len(source_items)}-item source"
+            )
+            assert source_ids.isdisjoint(fork_ids), (
+                f"fork reused source item IDs: {sorted(source_ids & fork_ids)!r}"
+            )
+
+            source_shape = [(item.get("type"), item.get("response_id")) for item in source_items]
+            fork_shape = [(item.get("type"), item.get("response_id")) for item in fork_items]
+            assert fork_shape == source_shape, (
+                "fork changed ordered item types/response IDs: "
+                f"source={source_shape!r}, fork={fork_shape!r}"
+            )
+
+            fork_compactions = [item for item in fork_items if item.get("type") == "compaction"]
+            assert len(fork_compactions) == 1, (
+                f"expected exactly one fork compaction, got {len(fork_compactions)}"
+            )
+            fork_compaction = fork_compactions[0]
+            assert fork_compaction.get("summary") == source_summary, (
+                "fork did not preserve the source compaction summary"
+            )
+            fork_boundary_id = fork_compaction.get("last_item_id")
+            assert isinstance(fork_boundary_id, str) and fork_boundary_id, (
+                f"fork compaction did not persist a string boundary: {fork_compaction!r}"
+            )
+            source_boundary_position = next(
+                index
+                for index, item in enumerate(source_items)
+                if item["id"] == source_boundary_id
+            )
+            expected_fork_boundary_id = fork_items[source_boundary_position]["id"]
+            assert fork_boundary_id == expected_fork_boundary_id, (
+                "fork compaction cursor did not map to the clone of the source boundary: "
+                f"expected {expected_fork_boundary_id!r} at position "
+                f"{source_boundary_position}, got {fork_boundary_id!r}"
+            )
+            assert fork_boundary_id != source_boundary_id, (
+                "fork compaction cursor still references the source item ID"
+            )
+
+            # 5. Resume the cloned real-Claude transcript and demand exact
+            # recall, proving the remapped compacted session remains usable.
+            _launch_runner(
+                http_client,
+                host_id=host_id,
+                session_id=fork_id,
+                workspace=workspace,
+                git=None,
+            )
+            _send_user_message(
+                http_client,
+                session_id=fork_id,
+                text=(
+                    "What marker did I ask you to remember before compaction? "
+                    "Reply with exactly that marker."
+                ),
+            )
+            text = _poll_for_assistant_marker(
+                http_client,
+                session_id=fork_id,
+                marker=marker,
+                timeout=180.0,
+            )
+            assert text.strip() == marker, (
+                f"resumed compacted fork should answer exactly {marker!r}, got {text!r}"
+            )
+
+            # Resuming the compacted transcript must consume its existing
+            # boundary, not run compaction again because older audit items
+            # remain stored on the fork.
+            resumed_items_resp = http_client.get(
+                f"/v1/sessions/{fork_id}/items",
+                params={"limit": 100, "order": "asc"},
+                timeout=30.0,
+            )
+            resumed_items_resp.raise_for_status()
+            resumed_compactions = [
+                item
+                for item in resumed_items_resp.json()["data"]
+                if item.get("type") == "compaction"
+            ]
+            assert len(resumed_compactions) == 1, (
+                "resuming the compacted fork unexpectedly persisted another compaction; "
+                f"got {len(resumed_compactions)}"
+            )
+            resumed_compaction = resumed_compactions[0]
+            assert resumed_compaction["id"] == fork_compaction["id"], (
+                "resume replaced the fork's original compaction record"
+            )
+            assert resumed_compaction.get("last_item_id") == fork_boundary_id, (
+                "resume changed the fork's remapped compaction boundary"
             )
 
 
@@ -634,4 +805,60 @@ def test_fork_native_source_into_sdk_carries_history(
             assert marker in text, (
                 f"SDK clone did not recall {marker!r} (got {text!r}) — the native "
                 "source's transcript was not replayed as context into the SDK clone"
+            )
+
+
+def test_rewind_claude_native_resumes_only_the_earlier_history(
+    live_server: str,
+    http_client: httpx.Client,
+    tmp_path: Path,
+) -> None:
+    """
+    ``/rewind`` in a claude-native session resumes Claude without the later turns.
+
+    The truncated fork drops the source's native-session directive, so the
+    runner rebuilds Claude's transcript from the kept items. A regression
+    that resumed the source's full transcript would let Claude recall the
+    dropped code word; one that launched fresh would forget the kept one.
+    """
+    workspace = tmp_path / "rewind_native_ws"
+    workspace.mkdir()
+    kept = f"KEPTWORD_{uuid.uuid4().hex[:6].upper()}"
+    dropped = f"DROPWORD_{uuid.uuid4().hex[:6].upper()}"
+
+    with _workspaces_trusted_in_claude_config([workspace]):
+        with _host_daemon(tmp_path, live_server):
+            host_id = _online_host_id(http_client, timeout=30.0)
+            agent_id = _claude_native_agent_id(http_client)
+            source_id = _create_native_session(
+                http_client, agent_id=agent_id, host_id=host_id, workspace=workspace
+            )
+            _plant_code_words(http_client, session_id=source_id, words=[kept, dropped])
+            _wait_for_external_session_id(http_client, session_id=source_id, timeout=60.0)
+
+            rewind = _rewind(
+                http_client,
+                source_id=source_id,
+                item_id=_prompt_item_id(http_client, session_id=source_id, fragment=dropped),
+            )
+            assert dropped in rewind.prompt
+            # The fork takes the source's placement; the source keeps its host
+            # and workspace to resume on, but not the runner.
+            assert rewind.placed["runner_id"] is not None, rewind.placed
+            assert _placement(rewind.rewound) == _placement(rewind.placed)
+            assert _placement(rewind.source) == (None, *_placement(rewind.placed)[1:])
+            assert any(f"/c/{rewind.rewound_id}" in text for text in rewind.source_notices)
+            rewound_id = rewind.rewound_id
+
+            reply = _recall_code_words(http_client, session_id=rewound_id, expected=kept)
+            assert dropped not in reply, (
+                f"rewound claude-native session recalled the dropped word {dropped!r}: {reply!r}"
+            )
+
+            # The source keeps its whole conversation and resumes on its host.
+            _launch_runner(http_client, host_id=host_id, session_id=source_id, workspace=workspace)
+            reply = _recall_code_words(http_client, session_id=source_id, expected=dropped)
+            assert kept in reply, (
+                f"source claude-native session forgot the kept word {kept!r} after a rewind: "
+                f"{reply!r}"
             )

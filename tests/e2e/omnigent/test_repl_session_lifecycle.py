@@ -13,7 +13,6 @@ import contextlib
 import os
 import re
 import signal
-import socket
 import subprocess
 import threading
 import time
@@ -26,6 +25,8 @@ import pexpect
 import pytest
 from omnigent_client import OmnigentClient, SessionsChat
 
+from tests._helpers.live_server import find_free_port
+from tests._helpers.polling import poll_until
 from tests.e2e.omnigent._pexpect_harness import (
     PROMPT_READY,
     STATE_SLEEPING,
@@ -33,7 +34,7 @@ from tests.e2e.omnigent._pexpect_harness import (
     ensure_repl_test_theme_env,
     submit_prompt,
 )
-from tests.e2e.omnigent.conftest import configure_mock_llm
+from tests.e2e.omnigent.conftest import configure_mock_llm, set_fallback_mock_llm
 
 _MODEL = "mock-session-lifecycle"
 _HARNESS = "openai-agents"
@@ -132,17 +133,6 @@ class _ServerHandle:
     log_path: Path
 
 
-def _free_port() -> int:
-    """
-    Reserve and release a localhost TCP port.
-
-    :returns: A currently free port number.
-    """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _write_marker_agent(tmp_path: Path, name: str, marker: str) -> Path:
     """
     Write a minimal agent YAML that replies with a fixed marker.
@@ -178,6 +168,8 @@ def _repl_env(
     :returns: Environment dict for ``pexpect.spawn``.
     """
     env = dict(base_env)
+    # This process uses its per-test HOME for daemon state and logs.
+    env.pop("OMNIGENT_DATA_DIR", None)
     env["HOME"] = str(home)
     env["TERM"] = "xterm-256color"
     env["LINES"] = "40"
@@ -309,6 +301,25 @@ def _wait_session_runner_online(
     )
 
 
+def _wait_session_idle(base_url: str, session_id: str, *, timeout: float = 60.0) -> None:
+    """
+    Poll until the session's current turn has finished on the server.
+
+    The REPL can render a reply before the server records the turn as done,
+    so a test that kills the runner waits here first.
+
+    :param base_url: Omnigent server URL.
+    :param session_id: Session id.
+    :param timeout: Max seconds to wait.
+    """
+
+    def idle() -> bool:
+        response = httpx.get(f"{base_url}/v1/sessions/{session_id}", timeout=5.0)
+        return response.status_code == 200 and response.json().get("status") == "idle"
+
+    poll_until(idle, timeout_s=timeout, interval_s=0.25)
+
+
 def _newest_session_id(base_url: str, agent_name: str) -> str:
     """
     Resolve the most recent session id for *agent_name* via the API.
@@ -326,7 +337,7 @@ def _newest_session_id(base_url: str, agent_name: str) -> str:
     """
     resp = httpx.get(
         f"{base_url}/v1/sessions",
-        params={"agent_name": agent_name, "limit": 1},
+        params={"visibility": "all", "agent_name": agent_name, "limit": 1},
         timeout=5.0,
     )
     resp.raise_for_status()
@@ -389,7 +400,7 @@ def _drive_turn(
     # Local flow: parse the lifecycle markers rendered during the turn.
     lifecycle_branch = child.expect(
         [
-            r"POST /v1/sessions multipart bundle",
+            r"POST /v1/sessions json agent_id",
             r"resuming existing session id='([^']+)'",
         ],
         timeout=60,
@@ -444,10 +455,11 @@ def _runner_pid_from_daemon_log(home: Path, runner_id: str) -> int:
     :returns: The runner subprocess pid.
     :raises AssertionError: When the pid is not found in the daemon log.
     """
-    log_dir = home / ".omnigent" / "logs" / "host-daemon"
-    logs = sorted(log_dir.glob("daemon-*.log"))
+    log_root = home / ".omnigent" / "logs"
+    logs = sorted((log_root / "host").glob("host-*.log"))
+    logs += sorted((log_root / "host-daemon").glob("daemon-*.log"))
     if not logs:
-        raise AssertionError(f"no connect-daemon log under {log_dir}")
+        raise AssertionError(f"no connect-daemon log under {log_root}")
     text = "".join(p.read_text(errors="replace") for p in logs)
     matches = re.findall(
         rf"Launched runner {re.escape(runner_id)}\b.*?\(pid=(\d+)\)",
@@ -455,7 +467,7 @@ def _runner_pid_from_daemon_log(home: Path, runner_id: str) -> int:
     )
     if not matches:
         raise AssertionError(
-            f"runner {runner_id!r} launch pid not found in daemon log under {log_dir}"
+            f"runner {runner_id!r} launch pid not found in daemon log under {log_root}"
         )
     return int(matches[-1])
 
@@ -561,7 +573,7 @@ def _running_server(
     :param tmp_path: Per-test temp directory.
     :yields: The server handle.
     """
-    port = _free_port()
+    port = find_free_port()
     base_url = f"http://127.0.0.1:{port}"
     db_path = tmp_path / "server.db"
     artifacts = tmp_path / "artifacts"
@@ -687,7 +699,9 @@ def test_repl_full_session_lifecycle(
     try:
         _wait_ready(child)
         result = _drive_turn(child, "SESSION_LIFECYCLE_OK", mock_llm_server_url)
-        assert result.session_id.startswith("conv_")
+        # Conversation ids are bare 32-char hex (stored in a Uuid16 column);
+        # runner ids keep their runtime ``runner_`` prefix (not a DB id).
+        assert re.fullmatch(r"[0-9a-f]{32}", result.session_id)
         assert result.runner_id.startswith("runner_")
 
         submit_prompt(child, "/history")
@@ -827,16 +841,19 @@ def test_repl_recover_after_runner_death(
                     base_url=server.base_url,
                     agent_name="repl_session_recover",
                 )
+                # Kill between turns: a kill mid-turn fails that turn instead.
+                _wait_session_idle(server.base_url, first_result.session_id)
                 runner_pid = _runner_pid_from_daemon_log(home, first_result.runner_id)
                 os.kill(runner_pid, signal.SIGKILL)
 
+                # A marker of its own, so the first turn's output can't satisfy the match.
                 configure_mock_llm(
                     mock_llm_server_url,
-                    [{"text": "SESSION_RECOVER_OK"}],
+                    [{"text": "SESSION_RECOVERED_AGAIN_OK"}],
                     key=_MODEL,
                 )
                 submit_prompt(child, "respond with the configured marker again")
-                child.expect(re.escape("SESSION_RECOVER_OK"), timeout=_TURN_TIMEOUT)
+                child.expect(re.escape("SESSION_RECOVERED_AGAIN_OK"), timeout=_TURN_TIMEOUT)
                 child.expect([STATE_SLEEPING, PROMPT_READY], timeout=60)
                 recovered_runner_id = _wait_session_runner_online(
                     server.base_url,
@@ -882,6 +899,7 @@ async def test_repl_reasoning_effort_threads_through(
         [{"text": "SESSION_REASONING_OK"}],
         key=_MODEL,
     )
+    set_fallback_mock_llm(mock_llm_server_url, _MODEL, "SESSION_REASONING_OK")
     with _running_server(omnigent_python, omnigent_repo_root, env, tmp_path) as server:
         from omnigent.cli import _bundle
 
@@ -891,7 +909,10 @@ async def test_repl_reasoning_effort_threads_through(
             omnigent_repo_root,
             yaml_path,
             tmp_path,
-            extra_env={k: env[k] for k in ("OPENAI_BASE_URL", "OPENAI_API_KEY") if k in env},
+            extra_env={
+                key: env[key]
+                for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OMNIGENT_CONFIG_HOME")
+            },
         ) as runner_id:
             async with OmnigentClient(base_url=server.base_url) as client:
                 created = await client.sessions.create(bundle, reasoning_effort="high")

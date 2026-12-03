@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
-import types
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +22,7 @@ import pytest
 
 from omnigent.inner.cursor_executor import (
     CursorExecutor,
+    UnresolvableCursorModelError,
     _build_cursor_prompt,
     _normalize_cursor_usage,
     _resolve_model,
@@ -38,6 +39,16 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
+from tests.inner.cursor_sdk_fake import install_fake_cursor_sdk as _install_fake_sdk
+
+
+@pytest.fixture(autouse=True)
+def _workspace_hook_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run as a platform without Cursor filesystem isolation, which keeps the workspace hook.
+
+    The private-home gate used elsewhere is covered in ``test_cursor_policy_gate.py``.
+    """
+    monkeypatch.setattr("omnigent.inner.cursor_executor._policy_gate_supported", lambda: False)
 
 
 def _user(content: str, session_id: str = "conv1") -> Message:
@@ -47,136 +58,6 @@ def _user(content: str, session_id: str = "conv1") -> Message:
 # ---------------------------------------------------------------------------
 # Fake cursor_sdk
 # ---------------------------------------------------------------------------
-
-
-def _install_fake_sdk(
-    monkeypatch: pytest.MonkeyPatch,
-    scripts: list[dict[str, Any]] | None = None,
-    *,
-    create_exc: Exception | None = None,
-) -> dict[str, Any]:
-    """Install a fake ``cursor_sdk`` module and return a capture dict.
-
-    *scripts* is one dict per ``agent.send`` — ``{messages: [...], status,
-    result}``. ``create_exc`` makes ``AsyncAgent.create`` raise (after the
-    bridge launches), to exercise the setup-failure path.
-    """
-    scripts = scripts if scripts is not None else []
-    state: dict[str, Any] = {
-        "create_models": [],
-        "create_api_keys": [],
-        "custom_tools": [],
-        "custom_tool_results": [],
-        "launch_kwargs": [],
-        "sent": [],
-        "closed": 0,
-        "client_closed": 0,
-        "agent_closed": 0,
-    }
-
-    class _FakeRun:
-        def __init__(self, script: dict[str, Any]) -> None:
-            self._script = script
-
-        async def events(self) -> Any:
-            for message in self._script.get("messages", []):
-                yield SimpleNamespace(sdk_message=message, interaction_update=None)
-            for iu in self._script.get("interaction_updates", []):
-                yield SimpleNamespace(sdk_message=None, interaction_update=iu)
-
-        async def cancel(self) -> None:
-            pass  # no-op for tests
-
-        async def wait(self) -> Any:
-            return SimpleNamespace(
-                status=self._script.get("status", "finished"),
-                result=self._script.get("result", ""),
-            )
-
-    class _FakeAgent:
-        def __init__(self, custom_tools: dict[str, Any]) -> None:
-            self._custom_tools = custom_tools
-
-        async def send(self, prompt: str, **kwargs: Any) -> _FakeRun:
-            state["sent"].append(prompt)
-            script = scripts.pop(0)
-            # Invoke on_delta for interaction_updates (mirrors real SDK
-            # which dispatches TurnEndedUpdate via on_delta, not events).
-            options = kwargs.get("options")
-            on_delta = getattr(options, "on_delta", None) if options else None
-            if on_delta and "interaction_updates" in script:
-                for iu in script["interaction_updates"]:
-                    on_delta(iu)
-            for call in script.get("custom_tool_calls", []):
-                tool = self._custom_tools[call["name"]]
-                result = await asyncio.to_thread(
-                    tool.execute,
-                    call.get("args", {}),
-                    call.get("ctx"),
-                )
-                state["custom_tool_results"].append(result)
-            return _FakeRun(script)
-
-        # AsyncAgent exposes close() (a CloseAgent RPC + tool unregister).
-        async def close(self) -> None:
-            state["closed"] += 1
-            state["agent_closed"] += 1
-
-    class _FakeClient:
-        @classmethod
-        async def launch_bridge(cls, **kwargs: Any) -> _FakeClient:
-            state["launch_kwargs"].append(kwargs)
-            return cls()
-
-        # The real AsyncClient exposes ONLY aclose() (no close()); it owns the
-        # bridge subprocess + the daemon tool-callback server, both torn down
-        # there. Deliberately no close() here so a regression that closes the
-        # client via close() fails (AttributeError -> swallowed -> leak).
-        async def aclose(self) -> None:
-            state["closed"] += 1
-            state["client_closed"] += 1
-
-    class _FakeAsyncAgent:
-        @classmethod
-        async def create(
-            cls, *, client: Any, model: Any, api_key: Any, name: Any, local: Any
-        ) -> _FakeAgent:
-            state["create_models"].append(model)
-            state["create_api_keys"].append(api_key)
-            state["custom_tools"].append(dict(local.custom_tools or {}))
-            if create_exc is not None:
-                raise create_exc
-            return _FakeAgent(dict(local.custom_tools or {}))
-
-    class _FakeCustomTool:
-        def __init__(
-            self, execute: Any, description: Any = None, input_schema: Any = None
-        ) -> None:
-            self.execute = execute
-            self.description = description
-            self.input_schema = input_schema
-
-    class _FakeLocalAgentOptions:
-        def __init__(
-            self, cwd: Any = None, custom_tools: Any = None, auto_review: Any = None, **_kw: Any
-        ) -> None:
-            self.cwd = cwd
-            self.custom_tools = custom_tools
-            self.auto_review = auto_review
-            state.setdefault("local_options", []).append(self)
-
-    class _FakeSendOptions:
-        def __init__(self, on_delta: Any = None, **_kw: Any) -> None:
-            self.on_delta = on_delta
-
-    fake = types.ModuleType("cursor_sdk")
-    fake.AsyncClient = _FakeClient  # type: ignore[attr-defined]
-    fake.AsyncAgent = _FakeAsyncAgent  # type: ignore[attr-defined]
-    fake.CustomTool = _FakeCustomTool  # type: ignore[attr-defined]
-    fake.LocalAgentOptions = _FakeLocalAgentOptions  # type: ignore[attr-defined]
-    fake.SendOptions = _FakeSendOptions  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "cursor_sdk", fake)
-    return state
 
 
 def _assistant(text: str) -> SimpleNamespace:
@@ -203,11 +84,91 @@ def _tool(
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_model_drops_databricks_and_defaults_to_auto() -> None:
+def test_resolve_model_drops_databricks_and_defaults_to_auto_smart() -> None:
     assert _resolve_model("gpt-5") == "gpt-5"
-    assert _resolve_model("databricks-claude-sonnet-4-6") == "auto"
-    assert _resolve_model("databricks/kimi") == "auto"
-    assert _resolve_model(None) == "auto"
+    assert _resolve_model("databricks-claude-sonnet-4-6") == "auto-smart"
+    assert _resolve_model("databricks/kimi") == "auto-smart"
+    assert _resolve_model(None) == "auto-smart"
+    assert _resolve_model("auto") == "auto-smart"
+
+
+class _CatalogClient:
+    """Minimal stand-in for ``cursor_sdk.AsyncClient``'s model listing."""
+
+    def __init__(self, entries: list[tuple[str, str]] | None = None, exc: Exception | None = None):
+        self._entries = entries if entries is not None else []
+        self._exc = exc
+
+    async def list_models(self, *, api_key: Any = None) -> list[Any]:
+        if self._exc is not None:
+            raise self._exc
+        return [
+            SimpleNamespace(id=model_id, display_name=display_name)
+            for model_id, display_name in self._entries
+        ]
+
+
+_CATALOG = [
+    ("auto-smart", "Auto"),
+    ("composer-2.5", "Composer 2.5"),
+    ("claude-opus-4-8", "Opus 4.8"),
+    ("gpt-5.5", "GPT-5.5"),
+]
+
+
+async def test_catalog_resolution_accepts_served_ids_verbatim() -> None:
+    """An id the account catalog serves dispatches unchanged."""
+    from omnigent.inner.cursor_executor import _resolve_model_against_catalog
+
+    client = _CatalogClient(_CATALOG)
+    for model_id in ("composer-2.5", "claude-opus-4-8", "gpt-5.5"):
+        assert await _resolve_model_against_catalog(client, model_id, "crsr_x") == model_id
+
+
+async def test_catalog_resolution_maps_display_labels_to_ids() -> None:
+    """A display label naming exactly one catalog entry maps to its id."""
+    from omnigent.inner.cursor_executor import _resolve_model_against_catalog
+
+    client = _CatalogClient(_CATALOG)
+    assert await _resolve_model_against_catalog(client, "Composer", "crsr_x") == "composer-2.5"
+    assert await _resolve_model_against_catalog(client, "Composer 2.5", "crsr_x") == "composer-2.5"
+
+
+async def test_catalog_resolution_canonicalizes_case_and_rejects_ambiguous_labels() -> None:
+    from omnigent.inner.cursor_executor import _resolve_model_against_catalog
+
+    client = _CatalogClient([*_CATALOG, ("composer-3", "Composer 3")])
+    assert await _resolve_model_against_catalog(client, "COMPOSER-2.5", None) == "composer-2.5"
+    with pytest.raises(UnresolvableCursorModelError, match="ambiguous label") as excinfo:
+        await _resolve_model_against_catalog(client, "Composer", None)
+    assert "composer-2.5" in str(excinfo.value)
+    assert "composer-3" in str(excinfo.value)
+
+
+async def test_catalog_resolution_rejects_unknown_ids_with_actionable_error() -> None:
+    """A typo'd or unknown id fails loudly, naming the available models."""
+    from omnigent.inner.cursor_executor import _resolve_model_against_catalog
+
+    client = _CatalogClient(_CATALOG)
+    for bad in ("composr-2.5", "composer-9999", "gpt-not-a-real-model", "my model"):
+        with pytest.raises(UnresolvableCursorModelError) as excinfo:
+            await _resolve_model_against_catalog(client, bad, "crsr_x")
+        assert bad in str(excinfo.value)
+        assert "composer-2.5" in str(excinfo.value)
+
+
+async def test_catalog_resolution_never_blocks_auto_select_or_degrades_loudly() -> None:
+    """auto-smart skips validation; a failing listing degrades, not blocks."""
+    from omnigent.inner.cursor_executor import _resolve_model_against_catalog
+
+    failing = _CatalogClient(exc=RuntimeError("listing unavailable"))
+    assert await _resolve_model_against_catalog(failing, "auto-smart", "crsr_x") == "auto-smart"
+    assert await _resolve_model_against_catalog(failing, "gpt-5.5", "crsr_x") == "gpt-5.5"
+
+    class _Bare:
+        pass
+
+    assert await _resolve_model_against_catalog(_Bare(), "gpt-5.5", "crsr_x") == "gpt-5.5"
 
 
 def test_resolve_model_warns_when_dropping_a_pinned_model(
@@ -218,7 +179,7 @@ def test_resolve_model_warns_when_dropping_a_pinned_model(
     import logging
 
     with caplog.at_level(logging.WARNING, logger="omnigent.inner.cursor_executor"):
-        assert _resolve_model("databricks-claude-opus-4-8") == "auto"
+        assert _resolve_model("databricks-claude-opus-4-8") == "auto-smart"
     assert any(
         r.levelno == logging.WARNING and "not a Cursor model" in r.getMessage()
         for r in caplog.records
@@ -226,7 +187,7 @@ def test_resolve_model_warns_when_dropping_a_pinned_model(
     # No warning when there was no explicit model to honor.
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="omnigent.inner.cursor_executor"):
-        assert _resolve_model(None) == "auto"
+        assert _resolve_model(None) == "auto-smart"
     assert not caplog.records
 
 
@@ -477,14 +438,212 @@ async def test_session_restart_on_system_prompt_change(monkeypatch: pytest.Monke
     assert state["closed"] >= 1
 
 
-async def test_databricks_model_resolved_to_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_databricks_model_resolved_to_auto_smart(monkeypatch: pytest.MonkeyPatch) -> None:
     state = _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
     executor = CursorExecutor(model="databricks-claude-sonnet-4-6", api_key="crsr_x")
     try:
         _ = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
     finally:
         await executor.close()
-    assert state["create_models"] == ["auto"]
+    assert state["create_models"] == ["auto-smart"]
+
+
+@pytest.mark.parametrize(
+    ("spec_model", "override", "expected"),
+    [
+        (None, None, "auto-smart"),
+        ("auto", None, "auto-smart"),
+        ("Composer", None, "composer-2.5"),
+        ("gpt-5.5", None, "gpt-5.5"),
+        ("gpt-5.5", "Composer", "composer-2.5"),
+    ],
+)
+async def test_model_selection_through_spawn_env_and_harness_request(
+    monkeypatch: pytest.MonkeyPatch,
+    spec_model: str | None,
+    override: str | None,
+    expected: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.cursor_harness import _build_cursor_executor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload, TurnContext
+    from omnigent.runtime.workflow import _build_cursor_spawn_env
+    from omnigent.server.schemas import CreateResponseRequest
+    from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
+
+    state = _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    for key in list(os.environ):
+        if key.startswith("HARNESS_CURSOR_"):
+            monkeypatch.delenv(key)
+    spec = AgentSpec(
+        spec_version=1,
+        name="model-test",
+        instructions="Reply briefly.",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "cursor"},
+            model=spec_model,
+            auth=ApiKeyAuth(api_key="crsr_test"),
+        ),
+    )
+    for key, value in _build_cursor_spawn_env(spec).items():
+        monkeypatch.setenv(key, value)
+
+    request = CreateResponseRequest.model_validate_json(
+        json.dumps({"model": "model-test", "model_override": override, "input": "Hello"})
+    )
+    adapter = ExecutorAdapter(executor_factory=_build_cursor_executor)
+    ctx = TurnContext(
+        response_id="model-test", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    monkeypatch.setattr(
+        ctx,
+        "evaluate_policy",
+        AsyncMock(return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")),
+    )
+    try:
+        await adapter.run_turn(request, ctx)
+    finally:
+        await adapter.on_shutdown()
+    assert state["create_models"] == [expected]
+    assert state["create_api_keys"] == ["crsr_test"]
+
+
+@pytest.mark.parametrize("start_with_valid_model", [False, True])
+async def test_rejected_model_closes_bridge_and_same_session_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+    start_with_valid_model: bool,
+) -> None:
+    from omnigent.inner.executor import ExecutorConfig
+
+    scripts = [
+        {"messages": [_assistant("ok")], "result": "ok"} for _ in range(1 + start_with_valid_model)
+    ]
+    state = _install_fake_sdk(monkeypatch, scripts)
+    executor = CursorExecutor(api_key="crsr_x")
+    try:
+        if start_with_valid_model:
+            initial = [
+                event
+                async for event in executor.run_turn(
+                    [_user("hello")], [], "SYS", config=ExecutorConfig(model="Composer")
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in initial)
+        errors = [
+            event
+            async for event in executor.run_turn(
+                [_user("hi")], [], "SYS", config=ExecutorConfig(model="composr-2.5")
+            )
+        ]
+        assert state["create_models"] == ["composer-2.5"] * start_with_valid_model
+        assert state["client_closed"] == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], ExecutorError)
+        assert "composr-2.5" in errors[0].message
+        assert "composer-2.5" in errors[0].message
+
+        recovered = [
+            event
+            async for event in executor.run_turn(
+                [_user("try again")], [], "SYS", config=ExecutorConfig(model="Composer")
+            )
+        ]
+        assert state["create_models"] == ["composer-2.5"] * (1 + start_with_valid_model)
+        assert not any(isinstance(event, ExecutorError) for event in recovered)
+        assert any(isinstance(event, TurnComplete) for event in recovered)
+    finally:
+        await executor.close()
+    assert state["client_closed"] == 2
+    assert state["agent_closed"] == 1 + start_with_valid_model
+
+
+async def test_usage_attributed_to_resolved_id_not_display_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage/cost records the catalog-resolved id, not the requested label."""
+    from omnigent.inner.executor import ExecutorConfig
+
+    turn_ended = SimpleNamespace(
+        type="turn-ended",
+        usage={"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+    )
+    script = {
+        "messages": [_assistant("ok")],
+        "interaction_updates": [turn_ended],
+        "status": "finished",
+        "result": "ok",
+    }
+    _install_fake_sdk(monkeypatch, [script])
+    executor = CursorExecutor(api_key="crsr_x")
+    try:
+        events = [
+            e
+            async for e in executor.run_turn(
+                [_user("hi")], [], "SYS", config=ExecutorConfig(model="Composer")
+            )
+        ]
+    finally:
+        await executor.close()
+    completes = [e for e in events if isinstance(e, TurnComplete)]
+    assert len(completes) == 1 and completes[0].usage is not None
+    assert completes[0].usage["model"] == "composer-2.5"
+
+
+async def test_equivalent_model_selections_reuse_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner.executor import ExecutorConfig
+
+    selections = ["Composer", "Composer 2.5", "COMPOSER-2.5", "composer-2.5", "Composer"]
+    scripts = [{"messages": [_assistant("ok")], "result": "ok"} for _ in selections]
+    state = _install_fake_sdk(monkeypatch, scripts)
+    executor = CursorExecutor(api_key="crsr_x")
+    try:
+        for model in selections:
+            events = [
+                event
+                async for event in executor.run_turn(
+                    [_user("hi")], [], "SYS", config=ExecutorConfig(model=model)
+                )
+            ]
+            assert not any(isinstance(event, ExecutorError) for event in events)
+            assert any(isinstance(event, TurnComplete) for event in events)
+    finally:
+        await executor.close()
+    assert state["create_models"] == ["composer-2.5"]
+    assert len(state["sent"]) == len(selections)
+
+
+async def test_session_restart_on_model_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Switching to a genuinely different model rebuilds the agent."""
+    from omnigent.inner.executor import ExecutorConfig
+
+    scripts = [
+        {"messages": [_assistant("one")], "result": "one"},
+        {"messages": [_assistant("two")], "result": "two"},
+    ]
+    state = _install_fake_sdk(monkeypatch, scripts)
+    executor = CursorExecutor(api_key="crsr_x")
+    try:
+        _ = [
+            e
+            async for e in executor.run_turn(
+                [_user("first")], [], "SYS", config=ExecutorConfig(model="composer-2.5")
+            )
+        ]
+        _ = [
+            e
+            async for e in executor.run_turn(
+                [_user("second")], [], "SYS", config=ExecutorConfig(model="gpt-5.5")
+            )
+        ]
+    finally:
+        await executor.close()
+    assert state["create_models"] == ["composer-2.5", "gpt-5.5"]
+    assert state["closed"] >= 1
 
 
 async def test_api_key_threaded_to_create(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1007,6 +1166,50 @@ def test_normalize_cursor_usage_includes_cache_fields() -> None:
     result = _normalize_cursor_usage(raw, "auto")
     assert result["cache_read_input_tokens"] == 300
     assert result["cache_creation_input_tokens"] == 50
+    # cursor's inputTokens (500) is inclusive of cache read (300) + write (50);
+    # input_tokens must be the non-cached remainder (150) so compute_llm_cost,
+    # which prices the cache buckets additively, does not double-bill them.
+    assert result["input_tokens"] == 150
+
+
+def test_normalize_cursor_usage_subtracts_cache_to_avoid_double_billing() -> None:
+    """``input_tokens`` excludes cached tokens so cache reads/writes aren't billed twice.
+
+    cursor reports ``inputTokens`` inclusive of cache read + write, but
+    ``compute_llm_cost`` requires ``input_tokens`` to be the non-cached portion
+    and prices ``cache_read_input_tokens`` / ``cache_creation_input_tokens``
+    additively. Passing the full inclusive count while also reporting the cache
+    buckets bills the cached tokens twice.
+
+    Regression guard: pre-fix ``input_tokens`` was the full 1000 here.
+    """
+    raw = {
+        "inputTokens": 1000,
+        "outputTokens": 200,
+        "totalTokens": 1200,
+        "cacheReadTokens": 700,
+        "cacheWriteTokens": 50,
+    }
+    result = _normalize_cursor_usage(raw, "auto")
+    # 1000 inclusive - 700 read - 50 write = 250 non-cached input.
+    assert result["input_tokens"] == 250, (
+        f"input_tokens {result['input_tokens']} != 250 — the cache read/write must be "
+        "subtracted from cursor's inclusive inputTokens so compute_llm_cost does not "
+        "double-bill them against the additive cache buckets."
+    )
+    assert result["cache_read_input_tokens"] == 700
+    assert result["cache_creation_input_tokens"] == 50
+    # total_tokens keeps the reported inclusive total; input + read + write
+    # reconstructs it against output, proving cached tokens are counted once.
+    assert result["input_tokens"] + 700 + 50 == 1000
+
+
+def test_normalize_cursor_usage_clamps_when_cache_exceeds_input() -> None:
+    """Malformed cache > input clamps ``input_tokens`` to 0, not negative."""
+    raw = {"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 999}
+    result = _normalize_cursor_usage(raw, "auto")
+    assert result["input_tokens"] == 0
+    assert result["cache_read_input_tokens"] == 999
 
 
 async def test_run_turn_captures_usage_from_turn_ended_update(
@@ -1046,11 +1249,11 @@ async def test_run_turn_captures_usage_from_turn_ended_update(
     assert usage["input_tokens"] == 1000
     assert usage["output_tokens"] == 200
     assert usage["total_tokens"] == 1200
-    assert usage["model"] == "auto"
+    assert usage["model"] == "auto-smart"
 
     # _notify_usage_from_dict was called with the same data.
     assert len(notified) == 1
-    assert notified[0]["model"] == "auto"
+    assert notified[0]["model"] == "auto-smart"
     assert notified[0]["usage"] == usage
 
 
@@ -1327,7 +1530,8 @@ async def test_run_turn_native_tool_handler_approves(
         "result": "Done.",
     }
     _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
+    # Interactive mode keeps per-tool elicitation; auto (default) would skip it.
+    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
     # No policy evaluator — handler alone is sufficient to show the card.
 
     async def _approve(_name: str, _args: dict[str, Any]) -> bool:
@@ -1356,7 +1560,7 @@ async def test_run_turn_native_tool_handler_denies(
         "result": "",
     }
     _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
+    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
 
     async def _deny(_name: str, _args: dict[str, Any]) -> bool:
         return False
@@ -1429,7 +1633,7 @@ async def test_run_turn_native_tool_ask_user_approves(
         "result": "Done.",
     }
     _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
+    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
     executor._policy_evaluator = _policy_ask("PHASE_TOOL_CALL")
 
     async def _approve(_name: str, _args: dict[str, Any]) -> bool:
@@ -1458,7 +1662,7 @@ async def test_run_turn_native_tool_ask_user_denies(
         "result": "",
     }
     _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
+    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
     executor._policy_evaluator = _policy_ask("PHASE_TOOL_CALL")
 
     async def _deny(_name: str, _args: dict[str, Any]) -> bool:
@@ -1473,6 +1677,40 @@ async def test_run_turn_native_tool_ask_user_denies(
     errors = [e for e in events if isinstance(e, ExecutorError)]
     assert len(errors) == 1
     assert not any(isinstance(e, TurnComplete) for e in events)
+
+
+async def test_run_turn_native_tool_auto_mode_skips_elicitation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default ``permission_mode=auto`` skips the web-UI approval card."""
+    script = {
+        "messages": [
+            _assistant("Running."),
+            _tool("bash", "t1", "running", args={"cmd": "ls"}),
+            _tool("bash", "t1", "completed", result="file.txt"),
+            _assistant("Done."),
+        ],
+        "status": "finished",
+        "result": "Done.",
+    }
+    _install_fake_sdk(monkeypatch, [script])
+    executor = CursorExecutor(api_key="crsr_x")  # default permission_mode=auto
+    handler_called = False
+
+    async def _deny(_name: str, _args: dict[str, Any]) -> bool:
+        nonlocal handler_called
+        handler_called = True
+        return False
+
+    executor._elicitation_handler = _deny
+    try:
+        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
+    finally:
+        await executor.close()
+
+    assert not handler_called
+    assert any(isinstance(e, TurnComplete) for e in events)
+    assert not any(isinstance(e, ExecutorError) for e in events)
 
 
 # ---------------------------------------------------------------------------
@@ -1511,9 +1749,14 @@ async def test_ensure_session_writes_hooks_json(
     wrapper = tmp_path / ".cursor" / "omnigent-hook.sh"
     assert wrapper.exists()
     wrapper_text = wrapper.read_text()
-    assert "_OMNIGENT_SERVER_URL='http://127.0.0.1:6767'" in wrapper_text
-    assert "_OMNIGENT_SESSION_ID='conv_test123'" in wrapper_text
+    # Values are shlex-quoted (shell-safe URLs/ids need no quotes).
+    assert "_OMNIGENT_SERVER_URL=http://127.0.0.1:6767" in wrapper_text
+    assert "_OMNIGENT_SESSION_ID=conv_test123" in wrapper_text
     assert "cursor_policy_hook.py" in wrapper_text
+    # The wrapper bakes a one-shot auth + workspace-routing header...
+    assert "_OMNIGENT_AUTH_HEADERS=" in wrapper_text
+    # ...so it must be owner-only (the baked token is never world-readable).
+    assert wrapper.stat().st_mode & 0o777 == 0o700
 
     # auto_review=True must be passed so cursor's own TUI approval prompts
     # are bypassed in favour of the executor's native elicitation card.
@@ -1525,6 +1768,41 @@ async def test_ensure_session_writes_hooks_json(
     # Both files are cleaned up on close.
     assert not hooks_file.exists()
     assert not wrapper.exists()
+
+
+async def test_bridge_spawns_in_workspace_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """The bridge is launched with the process cwd set to the workspace.
+
+    cursor-sdk spawns the bridge subprocess without a ``cwd=``, so it -- and the
+    shell tools Cursor runs in it -- inherit the launching process's directory.
+    The executor must chdir to the declared workspace across the spawn (so
+    commands run in the workspace, not wherever the runner daemon lives) and
+    restore the previous cwd afterwards.
+    """
+    sdk_state = _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    # Workspace differs from the process cwd at launch time.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    daemon_cwd = tmp_path / "daemon-cwd"
+    daemon_cwd.mkdir()
+    monkeypatch.chdir(daemon_cwd)
+    original_cwd = os.getcwd()
+
+    executor = CursorExecutor(api_key="crsr_x", cwd=str(workspace))
+    try:
+        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
+        assert events  # _ensure_session ran
+    finally:
+        await executor.close()
+
+    # The bridge saw the workspace (not the daemon cwd) as its directory...
+    assert len(sdk_state["launch_cwds"]) == 1
+    assert os.path.realpath(sdk_state["launch_cwds"][0]) == os.path.realpath(str(workspace))
+    # ...and the process cwd was restored afterwards.
+    assert os.getcwd() == original_cwd
 
 
 async def test_hooks_json_not_written_without_server_url(
@@ -1576,13 +1854,13 @@ async def test_hooks_json_cleaned_up_on_close(
 
 
 def _fake_evaluate_response(result_action: str, reason: str = "") -> Any:
-    """Build a fake httpx.Response-like object for post_evaluate_with_retry mocks."""
+    """Build a fake (response, error) tuple for post_evaluate_with_retry mocks."""
     payload = {"result": result_action}
     if reason:
         payload["reason"] = reason
     resp = SimpleNamespace()
     resp.json = lambda: payload
-    return resp
+    return resp, None
 
 
 def test_cursor_policy_hook_allow(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1602,7 +1880,7 @@ def test_cursor_policy_hook_allow(monkeypatch: pytest.MonkeyPatch) -> None:
         patch.object(sys, "stdin", io.StringIO(stdin_data)),
         patch.object(sys, "stdout", stdout),
         patch(
-            "omnigent.native_policy_hook.post_evaluate_with_retry",
+            "omnigent.native.native_policy_hook.post_evaluate_with_retry",
             return_value=_fake_evaluate_response("POLICY_ACTION_ALLOW"),
         ),
     ):
@@ -1629,7 +1907,7 @@ def test_cursor_policy_hook_deny(monkeypatch: pytest.MonkeyPatch) -> None:
         patch.object(sys, "stdin", io.StringIO(stdin_data)),
         patch.object(sys, "stdout", stdout),
         patch(
-            "omnigent.native_policy_hook.post_evaluate_with_retry",
+            "omnigent.native.native_policy_hook.post_evaluate_with_retry",
             return_value=_fake_evaluate_response("POLICY_ACTION_DENY", "dangerous command"),
         ),
     ):
@@ -1641,8 +1919,8 @@ def test_cursor_policy_hook_deny(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Bash" in result["agent_message"]
 
 
-def test_cursor_policy_hook_network_error_fails_open(monkeypatch: pytest.MonkeyPatch) -> None:
-    """post_evaluate_with_retry returning None (network error) causes the hook to fail open."""
+def test_cursor_policy_hook_network_error_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """None from post_evaluate_with_retry (network error) fails closed with deny."""
     import io
     from unittest.mock import patch
 
@@ -1658,14 +1936,51 @@ def test_cursor_policy_hook_network_error_fails_open(monkeypatch: pytest.MonkeyP
         patch.object(sys, "stdin", io.StringIO(stdin_data)),
         patch.object(sys, "stdout", stdout),
         patch(
-            "omnigent.native_policy_hook.post_evaluate_with_retry",
-            return_value=None,
+            "omnigent.native.native_policy_hook.post_evaluate_with_retry",
+            return_value=(None, "connection error: simulated"),
         ),
     ):
         cursor_policy_hook.main()
 
     result = json.loads(stdout.getvalue())
-    assert result["permission"] == "allow"
+    assert result["permission"] == "deny"
+    assert "unavailable" in result["agent_message"]
+    assert "connection error: simulated" in result["agent_message"]
+
+
+def test_cursor_policy_hook_malformed_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A policy response whose body isn't valid JSON fails closed with deny."""
+    import io
+    from unittest.mock import patch
+
+    monkeypatch.setenv("_OMNIGENT_SERVER_URL", "http://localhost:6767")
+    monkeypatch.setenv("_OMNIGENT_SESSION_ID", "conv_test")
+
+    stdin_data = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})
+
+    from omnigent.inner import cursor_policy_hook
+
+    def _raise() -> dict[str, object]:
+        raise ValueError("not json")
+
+    resp = SimpleNamespace()
+    resp.json = _raise
+
+    stdout = io.StringIO()
+    with (
+        patch.object(sys, "stdin", io.StringIO(stdin_data)),
+        patch.object(sys, "stdout", stdout),
+        patch(
+            "omnigent.native.native_policy_hook.post_evaluate_with_retry",
+            return_value=(resp, None),
+        ),
+    ):
+        cursor_policy_hook.main()
+
+    result = json.loads(stdout.getvalue())
+    assert result["permission"] == "deny"
+    assert "malformed" in result["agent_message"]
+    assert "Bash" in result["agent_message"]
 
 
 def test_cursor_policy_hook_no_env_fails_open(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1706,7 +2021,7 @@ def test_cursor_policy_hook_ask_fails_closed(monkeypatch: pytest.MonkeyPatch) ->
         patch.object(sys, "stdin", io.StringIO(stdin_data)),
         patch.object(sys, "stdout", stdout),
         patch(
-            "omnigent.native_policy_hook.post_evaluate_with_retry",
+            "omnigent.native.native_policy_hook.post_evaluate_with_retry",
             return_value=_fake_evaluate_response("POLICY_ACTION_ASK", "needs approval"),
         ),
     ):
@@ -1734,7 +2049,7 @@ def test_cursor_policy_hook_uses_long_read_timeout(monkeypatch: pytest.MonkeyPat
     with (
         patch.object(sys, "stdin", io.StringIO(stdin_data)),
         patch.object(sys, "stdout", stdout),
-        patch("omnigent.native_policy_hook.post_evaluate_with_retry", mock_fn),
+        patch("omnigent.native.native_policy_hook.post_evaluate_with_retry", mock_fn),
     ):
         cursor_policy_hook.main()
 

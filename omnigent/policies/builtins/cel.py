@@ -8,9 +8,52 @@ loops, no file I/O.
 The expression receives the full ``PolicyEvent`` dict as an
 ``event`` variable and must return a map with a ``result`` key
 (``"DENY"``, ``"ASK"``, or ``"ALLOW"``) and an optional
-``"reason"`` key. Non-map returns abstain.
+``"reason"`` and/or ``"state_updates"`` key. ``null`` or a map without a
+``result`` abstains; any other value (e.g. a bare ``bool``) abstains and logs
+a warning, because it is almost always a mistake.
+``state_updates`` must be a list of maps shaped
+``{"key": string, "action": "set"|"increment"|"delete"|"append", "value": any}``.
+``value`` is required for ``set``, ``increment``, and ``append``, and ignored
+for ``delete``.
+Keys beginning with ``_policy_`` belong to the runtime and cannot be changed
+by CEL expressions.
 
-Register via the session policy API::
+Register statically in an agent's YAML, or dynamically on a running
+session via the policy API.
+
+Static, in an agent ``config.yaml`` (``policies:`` block, parsed by
+:mod:`omnigent.inner.loader` — ``handler`` + ``factory_params``)::
+
+    policies:
+      block_shell:
+        type: function
+        handler: omnigent.policies.builtins.cel.cel_policy
+        factory_params:
+          expression: >-
+            event.type == "tool_call" && event.data.name == "sys_os_shell"
+            ? {"result": "DENY"} : {"result": "ALLOW"}
+          reason: Shell access is blocked.
+
+Static, in a bundled agent spec (``guardrails.policies``, parsed by
+:mod:`omnigent.spec.parser` — note the different spelling: a
+``function`` mapping with ``path`` + ``arguments``; this parser does
+NOT read ``factory_params``)::
+
+    guardrails:
+      policies:
+        block_shell:
+          type: function
+          function:
+            path: omnigent.policies.builtins.cel.cel_policy
+            arguments:
+              expression: >-
+                event.type == "tool_call" && event.data.name == "sys_os_shell"
+                ? {"result": "DENY"} : {"result": "ALLOW"}
+              reason: Shell access is blocked.
+
+Dynamic, via the session policy API:
+
+.. code-block:: http
 
     POST /v1/sessions/{session_id}/policies
     {
@@ -18,7 +61,7 @@ Register via the session policy API::
         "type": "python",
         "handler": "omnigent.policies.builtins.cel.cel_policy",
         "factory_params": {
-            "expression": "event.type == \\"tool_call\\" && event.data.name == \\"sys_os_shell\\"",
+            "expression": "event.target == 'sys_os_shell' ? {'result': 'DENY'} : null",
             "reason": "Shell access is blocked."
         }
     }
@@ -28,17 +71,44 @@ CEL reference: https://cel.dev/overview/cel-overview
 
 from __future__ import annotations
 
+import functools
 import logging
-from typing import Any
+from collections.abc import Mapping, Sequence
 
 try:
-    from cel_expr_python import cel as _cel
+    import celpy
+    import celpy.celtypes
+    from celpy import Environment, Runner
+    from celpy.adapter import json_to_cel
+    from celpy.celparser import CELParseError
+    from celpy.evaluation import CELEvalError
 except ImportError:
-    _cel = None  # type: ignore[assignment]
+    celpy = None  # type: ignore[assignment]
 
-from omnigent.policies.schema import PolicyCallable, PolicyEvent, PolicyResponse
+from omnigent.policies.schema import (
+    PolicyCallable,
+    PolicyEvent,
+    PolicyResponse,
+    is_reserved_state_key,
+    request_user_text,
+)
 
 _log = logging.getLogger(__name__)
+
+# Engines are rebuilt for every evaluation, so compiled programs are reused
+# across builds from a bounded cache. A multi-KB expression's AST is up to ~1 MB.
+_PROGRAM_CACHE_SIZE = 64
+
+
+def _bounded_cel_error_repr(self: CELEvalError) -> str:
+    """Keep nested error diagnostics independent of argument and AST size."""
+    return f"{type(self).__name__}(line={self.line}, column={self.column})"
+
+
+if celpy is not None:
+    # cel-python embeds error reprs in new errors, exponentially re-escaping them.
+    # Patch the shared type: all()/exists() bypass per-program operator overrides.
+    celpy.CELEvalError.__repr__ = _bounded_cel_error_repr
 
 
 def cel_policy(
@@ -50,8 +120,14 @@ def cel_policy(
 
     The expression must return a map with a ``result`` key
     (``"DENY"``, ``"ASK"``, or ``"ALLOW"``) and an optional
-    ``"reason"`` key. Returning ``None`` or a map without a
-    valid ``result`` abstains (ALLOW).
+    ``"reason"`` and/or ``"state_updates"`` key. Returning ``null``
+    or a map without a valid ``result`` abstains (ALLOW). Other
+    non-decision values (e.g. a bare ``bool``) and unknown ``result``
+    values also abstain, and log a warning once per expression.
+    ``state_updates`` must be a list of maps shaped
+    ``{"key": string, "action": "set"|"increment"|"delete"|"append", "value": any}``.
+    ``value`` is required for ``set``, ``increment``, and ``append``,
+    and ignored for ``delete``.
 
     :param expression: CEL expression evaluated per policy event.
         The ``event`` variable is the full
@@ -62,6 +138,11 @@ def cel_policy(
               ? {"result": "ASK", "reason": "Approve?"}
               : {"result": "ALLOW"}
 
+            {"result": "ALLOW",
+             "state_updates": [
+                 {"key": "call_count", "action": "increment", "value": 1}
+             ]}
+
     :param reason: Fallback reason for DENY/ASK results when
         the map omits a ``"reason"`` key, e.g.
         ``"Shell access is blocked."``.
@@ -69,69 +150,157 @@ def cel_policy(
         :class:`PolicyCallable` contract.
     :raises ValueError: If the expression has CEL syntax errors.
     """
-    if _cel is None:
+    if celpy is None:
         raise ImportError(
-            "cel-expr-python is required for CEL policies but is not installed. "
-            "Install it with: pip install cel-expr-python"
+            "cel-python is required for CEL policies but is not installed. "
+            "Install it with: pip install cel-python"
         )
 
-    env = _cel.NewEnv(variables={"event": _cel.Type.DYN})
+    # Environment() raises the recursion limit deep expressions need; cache
+    # hits skip it, so keep that side effect on every build.
+    Environment()
     try:
-        compiled = env.compile(expression)
-    except RuntimeError as exc:
-        # cel-expr-python raises bare RuntimeError for all compile
-        # failures (syntax errors, undeclared references, etc.) — it
-        # does not expose a more specific exception type.
+        prog = _compile(expression)
+    except CELParseError as exc:
         _log.warning("CEL compile error: %s", exc)
         raise ValueError(f"CEL policy: compile error in expression: {exc}") from exc
 
+    _result_key = celpy.celtypes.StringType("result")
+    _reason_key = celpy.celtypes.StringType("reason")
+    _state_updates_key = celpy.celtypes.StringType("state_updates")
+
     def evaluate(event: PolicyEvent) -> PolicyResponse | None:
-        """
-        Evaluate the CEL expression against a policy event.
-
-        The expression must return a map with a ``result`` key
-        (``"ALLOW"``, ``"DENY"``, or ``"ASK"``). An optional
-        ``"reason"`` key overrides the factory default. Any
-        other return shape (including bool) abstains.
-
-        :param event: The policy event dict.
-        :returns: A :class:`PolicyResponse` dict, or ``None``
-            to abstain.
-        """
-        result = compiled.eval(data={"event": dict(event)})
-
-        # Eval errors (missing field, type mismatch) → abstain.
-        if result.type() == _cel.Type.ERROR:
+        # llm_client is a live object used by Python policy callables;
+        # CEL expressions cannot call methods on it and json_to_cel would
+        # raise ValueError trying to convert it.
+        cel_event = {k: v for k, v in event.items() if k != "llm_client"}
+        # REQUEST-phase ``data`` is now the structured dict
+        # ({"user_content", "attachments"}) from the input gate, but CEL
+        # expressions authored against the request phase expect the user text as
+        # a bare string (e.g. ``event.data.contains("secret")``). Project it back
+        # to that string so existing request-phase CEL policies keep matching — a
+        # map here would silently fail-open (string ops raise -> abstain -> ALLOW,
+        # and ``==`` against a string is just false).
+        if event.get("type") == "request":
+            cel_event["data"] = request_user_text(event.get("data"))
+        try:
+            result = prog.evaluate({"event": json_to_cel(cel_event)})
+        except (CELEvalError, ValueError, TypeError):
             _log.debug(
                 "CEL policy eval error on event type %r, abstaining",
                 event.get("type"),
             )
             return None
 
-        raw = result.value()
-        if not isinstance(raw, dict):
+        if not isinstance(result, celpy.celtypes.MapType):
+            if result is not None and not isinstance(result, celpy.celtypes.NullType):
+                _warn_non_decision(expression, f"a {type(result).__name__} instead of a map")
             return None
 
-        response: dict[str, str] = {k: v.plain_value() for k, v in raw.items()}
-        verdict = response.get("result", "").upper()
+        if _result_key not in result:
+            return None
+        verdict = str(result[_result_key]).upper()
         if verdict not in ("DENY", "ASK", "ALLOW"):
+            # Name only the type: the value can carry event content.
+            result_type = type(result[_result_key]).__name__
+            _warn_non_decision(expression, f"a {result_type} result other than DENY, ASK or ALLOW")
             return None
 
         out: PolicyResponse = {"result": verdict}  # type: ignore[typeddict-item]
-        if "reason" in response:
-            out["reason"] = response["reason"]
+        if _reason_key in result:
+            out["reason"] = str(result[_reason_key])
         elif verdict != "ALLOW":
             out["reason"] = reason
+        if _state_updates_key in result:
+            state_updates = _plain_cel_value(result[_state_updates_key])
+            if not isinstance(state_updates, list):
+                raise TypeError("CEL policy: state_updates must be a list of maps.")
+            # Approval checkpoints may only be written by trusted runtime policies.
+            for update in state_updates:
+                if isinstance(update, dict):
+                    key = update.get("key")
+                    if isinstance(key, str) and is_reserved_state_key(key):
+                        raise ValueError("CEL policy: state_updates cannot change reserved keys.")
+            out["state_updates"] = state_updates  # type: ignore[typeddict-item]
         return out
 
-    return evaluate  # type: ignore[return-value]
+    return evaluate
+
+
+@functools.lru_cache(maxsize=_PROGRAM_CACHE_SIZE)
+def _compile(expression: str) -> Runner:
+    """
+    Parse and program a CEL expression, memoised per process.
+
+    The interpreted runner is reentrant: each ``evaluate`` call builds its
+    own evaluator and activation and only reads the shared AST. Parse
+    errors are not cached, so invalid expressions raise on every call.
+
+    :param expression: CEL source text.
+    :returns: A runner ready to evaluate.
+    :raises CELParseError: If the expression has syntax errors.
+    """
+    env = Environment()
+    return env.program(env.compile(expression))
+
+
+@functools.lru_cache(maxsize=_PROGRAM_CACHE_SIZE)
+def _warn_non_decision(expression: str, description: str) -> None:
+    """
+    Warn that an expression returned a value that is not a decision.
+
+    Memoised so each distinct problem logs once per process rather than on
+    every event, since policy engines are rebuilt for every evaluation.
+
+    :param expression: CEL source text, truncated in the log message.
+    :param description: What the expression returned, e.g.
+        ``"a BoolType instead of a map"``.
+    """
+    _log.warning(
+        "CEL policy expression returned %s, so the policy abstained. "
+        'Return a map such as {"result": "DENY"}. Expression: %.200s',
+        description,
+        expression,
+    )
+
+
+def _plain_cel_value(value: object) -> object:
+    """
+    Convert CEL wrapper values back to JSON-like Python values.
+
+    :param value: A value returned from ``celpy`` evaluation.
+    :returns: A plain ``dict``/``list``/scalar value suitable for
+        :class:`FunctionPolicy` response coercion.
+    """
+    if celpy is not None:
+        if isinstance(value, celpy.celtypes.BoolType):
+            return bool(value)
+        if isinstance(value, celpy.celtypes.NullType):
+            return None
+        if isinstance(value, celpy.celtypes.StringType):
+            return str(value)
+        if isinstance(value, celpy.celtypes.BytesType):
+            return bytes(value)
+        if isinstance(value, (celpy.celtypes.IntType, celpy.celtypes.UintType)):
+            return int(value)
+        if isinstance(value, celpy.celtypes.DoubleType):
+            return float(value)
+    if isinstance(value, Mapping):
+        return {str(_plain_cel_value(k)): _plain_cel_value(v) for k, v in value.items()}
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, Sequence):
+        return [_plain_cel_value(item) for item in value]
+    return value
 
 
 # ── Registry ─────────────────────────────────────────────────────────────────
 
-POLICY_REGISTRY: list[dict[str, Any]] = (
+POLICY_REGISTRY: list[dict[str, object]] = (
     []
-    if _cel is None
+    if celpy is None
     else [
         {
             "handler": "omnigent.policies.builtins.cel.cel_policy",
@@ -141,7 +310,10 @@ POLICY_REGISTRY: list[dict[str, Any]] = (
                 "Evaluate a CEL (Common Expression Language) expression against "
                 "every policy event. The expression receives the full event as "
                 '`event` and must return a map with `result` ("DENY", "ASK", or '
-                '"ALLOW") and optional `reason` keys. '
+                '"ALLOW") plus optional `reason` and/or `state_updates` keys. '
+                "`state_updates` must be a list of maps with `key`, `action`, "
+                'and `value`; valid actions are "set", "increment", "delete", '
+                'and "append". `value` is ignored for "delete". '
                 "CEL is non-Turing-complete and side-effect-free."
             ),
             "params_schema": {
@@ -152,7 +324,16 @@ POLICY_REGISTRY: list[dict[str, Any]] = (
                         "description": (
                             "CEL expression. The `event` variable holds the PolicyEvent dict. "
                             "Must return a map: "
-                            '{"result": "DENY"|"ASK"|"ALLOW", "reason": "..."}. '
+                            '{"result": "DENY"|"ASK"|"ALLOW", "reason": "...", '
+                            '"state_updates": [...]}. '
+                            "`state_updates` must be a list of maps shaped "
+                            '{"key": string, "action": '
+                            '"set"|"increment"|"delete"|"append", "value": any}; '
+                            "`value` is required for set/increment/append and ignored "
+                            "for delete. "
+                            "Keys beginning with `_policy_` are reserved for the runtime. "
+                            "Attempting to update one denies the event and discards this "
+                            "CEL result's entire state-update list. "
                             "Event fields: "
                             'event.type ("request"|"tool_call"|"tool_result"|'
                             '"response"|"llm_request"|"llm_response"|"output_logged"); '

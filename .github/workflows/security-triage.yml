@@ -42,6 +42,7 @@ permissions:
   security-events: write # dismiss CodeQL code-scanning alerts
 
 env:
+  OMNIGENT_CI_PIPELINE: security-triage
   OMNIGENT_SKIP_WEB_UI: "true"
   UV_INDEX_URL: https://pypi.org/simple
   PIP_INDEX_URL: https://pypi.org/simple
@@ -58,7 +59,7 @@ env:
 
 jobs:
   triage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check LLM credentials available
@@ -75,7 +76,7 @@ jobs:
 
       - name: Check out repo
         if: steps.creds.outputs.available == 'true'
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -162,13 +163,13 @@ jobs:
 
       - name: Set up Python
         if: steps.creds.outputs.available == 'true'
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version-file: ".python-version"
 
       - name: Set up uv
         if: steps.creds.outputs.available == 'true'
-        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v3
+        uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
 
@@ -181,24 +182,21 @@ jobs:
 
       - name: Cache virtualenv
         if: steps.creds.outputs.available == 'true'
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}
+          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
 
       - name: Install dependencies
         if: steps.creds.outputs.available == 'true'
-        run: uv sync --extra all --extra dev
+        # The tools-less triage agent emits JSON; no repository checks run.
+        run: uv sync --extra all
 
       - name: Install Claude Code CLI
         if: steps.creds.outputs.available == 'true'
-        env:
-          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
-        run: |
-          mkdir -p "${GITHUB_WORKSPACE}/.cc-cli" && cd "${GITHUB_WORKSPACE}/.cc-cli"
-          npm install --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.170
-          node node_modules/@anthropic-ai/claude-code/install.cjs
-          echo "${GITHUB_WORKSPACE}/.cc-cli/node_modules/.bin" >> "$GITHUB_PATH"
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        with:
+          harness: claude
 
       - name: Write gateway profile (~/.databrickscfg)
         if: steps.creds.outputs.available == 'true'
@@ -222,10 +220,15 @@ jobs:
         if: steps.creds.outputs.available == 'true'
         env:
           GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
+          OMNIGENT_AGENT_MODEL: ${{ vars.OMNIGENT_CI_FAST_ANTHROPIC_MODEL }}
         run: |
+          : "${OMNIGENT_AGENT_MODEL:?Set OMNIGENT_CI_FAST_ANTHROPIC_MODEL}"
           mkdir -p "$HOME/.omnigent"
           python3 -c "
           import pathlib, os, json
+          from omnigent.databricks_ai_gateway import ci_gateway_base_url, ci_request_tags
+          if not ci_request_tags(strict=True).get('pipeline'):
+              raise ValueError('CI pipeline is required')
           gw = os.environ['GATEWAY_BASE_URL']
           cfg = {
               'providers': {
@@ -233,9 +236,9 @@ jobs:
                       'kind': 'gateway',
                       'default': ['anthropic'],
                       'anthropic': {
-                          'base_url': gw + '/anthropic',
+                          'base_url': ci_gateway_base_url(gw, 'anthropic'),
                           'api_key_ref': 'env:LLM_API_KEY',
-                          'models': {'default': 'databricks-claude-sonnet-4-6'},
+                          'models': {'default': os.environ['OMNIGENT_AGENT_MODEL']},
                       },
                   }
               }
@@ -370,6 +373,10 @@ jobs:
               verdict = d.get("verdict")
               conf = float(d.get("confidence", 0) or 0)
               reason = (d.get("reason") or "")[:280]
+              # GitHub caps dismissed_comment at 280 chars, and the
+              # "auto-triage: " prefix counts against that budget -- cap the
+              # whole comment or the Dependabot API rejects it (HTTP 422).
+              comment = f"auto-triage: {reason}"[:280]
               meta = valid[(kind, num)]
 
               if verdict == "serious":
@@ -388,7 +395,7 @@ jobs:
                           f"/repos/{repo}/code-scanning/alerts/{num}",
                           "-f", "state=dismissed",
                           "-f", f"dismissed_reason={CS_REASON[verdict]}",
-                          "-f", f"dismissed_comment=auto-triage: {reason}"], gh_token)
+                          "-f", f"dismissed_comment={comment}"], gh_token)
                   dismissed.append((kind, num, verdict, conf, reason,
                                     "OK" if r.returncode == 0 else f"ERR {r.stderr[:120]}"))
               else:  # dependabot — needs elevated token
@@ -408,15 +415,21 @@ jobs:
                           f"/repos/{repo}/dependabot/alerts/{num}",
                           "-f", "state=dismissed",
                           "-f", f"dismissed_reason={DEP_REASON[verdict]}",
-                          "-f", f"dismissed_comment=auto-triage: {reason}"], elevated)
+                          "-f", f"dismissed_comment={comment}"], elevated)
                   dismissed.append((kind, num, verdict, conf, reason,
                                     "OK" if r.returncode == 0 else f"ERR {r.stderr[:120]}"))
 
           # ── Run summary ──────────────────────────────────────────────────
+          # A row whose status starts with "ERR" is a failed API call, not a
+          # real dismissal -- count it separately so the headline is honest.
+          applied = [x for x in dismissed if not str(x[5]).startswith("ERR")]
+          failed = [x for x in dismissed if str(x[5]).startswith("ERR")]
+          if failed:
+              print(f"::warning::{len(failed)} dismissal(s) failed (API error) -- see run summary")
           out = ["# Security Alert Triage", "",
                  f"- Mode: {'DRY-RUN (no mutations)' if dry_run else 'APPLY'}",
                  f"- Alerts classified: {len(decisions)}",
-                 f"- Auto-dismissed: {len(dismissed)} | Escalated (serious): {len(escalated)} | Left for human: {len(skipped)}",
+                 f"- Auto-dismissed: {len(applied)} | Failed: {len(failed)} | Escalated (serious): {len(escalated)} | Left for human: {len(skipped)}",
                  ""]
           if dismissed:
               out += ["## Dismissed", "", "| kind | # | verdict | conf | status | reason |",
@@ -503,7 +516,7 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: security-triage-logs-${{ github.run_id }}
           path: |

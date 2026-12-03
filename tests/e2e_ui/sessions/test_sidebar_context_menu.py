@@ -30,7 +30,7 @@ def test_right_click_opens_session_actions_menu(
     page: Page,
     seeded_session: tuple[str, str],
 ) -> None:
-    """Right-clicking a row opens the kebab actions and drives the same handlers.
+    """Right-clicking the row or kebab opens and drives the shared actions.
 
     :param page: Playwright page fixture (fresh context per test).
     :param seeded_session: ``(base_url, session_id)`` for a pre-created
@@ -42,6 +42,16 @@ def test_right_click_opens_session_actions_menu(
 
     link = _row_link(page, session_id)
     expect(link).to_be_visible()
+    row = page.locator(f'li[data-sidebar-session-id="{session_id}"]')
+    row.hover()
+
+    # The nested kebab remains a context-menu trigger rather than swallowing
+    # the right click before it reaches the row.
+    row.get_by_test_id("conversation-actions").click(button="right")
+    expect(page.get_by_test_id("rename-conversation")).to_be_visible()
+    expect(page).to_have_url(f"{base_url}/c/{session_id}")
+    page.keyboard.press("Escape")
+    expect(page.get_by_test_id("rename-conversation")).to_have_count(0)
 
     # Right-click the row surface. Radix's ContextMenuTrigger preventDefaults
     # the native contextmenu event and opens the app menu at the cursor.
@@ -50,11 +60,14 @@ def test_right_click_opens_session_actions_menu(
     # The context menu carries the full set of kebab actions — same testids,
     # proving it renders from the shared ConversationMenuItems body. (The kebab
     # DropdownMenu is closed, so these are the context menu's own items.)
-    expect(page.get_by_test_id("share-conversation")).to_be_visible()
+    # Share is the exception: the shared e2e server is single-user
+    # (OMNIGENT_LOCAL_SINGLE_USER=1), which has no other users to share with,
+    # so the Share item is omitted here (asserted absent below).
     expect(page.get_by_test_id("rename-conversation")).to_be_visible()
     expect(page.get_by_test_id("move-to-project")).to_be_visible()
     expect(page.get_by_test_id("archive-conversation")).to_be_visible()
     expect(page.get_by_test_id("delete-conversation")).to_be_visible()
+    expect(page.get_by_test_id("share-conversation")).to_have_count(0)
 
     # Selecting Rename runs the same path as the kebab / double-click: the row
     # swaps for the inline edit field. Right-click did not navigate away.

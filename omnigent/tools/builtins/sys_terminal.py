@@ -35,6 +35,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.harness_aliases import is_claude_sdk_harness_name
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.spec.types import AgentSpec
@@ -688,6 +689,7 @@ class SysTerminalLaunchTool(Tool):
                     validated.session_key,
                     terminal_spec,
                     parent_os_env=parent_os_env,
+                    model_access_factory=self._reject_unresolved_sdk_model_access,
                     # cwd_override is reserved for LLM-supplied
                     # per-call overrides (already validated against
                     # allow_cwd_override above). The §4.6
@@ -702,6 +704,11 @@ class SysTerminalLaunchTool(Tool):
             # so the LLM can recover (e.g. by adjusting cwd / sandbox).
             _logger.exception("sys_terminal_launch failed")
             return json.dumps({"error": f"launch failed: {exc}"})
+
+    def _reject_unresolved_sdk_model_access(self) -> None:
+        """Require session provenance for SDK containment when no resolver is installed."""
+        if is_claude_sdk_harness_name(self._spec.executor.harness_kind):
+            raise RuntimeError("Claude SDK terminals require a session model-access resolver")
 
     def _validate_launch_args(self, arguments: str) -> str | _ValidatedLaunchArgs:
         """
@@ -1046,7 +1053,8 @@ class SysTerminalCloseTool(Tool):
         :returns: JSON-encoded result. Success: ``{"terminal",
             "session", "status": "closed" | "not_found"}``.
         """
-        if ctx.conversation_id is None:
+        conversation_id = ctx.conversation_id
+        if conversation_id is None:
             return json.dumps({"error": "sys_terminal_close requires a conversation_id"})
 
         parsed = _parse_arguments(arguments)
@@ -1065,12 +1073,12 @@ class SysTerminalCloseTool(Tool):
         # never races with a tmux op already in progress. ``None``
         # means the instance was already closed (or never launched);
         # registry.close() returns False in that case anyway.
-        lock = self._registry.get_instance_lock(ctx.conversation_id, terminal_name, session_key)
+        lock = self._registry.get_instance_lock(conversation_id, terminal_name, session_key)
 
         def _do_close() -> bool:
             try:
                 return asyncio.run(
-                    self._registry.close(ctx.conversation_id, terminal_name, session_key)
+                    self._registry.close(conversation_id, terminal_name, session_key)
                 )
             except (RuntimeError, OSError) as exc:
                 # tmux teardown can raise when the server is already

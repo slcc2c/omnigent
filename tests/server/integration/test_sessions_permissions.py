@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -24,8 +25,9 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.entities import SessionPermission
 from omnigent.host.frames import HostHelloFrame
-from omnigent.runtime import session_stream
+from omnigent.runtime import inflight_text, session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import presence
 from omnigent.server.app import create_app
@@ -49,6 +51,27 @@ from tests.server.helpers import (
 )
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("suffix", ["", "/resources/environments/default/filesystem/README.md"])
+async def test_provisional_session_lookup_returns_404_before_store_parsing(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+) -> None:
+    """Session snapshots and file reads must reject optimistic route IDs."""
+
+    def reject_store_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("A provisional route reached a store")
+
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "resolve_access", reject_store_read)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", reject_store_read)
+    response = await auth_client.get(
+        f"/v1/sessions/temp%3A0123456789abcdef0123456789abcdef{suffix}",
+        headers={"X-Forwarded-Email": "user-a"},
+    )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
 
 
 # ── Fixtures ─────────────────────────────────────────────────
@@ -92,33 +115,6 @@ def auth_app(
         # the test runner can't flip the mode.
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
     )
-
-
-@pytest_asyncio.fixture()
-async def auth_client(
-    auth_app: FastAPI,
-    mock_llm: ControllableMockClient,
-    tmp_path: Path,
-) -> AsyncIterator[httpx.AsyncClient]:
-    """HTTP client wired to the auth-enabled FastAPI app.
-
-    Same lifecycle pattern as the shared ``client`` fixture from
-    ``conftest.py``: starts the harness process manager, yields the
-    client, then tears down DBOS on exit.
-    """
-    from omnigent.runtime import set_harness_process_manager
-    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
-
-    pm = HarnessProcessManager(tmp_parent=tmp_path / "harness_pm")
-    await pm.start()
-    set_harness_process_manager(pm)
-
-    transport = httpx.ASGITransport(app=auth_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    mock_llm.release_all()
-    set_harness_process_manager(None)
-    await pm.shutdown()
 
 
 @pytest.fixture()
@@ -246,7 +242,7 @@ def _register_online_host(app: FastAPI, host_id: str, owner: str) -> None:
     exposing ``send_text``/``receive_text``.
 
     :param app: The app whose ``host_store``/``host_registry`` to use.
-    :param host_id: Host id to register, e.g. ``"host_alice"``.
+    :param host_id: Host id to register, e.g. ``"f54bb9272002938a3a934bfcb6bb228a"``.
     :param owner: Owning user, e.g. ``"alice@example.com"``.
     """
     app.state.host_store.upsert_on_connect(host_id, f"{owner}-laptop", owner)
@@ -355,6 +351,25 @@ async def _revoke_permission(
     )
 
 
+async def _leave_session(
+    client: httpx.AsyncClient,
+    session_id: str,
+    *,
+    user: str,
+) -> httpx.Response:
+    """Leave a session by revoking your OWN grant ("unshare myself").
+
+    Same endpoint as :func:`_revoke_permission` with the caller as the
+    target — the route allows a self-revoke at read level.
+
+    :param client: The test HTTP client.
+    :param session_id: Session to leave.
+    :param user: User identity giving up their own access.
+    :returns: The raw httpx response.
+    """
+    return await _revoke_permission(client, session_id, revoker=user, target_user=user)
+
+
 async def _list_sessions_as(
     client: httpx.AsyncClient,
     user: str,
@@ -409,7 +424,7 @@ async def test_full_permission_lifecycle(
     3. bryan reassigns corey to read (level 1) via upsert
     4. bryan grants rice edit (level 2) on S1
     5. bryan revokes corey entirely
-    6. bryan tries to revoke own manage -> 403 (self-revoke blocked)
+    6. bryan tries to revoke own owner grant -> 403 (orphan guard)
     7. Verify DB state: only bryan (manage) and rice (edit)
     8. rice lists sessions -> sees S1
     9. corey lists sessions -> sees nothing
@@ -477,18 +492,19 @@ async def test_full_permission_lifecycle(
     # Revoke returns 204 No Content.
     assert resp.status_code == 204, f"revoke failed: {resp.status_code} {resp.text}"
 
-    # Step 6: bryan tries to revoke own manage -> 403
+    # Step 6: bryan tries to revoke his own OWNER grant -> 403
     resp = await _revoke_permission(
         auth_client,
         session_id,
         revoker="bryan",
         target_user="bryan",
     )
-    # Self-revoke of a manage grant is blocked to prevent orphaned
-    # sessions. The route returns 403 (FORBIDDEN).
+    # A self-revoke is allowed in general — it's how a grantee leaves a
+    # shared session. What's blocked is the OWNER doing it, since their
+    # grant is what keeps the session reachable. 403 (FORBIDDEN).
     assert resp.status_code == 403, (
-        f"Expected 403 for self-revoke of manage grant, "
-        f"got {resp.status_code}. If 204, the self-revoke guard "
+        f"Expected 403 for the owner revoking their own grant, "
+        f"got {resp.status_code}. If 204, the owner-grant guard "
         f"is broken and the session could be orphaned."
     )
 
@@ -499,7 +515,7 @@ async def test_full_permission_lifecycle(
         user="bryan",
     )
     assert resp.status_code == 200
-    grants = resp.json()
+    grants = resp.json()["permissions"]
     grant_map = {g["user_id"]: g["level"] for g in grants}
     # Only bryan (owner) and rice (edit) should remain.
     # corey was revoked in step 5.
@@ -673,6 +689,63 @@ async def test_edit_grant_blocked_from_stop_session_requires_owner(
     )
 
 
+async def test_share_workspace_files_requires_manage_and_reflects_in_snapshot(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """Exposing the workspace to view-level collaborators is a sharing
+    decision, so PATCHing ``share_workspace_files`` needs manage — the same
+    tier that grants/revokes access. An editor is blocked; a manager can flip
+    it, and the value round-trips through the session snapshot (the contract
+    the share dialog and the file-rail gate both read).
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    s1 = await _create_session_as(auth_client, agent["id"], "user-a")
+    session_id = s1["id"]
+    # Fresh sessions are unshared: a read grant sees the conversation only.
+    assert s1.get("share_workspace_files") is False
+
+    await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="editor", level=LEVEL_EDIT
+    )
+    await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="manager", level=LEVEL_MANAGE
+    )
+
+    # An editor cannot decide who sees the workspace.
+    resp = await auth_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"share_workspace_files": True},
+        headers={"X-Forwarded-Email": "editor"},
+    )
+    assert resp.status_code == 403, (
+        f"An edit collaborator must not be able to expose the workspace to "
+        f"view-level users. Got {resp.status_code}: {resp.text}"
+    )
+
+    # A manager can, and the snapshot reflects it.
+    resp = await auth_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"share_workspace_files": True},
+        headers={"X-Forwarded-Email": "manager"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["share_workspace_files"] is True
+
+    snap = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": "manager"}
+    )
+    assert snap.json()["share_workspace_files"] is True
+
+    # Turning it back off round-trips too.
+    resp = await auth_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"share_workspace_files": False},
+        headers={"X-Forwarded-Email": "manager"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["share_workspace_files"] is False
+
+
 # ── Grant edit: can POST events but not manage permissions ───
 
 
@@ -732,6 +805,40 @@ async def test_edit_grant_allows_post_but_blocks_permission_management(
         f"user-b with edit grant should be blocked from listing "
         f"permissions. Got {resp.status_code}."
     )
+
+
+async def test_move_to_managed_sandbox_requires_owner_access(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """Moving a session onto a new sandbox is owner-only, like binding a
+    runner: an editor or a manager gets 403 and a user without access 404,
+    and none of them changes the session.
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    for target_user, level in (("user-b", LEVEL_EDIT), ("user-d", LEVEL_MANAGE)):
+        resp = await _grant_permission(
+            auth_client,
+            session_id,
+            granter="user-a",
+            target_user=target_user,
+            level=level,
+        )
+        assert resp.status_code == 200
+    owner = {"X-Forwarded-Email": "user-a"}
+    before = (await auth_client.get(f"/v1/sessions/{session_id}", headers=owner)).json()
+
+    for caller, expected_status in (("user-b", 403), ("user-d", 403), ("user-c", 404)):
+        resp = await auth_client.post(
+            f"/v1/sessions/{session_id}/managed-host",
+            json={},
+            headers={"X-Forwarded-Email": caller},
+        )
+        assert resp.status_code == expected_status, (caller, resp.text)
+
+    after = (await auth_client.get(f"/v1/sessions/{session_id}", headers=owner)).json()
+    for field in ("host_id", "workspace", "runner_id", "labels"):
+        assert after[field] == before[field], field
 
 
 async def test_archive_requires_owner_access(
@@ -1022,7 +1129,7 @@ async def test_list_permissions_shows_all_grants(
         user="user-a",
     )
     assert resp.status_code == 200
-    grants = resp.json()
+    grants = resp.json()["permissions"]
     grant_map = {g["user_id"]: g["level"] for g in grants}
     # user-a auto-got owner on creation; user-b and user-c were
     # granted explicitly above.
@@ -1055,6 +1162,7 @@ async def test_single_user_local_can_access_own_session(
     identity, which gets an owner auto-grant on sessions it creates
     — the bare `omnigent run` / local web UI flow.
     """
+    assert (await local_auth_client.get("/v1/info")).json()["admin_view"] is False
     agent = await create_test_agent(local_auth_client, user="bryan")
 
     # Omit X-Forwarded-Email to trigger the "local" fallback —
@@ -1088,6 +1196,7 @@ async def test_admin_user_bypasses_permission_checks(
     server startup behavior (the CLI calls
     ``ensure_user("local", is_admin=True)``).
     """
+    assert (await auth_client.get("/v1/info")).json()["admin_view"] is True
     agent = await create_test_agent(auth_client, user="bryan")
     s1 = await _create_session_as(auth_client, agent["id"], "user-a")
     session_id = s1["id"]
@@ -1117,6 +1226,42 @@ async def test_admin_user_bypasses_permission_checks(
     assert resp.status_code == 200, (
         f"admin user should be able to list permissions, got {resp.status_code}."
     )
+
+    auth_client.cookies.set("omnigent_admin_view", "off")
+    headers = {"X-Forwarded-Email": "admin-user"}
+    session_url = f"/v1/sessions/{session_id}"
+    assert (await auth_client.get("/v1/sharing", headers=headers)).status_code == 403
+    assert (await auth_client.get(session_url, headers=headers)).status_code in (403, 404)
+    assert (
+        await auth_client.patch(session_url, headers=headers, json={"title": "Denied"})
+    ).status_code in (403, 404)
+    assert perm_store.is_admin("admin-user")
+
+    own = await _create_session_as(auth_client, agent["id"], "admin-user")
+    assert (
+        await auth_client.patch(
+            f"/v1/sessions/{own['id']}", headers=headers, json={"title": "Mine"}
+        )
+    ).status_code == 200
+    await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="admin-user", level=LEVEL_READ
+    )
+    assert (await auth_client.get(session_url, headers=headers)).json()[
+        "permission_level"
+    ] == LEVEL_READ
+    assert (
+        await auth_client.patch(session_url, headers=headers, json={"title": "Denied"})
+    ).status_code == 403
+
+    auth_client.cookies.set("omnigent_admin_view", "on")
+    assert (await auth_client.get("/v1/sharing", headers=headers)).status_code == 200
+    assert (
+        await auth_client.patch(session_url, headers=headers, json={"title": "Admin edit"})
+    ).status_code == 200
+    auth_client.cookies.set("omnigent_admin_view", "off")
+    assert (
+        await auth_client.patch(session_url, headers=headers, json={"title": "Denied"})
+    ).status_code == 403
 
 
 # ── Revoke nonexistent: idempotent 204 ──────────────────────
@@ -1258,8 +1403,46 @@ async def test_non_manager_cannot_revoke_permissions(
         f"permissions. Got {resp.status_code}."
     )
 
+    # ...but the SAME user may revoke THEMSELVES (that's "leave"), which is
+    # the whole point of the read-level self path. If this 403s, the level
+    # choice collapsed back to manage-for-everything.
+    resp = await _revoke_permission(
+        auth_client,
+        session_id,
+        revoker="user-b",
+        target_user="user-b",
+    )
+    assert resp.status_code == 204, (
+        f"user-b should be able to revoke their OWN grant (leave) without "
+        f"manage access. Got {resp.status_code}: {resp.text}"
+    )
+
 
 # ── Session creator auto-grant ───────────────────────────────
+
+
+async def test_session_creator_uses_authoritative_grant_result(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Create must not read back a permission that grant already returned."""
+    from omnigent.server.routes.sessions import routes_core
+
+    owner = "owner@example.com"
+    agent = await create_test_agent(auth_client, user=owner)
+
+    async def fail_readback(*args: object, **kwargs: object) -> int | None:
+        raise AssertionError("create performed a redundant permission readback")
+
+    monkeypatch.setattr(routes_core, "_get_permission_level", fail_readback)
+    resp = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"]},
+        headers={"X-Forwarded-Email": owner},
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["permission_level"] == LEVEL_OWNER
 
 
 async def test_session_creator_gets_manage_grant(
@@ -1277,7 +1460,7 @@ async def test_session_creator_gets_manage_grant(
         user="owner",
     )
     assert resp.status_code == 200
-    grants = resp.json()
+    grants = resp.json()["permissions"]
     # Exactly one grant: the creator with owner level.
     assert len(grants) == 1, (
         f"Expected exactly 1 auto-grant on a fresh session, "
@@ -1328,10 +1511,63 @@ async def test_grant_upgrade_via_upsert(
         session_id,
         user="user-a",
     )
-    grant_map = {g["user_id"]: g["level"] for g in resp.json()}
+    grant_map = {g["user_id"]: g["level"] for g in resp.json()["permissions"]}
     assert grant_map["user-b"] == LEVEL_MANAGE, (
         "After upgrade, user-b should have manage level in the store."
     )
+
+
+async def test_minimum_grant_preserves_access_strengthened_after_refresh(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delayed Read invitation must retain Edit committed after its refresh."""
+    owner = "owner@example.com"
+    recipient = "recipient@example.com"
+    agent = await create_test_agent(auth_client, user=owner)
+    session = await _create_session_as(auth_client, agent["id"], owner)
+    session_id = session["id"]
+    refreshed = await _list_permissions(auth_client, session_id, user=owner)
+    assert refreshed.status_code == 200
+    assert all(p["user_id"] != recipient for p in refreshed.json()["permissions"])
+
+    original_grant = SqlAlchemyPermissionStore.grant
+
+    def grant_after_edit(
+        store: SqlAlchemyPermissionStore,
+        user_id: str,
+        conversation_id: str,
+        level: int,
+        *,
+        ensure_minimum: bool = False,
+    ) -> SessionPermission:
+        if user_id == recipient and ensure_minimum:
+            original_grant(store, user_id, conversation_id, LEVEL_EDIT)
+        return original_grant(
+            store, user_id, conversation_id, level, ensure_minimum=ensure_minimum
+        )
+
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant_after_edit)
+    response = await auth_client.put(
+        f"/v1/sessions/{session_id}/permissions",
+        json={"user_id": recipient, "level": LEVEL_READ, "ensure_minimum": True},
+        headers={"X-Forwarded-Email": owner},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["level"] == LEVEL_EDIT
+    persisted = await _list_permissions(auth_client, session_id, user=owner)
+    assert persisted.status_code == 200
+    grants = {p["user_id"]: p["level"] for p in persisted.json()["permissions"]}
+    assert grants[recipient] == LEVEL_EDIT
+
+    replacement = await _grant_permission(
+        auth_client, session_id, granter=owner, target_user=recipient, level=LEVEL_READ
+    )
+    assert replacement.status_code == 200, replacement.text
+    assert replacement.json()["level"] == LEVEL_READ
+    persisted = await _list_permissions(auth_client, session_id, user=owner)
+    grants = {p["user_id"]: p["level"] for p in persisted.json()["permissions"]}
+    assert grants[recipient] == LEVEL_READ
 
 
 # ── Unauthenticated request: no header ────────────────────
@@ -1404,7 +1640,7 @@ async def test_no_header_defaults_to_local_user_in_single_user_mode(
         user=None,
     )
     assert resp.status_code == 200
-    grants = resp.json()
+    grants = resp.json()["permissions"]
     assert any(g["user_id"] == "local" and g["level"] == LEVEL_OWNER for g in grants), (
         "The 'local' user (default from missing header) should have "
         "an owner auto-grant on the created session."
@@ -1451,17 +1687,20 @@ async def test_self_grant_blocked_at_any_level(
         )
 
 
-# ── Self-revoke blocked (general) ──────────────────────────
+# ── Self-revoke by the OWNER is blocked (orphan guard) ─────
 
 
-async def test_self_revoke_blocked(
+async def test_owner_self_revoke_blocked(
     auth_client: httpx.AsyncClient,
 ) -> None:
-    """The session owner cannot revoke themselves — self-modification is fully blocked.
+    """The session owner cannot revoke themselves — it would orphan the session.
 
-    The existing lifecycle test (step 6) checks self-revoke for the
-    owner. This test verifies the same guard independently and
-    confirms the error message explicitly mentions self-modification.
+    A self-revoke is how a *grantee* leaves a shared session (see
+    ``test_grantee_can_leave_shared_session``), so the route permits it in
+    general. What must stay blocked is the owner doing it: their grant is
+    what keeps the session reachable. The guard that enforces this is the
+    owner-grant check, NOT a blanket self-modification block — this test
+    pins the owner case so relaxing the self-check can't orphan a session.
     """
     agent = await create_test_agent(auth_client, user="bryan")
     s1 = await _create_session_as(auth_client, agent["id"], "bryan")
@@ -1473,19 +1712,163 @@ async def test_self_revoke_blocked(
         revoker="bryan",
         target_user="bryan",
     )
-    # Self-revoke must always be blocked. If 204, the
-    # ``target_user_id == user_id`` guard in revoke_permission
-    # is missing or was removed.
     assert resp.status_code == 403, (
-        f"Self-revoke should return 403, got {resp.status_code}. "
-        f"If 204, the self-modification guard is broken and the "
-        f"session could be orphaned."
+        f"An owner's self-revoke should return 403, got {resp.status_code}. "
+        f"If 204, the owner-grant guard is broken and the session is "
+        f"unreachable."
     )
     body = resp.json()
-    assert "Cannot modify your own permissions" in body["error"]["message"], (
-        f"Expected 'Cannot modify your own permissions' in error "
-        f"message, got {body['error']['message']!r}."
+    assert "own" in body["error"]["message"].lower(), (
+        f"Expected an owner-refusal message, got {body['error']['message']!r}."
     )
+    # The grant survived, so the owner still sees the session.
+    owner_ids = {s["id"] for s in await _list_sessions_as(auth_client, "bryan")}
+    assert session_id in owner_ids, "a refused self-revoke must not drop the owner's grant"
+
+
+# ── Leaving a shared session (self-unshare) ────────────────
+
+
+async def test_grantee_can_leave_shared_session(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A grantee removes their own access via ``DELETE .../permissions/self``.
+
+    The counterpart to the manager-driven revoke: the grantee needs no
+    manage access to give up their own grant, and the session drops out
+    of their list afterwards while the owner keeps it.
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    s1 = await _create_session_as(auth_client, agent["id"], "bryan")
+    session_id = s1["id"]
+
+    grant = await _grant_permission(
+        auth_client,
+        session_id,
+        granter="bryan",
+        target_user="carol",
+        level=LEVEL_READ,
+    )
+    assert grant.status_code == 200, f"grant failed: {grant.text}"
+    carol_ids = {s["id"] for s in await _list_sessions_as(auth_client, "carol")}
+    assert session_id in carol_ids, "shared session should be visible before leaving"
+
+    resp = await _leave_session(auth_client, session_id, user="carol")
+    # Read access is the only requirement — carol has no manage grant, so a
+    # 403 here means the route is gated at the wrong level.
+    assert resp.status_code == 204, f"Leave should return 204, got {resp.status_code}: {resp.text}"
+
+    carol_ids_after = {s["id"] for s in await _list_sessions_as(auth_client, "carol")}
+    assert session_id not in carol_ids_after, (
+        "session should be gone from the leaver's list — the grant row was deleted"
+    )
+    owner_ids = {s["id"] for s in await _list_sessions_as(auth_client, "bryan")}
+    assert session_id in owner_ids, "leaving must not remove the session for its owner"
+    # Access is actually gone, not just hidden from the list.
+    snap = await auth_client.get(
+        f"/v1/sessions/{session_id}",
+        headers={"X-Forwarded-Email": "carol"},
+    )
+    assert snap.status_code == 404, f"Expected 404 reading a left session, got {snap.status_code}."
+
+
+async def test_owner_cannot_leave_own_session(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """The owner is refused: leaving would orphan the session.
+
+    The owner grant is what keeps a session reachable, so ``/self`` must
+    reject it (the owner archives or deletes instead) — the same
+    orphaning guard the self-revoke block enforces.
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    s1 = await _create_session_as(auth_client, agent["id"], "bryan")
+    session_id = s1["id"]
+
+    resp = await _leave_session(auth_client, session_id, user="bryan")
+    assert resp.status_code == 403, (
+        f"Owner leave should return 403, got {resp.status_code}. If 204, "
+        f"the orphaning guard is missing and the session is unreachable."
+    )
+    assert "own" in resp.json()["error"]["message"].lower()
+    # The grant survived, so the owner still sees the session.
+    owner_ids = {s["id"] for s in await _list_sessions_as(auth_client, "bryan")}
+    assert session_id in owner_ids, "a refused leave must not drop the owner's grant"
+
+
+async def test_manager_can_leave_shared_session(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A manage-level grantee may leave — only the owner grant is protected.
+
+    A manager is still a guest on someone else's session, so the
+    orphaning guard must key on :data:`LEVEL_OWNER` rather than on
+    "can manage".
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    s1 = await _create_session_as(auth_client, agent["id"], "bryan")
+    session_id = s1["id"]
+
+    grant = await _grant_permission(
+        auth_client,
+        session_id,
+        granter="bryan",
+        target_user="carol",
+        level=LEVEL_MANAGE,
+    )
+    assert grant.status_code == 200, f"grant failed: {grant.text}"
+
+    resp = await _leave_session(auth_client, session_id, user="carol")
+    assert resp.status_code == 204, (
+        f"A manage-level grantee should be able to leave, got "
+        f"{resp.status_code}: {resp.text}. If 403, the guard is keyed on "
+        f"manage rather than on owner."
+    )
+
+
+async def test_leave_without_access_returns_404(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A user with no grant gets 404 — the same non-leaking shape as any read.
+
+    Leaving requires read access, so an ungranted caller must not be able
+    to distinguish "exists but not mine" from "doesn't exist".
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    s1 = await _create_session_as(auth_client, agent["id"], "bryan")
+
+    resp = await _leave_session(auth_client, s1["id"], user="dave")
+    assert resp.status_code == 404, (
+        f"Expected 404 for a caller with no grant, got {resp.status_code}."
+    )
+
+
+async def test_owner_can_reshare_after_leave(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """Leaving records no lasting refusal — a re-grant restores access.
+
+    Leaving deletes only the grant row, so the owner sharing again brings
+    the session back to the leaver's sidebar.
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    s1 = await _create_session_as(auth_client, agent["id"], "bryan")
+    session_id = s1["id"]
+
+    await _grant_permission(
+        auth_client, session_id, granter="bryan", target_user="carol", level=LEVEL_READ
+    )
+    assert (await _leave_session(auth_client, session_id, user="carol")).status_code == 204
+    # Leaving twice is idempotent: the second call still authorizes at read
+    # level, which carol no longer has, so it 404s like any other stranger.
+    assert (await _leave_session(auth_client, session_id, user="carol")).status_code == 404
+
+    regrant = await _grant_permission(
+        auth_client, session_id, granter="bryan", target_user="carol", level=LEVEL_READ
+    )
+    assert regrant.status_code == 200, f"re-grant failed: {regrant.text}"
+    carol_ids = {s["id"] for s in await _list_sessions_as(auth_client, "carol")}
+    assert session_id in carol_ids, "re-shared session should reappear for the leaver"
 
 
 # ── Multi-session list with mixed access ───────────────────
@@ -1799,7 +2182,7 @@ async def test_owner_grant_is_immutable(
         user="bryan",
     )
     assert resp.status_code == 200
-    grants = resp.json()
+    grants = resp.json()["permissions"]
     grant_map = {g["user_id"]: g["level"] for g in grants}
     assert grant_map == {"bryan": LEVEL_OWNER, "corey": LEVEL_MANAGE}, (
         f"Expected bryan=owner(4) and corey=manage(3), got {grant_map}."
@@ -1884,6 +2267,61 @@ async def test_patch_session_requires_edit_access(
     error_msg = resp.json()["error"]["message"]
     assert "owner" in error_msg.lower(), "403 message should mention owner requirement."
     assert f"--fork {session_id}" in error_msg, "403 message should suggest the fork CLI command."
+
+
+@pytest.mark.parametrize(
+    ("caller", "grant_level", "expected_status"),
+    [
+        pytest.param(None, None, 401, id="unauthenticated"),
+        pytest.param("unrelated", None, 404, id="unrelated"),
+        pytest.param("collaborator", LEVEL_READ, 403, id="reader"),
+        pytest.param("collaborator", LEVEL_EDIT, 200, id="editor"),
+        pytest.param("model-owner", None, 200, id="owner"),
+    ],
+)
+async def test_model_override_reset_requires_edit_access(
+    auth_client: httpx.AsyncClient,
+    caller: str | None,
+    grant_level: int | None,
+    expected_status: int,
+) -> None:
+    """Only the owner or an editor may conditionally clear a saved model pick."""
+    owner = "model-owner"
+    owner_headers = {"X-Forwarded-Email": owner}
+    agent = await create_test_agent(auth_client, user=owner)
+    session = await _create_session_as(auth_client, agent["id"], owner)
+    session_path = f"/v1/sessions/{session['id']}"
+    pick = "gpt-5.4-retired"
+    seeded = await auth_client.patch(
+        session_path,
+        json={"model_override": pick, "silent": True},
+        headers=owner_headers,
+    )
+    assert seeded.status_code == 200, seeded.text
+    assert seeded.json()["model_override"] == pick
+    if grant_level is not None:
+        assert caller is not None
+        grant = await _grant_permission(
+            auth_client,
+            session["id"],
+            granter=owner,
+            target_user=caller,
+            level=grant_level,
+        )
+        assert grant.status_code == 200, grant.text
+
+    reset = await auth_client.post(
+        f"{session_path}/model-override/reset",
+        json={"expected_model_override": pick},
+        headers={"X-Forwarded-Email": caller} if caller is not None else {},
+    )
+
+    assert reset.status_code == expected_status, reset.text
+    if expected_status == 200:
+        assert reset.json() == {"reset": True}
+    snapshot = await auth_client.get(session_path, headers=owner_headers)
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["model_override"] == (None if expected_status == 200 else pick)
 
 
 # ── GET /sessions/{id}/items with read access ──────────────
@@ -2095,6 +2533,31 @@ async def test_get_owner_returns_creator(
     assert resp.json()["owner"] == "bryan"
 
 
+async def test_get_owner_reads_permissions_off_event_loop(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow permission service must not occupy the request's event loop."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "bryan")
+    original = SqlAlchemyPermissionStore.list_for_session
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def checked_read(self, *args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        calls.append(args)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "list_for_session", checked_read)
+    response = await auth_client.get(
+        f"/v1/sessions/{session['id']}/owner", headers={"X-Forwarded-Email": "bryan"}
+    )
+    assert response.status_code == 200
+    assert response.json() == {"owner": "bryan"}
+    assert calls
+
+
 async def test_get_owner_forbidden_without_access(
     auth_client: httpx.AsyncClient,
 ) -> None:
@@ -2167,6 +2630,39 @@ async def test_list_sessions_includes_owner_for_own_session(
         f"Expected owner='bryan' for the creator's own session, "
         f"got owner={matched[0].get('owner')!r}."
     )
+
+
+async def test_list_sessions_shared_with_others_is_owner_only(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """``shared_with_others`` tracks the owner's grants and is hidden from grantees."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "bryan"))["id"]
+
+    async def row_as(user: str) -> dict[str, Any]:
+        rows = await _list_sessions_as(auth_client, user)
+        return next(s for s in rows if s["id"] == session_id)
+
+    assert (await row_as("bryan"))["shared_with_others"] is False
+
+    resp = await _grant_permission(
+        auth_client, session_id, granter="bryan", target_user="corey", level=LEVEL_READ
+    )
+    assert resp.status_code == 200
+    assert (await row_as("bryan"))["shared_with_others"] is True
+    # The grantee's row omits the flag, so it never reveals the owner's grant list.
+    assert "shared_with_others" not in await row_as("corey")
+
+    resp = await _revoke_permission(auth_client, session_id, revoker="bryan", target_user="corey")
+    assert resp.status_code in (200, 204)
+    assert (await row_as("bryan"))["shared_with_others"] is False
+
+    # Public-by-default deployments grant __public__ on create, so it alone doesn't count.
+    resp = await _grant_permission(
+        auth_client, session_id, granter="bryan", target_user="__public__", level=LEVEL_READ
+    )
+    assert resp.status_code == 200
+    assert (await row_as("bryan"))["shared_with_others"] is False
 
 
 # ── session-create authorization ─────────────
@@ -2267,12 +2763,13 @@ async def test_w5_01_parent_session_id_allowed_with_access(
     assert grant_resp.status_code == 200
 
     # Bob can now create a child session referencing Alice's session.
-    # Use Alice's session-scoped agent (Bob has read access to Alice's
-    # owning session, so the agent access check passes).
+    # Use an agent Bob owns so this case isolates read access to the parent;
+    # managed separately requires edit on an agent's owning session.
+    bob_agent = await create_test_agent(auth_client, user="bob")
     resp = await auth_client.post(
         "/v1/sessions",
         json={
-            "agent_id": alice_session["agent_id"],
+            "agent_id": bob_agent["id"],
             "parent_session_id": alice_session_id,
         },
         headers={"X-Forwarded-Email": "bob"},
@@ -2384,7 +2881,7 @@ async def test_w7_2_session_scoped_agent_requires_access(
 async def test_w7_2_session_scoped_agent_allowed_with_access(
     auth_client: httpx.AsyncClient,
 ) -> None:
-    """Positive path: when Alice grants Bob read access to
+    """Positive path: when Alice grants Bob edit access to
     the owning session, Bob can use the session-scoped agent.
     """
     alice_session = await _create_bundled_session_as(
@@ -2393,13 +2890,13 @@ async def test_w7_2_session_scoped_agent_allowed_with_access(
     alice_agent_id = alice_session["agent_id"]
     alice_session_id = alice_session["id"]
 
-    # Alice grants Bob read access to the owning session.
+    # Alice grants Bob edit access to the owning session.
     grant_resp = await _grant_permission(
         auth_client,
         alice_session_id,
         granter="alice",
         target_user="bob",
-        level=LEVEL_READ,
+        level=LEVEL_EDIT,
     )
     assert grant_resp.status_code == 200
 
@@ -2410,7 +2907,7 @@ async def test_w7_2_session_scoped_agent_allowed_with_access(
         headers={"X-Forwarded-Email": "bob"},
     )
     assert resp.status_code == 201, (
-        f"Expected 201 when Bob has read access to Alice's owning session, "
+        f"Expected 201 when Bob has edit access to Alice's owning session, "
         f"got {resp.status_code}: {resp.text}"
     )
 
@@ -2437,10 +2934,70 @@ async def test_w7_2_session_scoped_agent_requires_owning_session_access(
     )
 
 
+async def test_fork_switch_binds_session_scoped_target_with_access(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """Forking into a session-scoped custom agent the caller can read succeeds.
+
+    ``POST /v1/sessions/{id}/fork`` runs ``body.agent_id`` through the same
+    ``validate_session_agent`` check as ``POST /v1/sessions``, so corey can
+    fork his own session into a custom agent he also owns.
+    """
+    agent = await create_test_agent(auth_client, name="corey-custom-agent", user="corey")
+    source = await _create_session_as(auth_client, "", "corey", title="corey-source")
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{source['id']}/fork",
+        json={"agent_id": agent["id"]},
+        headers={"X-Forwarded-Email": "corey"},
+    )
+    assert resp.status_code == 201, (
+        f"Expected 201 when corey forks into his own custom agent, "
+        f"got {resp.status_code}: {resp.text}"
+    )
+    fork_id = resp.json()["id"]
+
+    agent_resp = await auth_client.get(
+        f"/v1/sessions/{fork_id}/agent",
+        headers={"X-Forwarded-Email": "corey"},
+    )
+    assert agent_resp.status_code == 200, agent_resp.text
+    assert agent_resp.json()["name"] == "corey-custom-agent"
+
+
+async def test_fork_switch_denies_session_scoped_target_without_access(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """Forking into a session-scoped custom agent the caller cannot read is denied.
+
+    Bryan owns the session that owns the custom agent. Corey forks his own
+    session and names Bryan's agent as the target with no grant on Bryan's
+    session, so ``validate_session_agent`` must reject the fork before it is
+    created.
+    """
+    agent = await create_test_agent(auth_client, name="bryan-custom-agent", user="bryan")
+    source = await _create_session_as(auth_client, "", "corey", title="corey-source")
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{source['id']}/fork",
+        json={"agent_id": agent["id"]},
+        headers={"X-Forwarded-Email": "corey"},
+    )
+    assert resp.status_code in (403, 404), (
+        f"Expected 403/404 for a session-scoped target corey cannot read, "
+        f"got {resp.status_code}: {resp.text}"
+    )
+
+    corey_sessions = await _list_sessions_as(auth_client, "corey")
+    assert [s["id"] for s in corey_sessions] == [source["id"]]
+
+
+@pytest.mark.parametrize("bundle", [False, True], ids=["agent-id", "bundle"])
 async def test_create_session_rejects_other_users_host(
     host_perm_app: FastAPI,
     host_perm_client: httpx.AsyncClient,
     db_uri: str,
+    bundle: bool,
 ) -> None:
     """
     Creating a session that targets another user's host is rejected
@@ -2457,32 +3014,50 @@ async def test_create_session_rejects_other_users_host(
     The ``detail == "not your host"`` assertion pins the 403 to the
     host-owner check (an agent-access rejection would 403 differently),
     and the empty ``outbound_queue`` proves the order: a missing check
-    would have enqueued the stat frame to Alice's connection.
+    would have enqueued the stat frame to Alice's connection. A Plan-mode
+    create must not get the older-host 409 either, which would reveal her build.
     """
     # Alice owns an online host.
-    _register_online_host(host_perm_app, "host_alice", "alice@example.com")
-    alice_conn = host_perm_app.state.host_registry.get("host_alice")
+    _register_online_host(host_perm_app, "f54bb9272002938a3a934bfcb6bb228a", "alice@example.com")
+    alice_conn = host_perm_app.state.host_registry.get("f54bb9272002938a3a934bfcb6bb228a")
     assert alice_conn is not None
 
-    # A bindable BUILT-IN (template) agent: session_id IS NULL, so any
-    # user can bind it. Session-scoped agents are owned by one session
-    # and would block Bob at the agent-access check before the host
-    # check (see designs/BUILTIN_AGENTS.md); creating a template here
-    # isolates the host-owner check.
+    # A bindable template agent (session_id NULL) running Codex: isolates the
+    # host-owner check from agent access and the Plan-mode 409.
     SqlAlchemyAgentStore(db_uri).create(
-        "ag_builtin_xuser", "builtin-xuser-agent", "ag_builtin_xuser/bundle"
+        "f2b40a7cc3eaec4ee8cbb151e1021c75",
+        "codex-native-ui",
+        "f2b40a7cc3eaec4ee8cbb151e1021c75/bundle",
     )
 
     # Bob targets Alice's host.
-    resp = await host_perm_client.post(
-        "/v1/sessions",
-        json={
-            "agent_id": "ag_builtin_xuser",
-            "host_id": "host_alice",
-            "workspace": "/tmp",
-        },
-        headers={"X-Forwarded-Email": "bob@example.com"},
-    )
+    metadata = {
+        "host_id": "f54bb9272002938a3a934bfcb6bb228a",
+        "workspace": "/tmp",
+        "labels": {"omnigent.codex_native.collaboration_mode": "plan"},
+    }
+    if bundle:
+        resp = await host_perm_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata)},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    build_agent_bundle(
+                        name="bob-xuser-bundle",
+                        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+                    ),
+                    "application/gzip",
+                )
+            },
+            headers={"X-Forwarded-Email": "bob@example.com"},
+        )
+    else:
+        resp = await host_perm_client.post(
+            "/v1/sessions",
+            json={**metadata, "agent_id": "f2b40a7cc3eaec4ee8cbb151e1021c75"},
+            headers={"X-Forwarded-Email": "bob@example.com"},
+        )
 
     assert resp.status_code == 403, (
         f"Bob targeting Alice's host should be 403, got {resp.status_code}: {resp.text}"
@@ -2529,14 +3104,18 @@ async def test_read_only_collaborator_can_fork_and_owns_the_fork(
     # Fork: corey owns it, bryan has no grant on it.
     fork_perms = {
         p["user_id"]: p["level"]
-        for p in (await _list_permissions(auth_client, fork_id, user="corey")).json()
+        for p in (await _list_permissions(auth_client, fork_id, user="corey")).json()[
+            "permissions"
+        ]
     }
     assert fork_perms == {"corey": LEVEL_OWNER}
 
     # Source grants unchanged by the fork.
     src_perms = {
         p["user_id"]: p["level"]
-        for p in (await _list_permissions(auth_client, source_id, user="bryan")).json()
+        for p in (await _list_permissions(auth_client, source_id, user="bryan")).json()[
+            "permissions"
+        ]
     }
     assert src_perms == {"bryan": LEVEL_OWNER, "corey": LEVEL_READ}
 
@@ -2561,8 +3140,8 @@ async def test_bob_cannot_create_worktree_session_on_alice_host(
     reach Alice's host and the empty-queue assertion below would fail —
     a regression the workspace-only test can't catch.
     """
-    _register_online_host(host_perm_app, "host_alice", "alice@example.com")
-    alice_conn = host_perm_app.state.host_registry.get("host_alice")
+    _register_online_host(host_perm_app, "f54bb9272002938a3a934bfcb6bb228a", "alice@example.com")
+    alice_conn = host_perm_app.state.host_registry.get("f54bb9272002938a3a934bfcb6bb228a")
     assert alice_conn is not None
 
     # Bob owns an agent he is allowed to bind (passes the agent
@@ -2575,7 +3154,7 @@ async def test_bob_cannot_create_worktree_session_on_alice_host(
         "/v1/sessions",
         json={
             "agent_id": bob_agent["id"],
-            "host_id": "host_alice",
+            "host_id": "f54bb9272002938a3a934bfcb6bb228a",
             "workspace": "/Users/alice/repo",
             "git": {"branch_name": "feature/x"},
         },
@@ -2609,8 +3188,8 @@ async def test_bob_cannot_clean_up_alice_worktree_via_delete(
     ``host.remove_worktree`` frame reaches Alice's host. Alice's
     session (and its worktree) survive.
     """
-    _register_online_host(host_perm_app, "host_alice", "alice@example.com")
-    alice_conn = host_perm_app.state.host_registry.get("host_alice")
+    _register_online_host(host_perm_app, "f54bb9272002938a3a934bfcb6bb228a", "alice@example.com")
+    alice_conn = host_perm_app.state.host_registry.get("f54bb9272002938a3a934bfcb6bb228a")
     assert alice_conn is not None
 
     # Alice owns a worktree session. Built via the store + an explicit
@@ -2618,7 +3197,7 @@ async def test_bob_cannot_clean_up_alice_worktree_via_delete(
     conv_store = SqlAlchemyConversationStore(db_uri)
     conv = conv_store.create_conversation(
         agent_id=None,
-        host_id="host_alice",
+        host_id="f54bb9272002938a3a934bfcb6bb228a",
         workspace="/Users/alice/repo-worktrees/feature-x",
         git_branch="feature/x",
     )
@@ -2648,9 +3227,11 @@ async def test_bob_cannot_clean_up_alice_worktree_via_delete(
 # ── child_sessions: enumeration is gated on parent READ ──────
 
 
+@pytest.mark.parametrize("descendants", [False, True], ids=["one-level", "descendants"])
 async def test_list_child_sessions_blocks_cross_user(
     auth_client: httpx.AsyncClient,
     db_uri: str,
+    descendants: bool,
 ) -> None:
     """
     A user without READ on the parent cannot enumerate its child sub-agents.
@@ -2665,6 +3246,7 @@ async def test_list_child_sessions_blocks_cross_user(
 
     :param auth_client: Permission-enabled test client.
     :param db_uri: Per-test SQLite database URI, used to seed the child.
+    :param descendants: Ask for the whole subtree, which must be gated the same way.
     """
     agent = await create_test_agent(auth_client, user="user-a")
     s1 = await _create_session_as(auth_client, agent["id"], "user-a")
@@ -2683,6 +3265,7 @@ async def test_list_child_sessions_blocks_cross_user(
     # isn't leaked. The pre-fix bug returned 200 with the full child listing.
     denied = await auth_client.get(
         f"/v1/sessions/{parent_id}/child_sessions",
+        params={"descendants": "true"} if descendants else None,
         headers={"X-Forwarded-Email": "user-b"},
     )
     assert denied.status_code == 404, (
@@ -2699,6 +3282,7 @@ async def test_list_child_sessions_blocks_cross_user(
     # happy path, and this is exactly the data user-b was denied.
     owned = await auth_client.get(
         f"/v1/sessions/{parent_id}/child_sessions",
+        params={"descendants": "true"} if descendants else None,
         headers={"X-Forwarded-Email": "user-a"},
     )
     assert owned.status_code == 200, f"owner list failed: {owned.text}"
@@ -2708,9 +3292,11 @@ async def test_list_child_sessions_blocks_cross_user(
     )
 
 
+@pytest.mark.parametrize("descendants", [False, True], ids=["one-level", "descendants"])
 async def test_list_child_sessions_allows_read_grant(
     auth_client: httpx.AsyncClient,
     db_uri: str,
+    descendants: bool,
 ) -> None:
     """
     A user granted READ on the parent may enumerate its children.
@@ -2720,6 +3306,7 @@ async def test_list_child_sessions_allows_read_grant(
 
     :param auth_client: Permission-enabled test client.
     :param db_uri: Per-test SQLite database URI, used to seed the child.
+    :param descendants: Ask for the whole subtree, which must be gated the same way.
     """
     agent = await create_test_agent(auth_client, user="user-a")
     s1 = await _create_session_as(auth_client, agent["id"], "user-a")
@@ -2738,6 +3325,7 @@ async def test_list_child_sessions_allows_read_grant(
 
     resp = await auth_client.get(
         f"/v1/sessions/{parent_id}/child_sessions",
+        params={"descendants": "true"} if descendants else None,
         headers={"X-Forwarded-Email": "user-b"},
     )
     assert resp.status_code == 200, (
@@ -2748,6 +3336,159 @@ async def test_list_child_sessions_allows_read_grant(
     assert child.id in child_ids, (
         f"read-granted user-b should see the seeded child {child.id!r}, got {child_ids}"
     )
+
+    # Root -> grantless parent (``child``) -> running grandchild. READ on the
+    # root reaches the grandchild only through the chain, so the READ viewer
+    # must list it without settling it; the owner may settle it.
+    grandchild = conv_store.create_conversation(
+        agent_id=agent["id"],
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=child.id,
+    )
+    assert conv_store.set_runner_id(grandchild.id, f"runner_{grandchild.id}")
+    conv_store.set_session_live_status(grandchild.id, "running")
+    # Listing the grantless parent has no direct level, in both modes.
+    listing_id = child.id
+    listing_params = {"descendants": "true"} if descendants else None
+
+    resp = await auth_client.get(
+        f"/v1/sessions/{listing_id}/child_sessions",
+        params=listing_params,
+        headers={"X-Forwarded-Email": "user-b"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert grandchild.id in [row["id"] for row in resp.json()["data"]]
+    assert conv_store.get_conversation(grandchild.id).live_status == "running"  # type: ignore[union-attr]
+
+    # A direct OWNER grant on the child shows OWNER here, but user-b still
+    # inherits only READ through the root, so the grandchild must not settle.
+    # The grant API tops out at MANAGE, so seed OWNER in the store as ownership does.
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user("user-b")
+    perm_store.grant("user-b", child.id, LEVEL_OWNER)
+    resp = await auth_client.get(
+        f"/v1/sessions/{listing_id}/child_sessions",
+        params=listing_params,
+        headers={"X-Forwarded-Email": "user-b"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert grandchild.id in [row["id"] for row in resp.json()["data"]]
+    assert conv_store.get_conversation(grandchild.id).live_status == "running"  # type: ignore[union-attr]
+
+    resp = await auth_client.get(
+        f"/v1/sessions/{listing_id}/child_sessions",
+        params=listing_params,
+        headers={"X-Forwarded-Email": "user-a"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert conv_store.get_conversation(grandchild.id).live_status == "idle"  # type: ignore[union-attr]
+
+
+async def test_nested_parent_skips_owner_chain_without_settle_candidates(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested parent with only idle or live children makes no OWNER-chain check.
+
+    The parent-chain OWNER check runs only when a read finds an orphan
+    candidate (running/waiting, no local status, stale heartbeat). Counts
+    OWNER checks and permission-table statements for two reads of the same
+    nested parent: one with only idle and live children, one with a stale
+    running child as a positive control.
+
+    :param auth_client: Permission-enabled test client.
+    :param db_uri: Per-test SQLite database URI, used to seed children.
+    :param monkeypatch: Pytest fixture that wraps ``check_session_access``.
+    """
+    import time
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from omnigent.server.routes.sessions import routes_items
+
+    agent = await create_test_agent(auth_client, user="user-a")
+    root = await _create_session_as(auth_client, agent["id"], "user-a")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    now = int(time.time())
+    live_rid = f"runner_live_{root['id']}"
+    dead_rid = f"runner_dead_{root['id']}"
+    nested = conv_store.create_conversation(
+        kind="sub_agent",
+        title="worker:nested",
+        parent_conversation_id=root["id"],
+        agent_id=agent["id"],
+    )
+    for i in range(3):
+        idle = conv_store.create_conversation(
+            kind="sub_agent",
+            title=f"worker:idle-{i}",
+            parent_conversation_id=nested.id,
+            agent_id=agent["id"],
+        )
+        conv_store.set_session_live_status(idle.id, "idle")
+    live = conv_store.create_conversation(
+        kind="sub_agent",
+        title="worker:live",
+        parent_conversation_id=nested.id,
+        agent_id=agent["id"],
+        runner_id=live_rid,
+    )
+    conv_store.set_session_live_status(live.id, "running")
+    # Heartbeat after the live child exists so its runner_last_seen is fresh.
+    conv_store.touch_runner_liveness([live_rid], now)
+
+    owner_checks: list[int] = []
+    real_check = routes_items.check_session_access
+
+    def spy(user_id, session_id, level, *args, **kwargs):  # type: ignore[no-untyped-def]
+        owner_checks.append(level)
+        return real_check(user_id, session_id, level, *args, **kwargs)
+
+    monkeypatch.setattr(routes_items, "check_session_access", spy)
+
+    perm_statements: list[str] = []
+
+    def count_sql(conn, cursor, statement, params, context, executemany):  # type: ignore[no-untyped-def]
+        if "session_permissions" in statement:
+            perm_statements.append(statement)
+
+    async def list_nested() -> tuple[int, int]:
+        owner_checks.clear()
+        perm_statements.clear()
+        resp = await auth_client.get(
+            f"/v1/sessions/{nested.id}/child_sessions",
+            headers={"X-Forwarded-Email": "user-a"},
+        )
+        assert resp.status_code == 200, resp.text
+        return owner_checks.count(LEVEL_OWNER), len(perm_statements)
+
+    event.listen(Engine, "before_cursor_execute", count_sql)
+    try:
+        idle_live_owner, idle_live_perm = await list_nested()
+        assert idle_live_owner == 0, (
+            f"idle/live-only read ran {idle_live_owner} OWNER-chain check(s)"
+        )
+
+        # Positive control: a stale running child is a settle candidate.
+        dead = conv_store.create_conversation(
+            kind="sub_agent",
+            title="worker:orphan",
+            parent_conversation_id=nested.id,
+            agent_id=agent["id"],
+            runner_id=dead_rid,
+        )
+        conv_store.set_session_live_status(dead.id, "running")
+        conv_store.touch_runner_liveness([dead_rid], now - 3600)
+        cand_owner, cand_perm = await list_nested()
+        assert cand_owner >= 1, "candidate read must run the OWNER check"
+        assert cand_perm > idle_live_perm, (
+            f"candidate read ran {cand_perm} permission statements, idle/live {idle_live_perm}"
+        )
+    finally:
+        event.remove(Engine, "before_cursor_execute", count_sql)
 
 
 # ── SSE stream presence (who-is-viewing circles) ─────────────
@@ -2770,7 +3511,7 @@ async def _end_stream_via_close(session_id: str, task: asyncio.Task[Any]) -> htt
     subscribers whose slot is already registered, and the stream task
     may not have subscribed yet — until the request task completes.
 
-    :param session_id: The streamed session, e.g. ``"conv_abc123"``.
+    :param session_id: The streamed session, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
     :param task: The background ``client.get(...)`` request task.
     :returns: The completed (fully buffered) SSE response.
     """
@@ -2902,6 +3643,7 @@ async def test_stream_local_single_user_not_tracked(
     try:
         resp = await _end_stream_via_close(session_id, task)
         assert resp.status_code == 200
+        assert resp.headers["x-omnigent-stream-epoch"] == inflight_text.stream_epoch()
         # The stream's own snapshot-on-connect ran AFTER any (buggy)
         # registration would have happened, so a "local" viewer in it
         # proves the attribution filter was dropped from the route.
@@ -2999,3 +3741,148 @@ async def test_stream_presence_spans_subagent_conversations(
         await asyncio.gather(alice_task, return_exceptions=True)
         await root_collector.stop()
         await child_collector.stop()
+
+
+async def test_admin_leave_does_not_orphan_owned_session(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An admin leaving a session they own is refused, not silently applied.
+
+    Admins bypass the access check, so the route reaches the owner guard on
+    the strength of the bypass alone. The guard reads the caller's own grant
+    row — for an admin-owned session that IS the owner grant, so the refusal
+    must still fire rather than deleting the row that keeps it reachable.
+    """
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user("admin-leaver", is_admin=True)
+    agent = await create_test_agent(auth_client, user="admin-leaver")
+    s1 = await _create_session_as(auth_client, agent["id"], "admin-leaver")
+    session_id = s1["id"]
+
+    resp = await _leave_session(auth_client, session_id, user="admin-leaver")
+    assert resp.status_code == 403, (
+        f"An admin owner must not be able to leave (it would orphan the "
+        f"session); got {resp.status_code}."
+    )
+    owner_ids = {s["id"] for s in await _list_sessions_as(auth_client, "admin-leaver")}
+    assert session_id in owner_ids, "the admin owner's grant must survive a refused leave"
+
+
+async def test_admin_without_grant_leave_is_noop_not_error(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An admin with no grant on someone else's session: 204, nothing removed.
+
+    The admin bypass carries them through the read gate with no grant row of
+    their own, so the revoke deletes nothing. It must not disturb the owner.
+    """
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user("admin-bystander", is_admin=True)
+    agent = await create_test_agent(auth_client, user="bryan")
+    s1 = await _create_session_as(auth_client, agent["id"], "bryan")
+    session_id = s1["id"]
+
+    resp = await _leave_session(auth_client, session_id, user="admin-bystander")
+    assert resp.status_code == 204, (
+        f"expected an idempotent 204 for an admin with no grant, got {resp.status_code}"
+    )
+    owner_ids = {s["id"] for s in await _list_sessions_as(auth_client, "bryan")}
+    assert session_id in owner_ids, "an admin's leave must not touch the owner's grant"
+
+
+async def test_leave_rejects_a_sub_agent_session(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """Leaving a sub-agent is refused — its access lives on the parent.
+
+    A child session carries no grant row of its own
+    (``check_session_access`` delegates to the parent), so revoking "the
+    caller's grant" on the child would delete nothing while reporting
+    success, and the row would stay put. Leave must refuse and point at the
+    parent rather than lie.
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    parent = await _create_session_as(auth_client, agent["id"], "bryan", title="leave-parent")
+    await _grant_permission(
+        auth_client, parent["id"], granter="bryan", target_user="carol", level=LEVEL_READ
+    )
+    # Carol has read on the parent, so she may parent a child off it with
+    # an agent she owns; the leave behavior is the contract under test.
+    carol_agent = await create_test_agent(auth_client, user="carol")
+    child_resp = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": carol_agent["id"], "parent_session_id": parent["id"]},
+        headers={"X-Forwarded-Email": "carol"},
+    )
+    assert child_resp.status_code == 201, f"child create failed: {child_resp.text}"
+    child_id = child_resp.json()["id"]
+
+    resp = await _leave_session(auth_client, child_id, user="carol")
+    assert resp.status_code == 400, (
+        f"Leaving a sub-agent should be refused with a pointer to the parent, "
+        f"got {resp.status_code}: {resp.text}"
+    )
+    # The parent grant is untouched, so carol still sees the shared session.
+    parent_ids = {s["id"] for s in await _list_sessions_as(auth_client, "carol")}
+    assert parent["id"] in parent_ids, "a refused child leave must not touch the parent grant"
+
+
+@pytest.mark.parametrize("bundle_mode", [False, True])
+async def test_shared_parent_readiness_remains_private(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    bundle_mode: bool,
+) -> None:
+    """Read access to a parent does not expose the owner's host telemetry."""
+    from omnigent.stores.host_store import HostStore
+
+    parent = await _create_session_as(auth_client, "ignored", "alice", title="shared-parent")
+    grant = await _grant_permission(
+        auth_client,
+        parent["id"],
+        granter="alice",
+        target_user="bob",
+        level=LEVEL_READ,
+    )
+    assert grant.status_code == 200
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    store.set_host_id(parent["id"], host_id, workspace="/tmp/workspace")
+    store.set_runner_id(parent["id"], "offline-test-runner")
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(
+        host_id, "private-host", "alice", configured_harnesses={"jcode": False}
+    )
+    auth_app.state.host_store = hosts
+    if bundle_mode:
+        response = await auth_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    build_agent_bundle(
+                        name="worker",
+                        executor={"type": "omnigent", "config": {"harness": "jcode"}},
+                    ),
+                    "application/gzip",
+                )
+            },
+            headers={"X-Forwarded-Email": "bob"},
+        )
+    else:
+        bob_agent = await create_test_agent(auth_client, user="bob")
+        response = await auth_client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": bob_agent["id"],
+                "parent_session_id": parent["id"],
+                "harness_override": "jcode",
+            },
+            headers={"X-Forwarded-Email": "bob"},
+        )
+    assert response.status_code == 201, response.text
+    assert "harness_not_configured" not in response.text

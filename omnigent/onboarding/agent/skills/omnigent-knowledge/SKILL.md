@@ -19,14 +19,14 @@ my-agent/
 ├── config.yaml          # REQUIRED — agent spec
 ├── AGENTS.md            # Recommended — instructions/personality
 ├── skills/              # Optional — load-on-demand skills
-│   └── <skill-name>/
+│   └── <dir>/           # Free-form; skill name comes from SKILL.md
 │       └── SKILL.md
 ├── tools/               # Optional — packaged tools
 │   ├── python/          # Local Python tools (auto-discovered *.py)
 │   ├── typescript/      # Local TypeScript tools (auto-discovered *.ts)
 │   └── mcp/             # MCP server declarations (*.yaml)
 └── agents/              # Optional — sub-agent directories (recursive)
-    └── <agent-name>/
+    └── <dir>/           # Free-form; sub-agent name comes from config.yaml
         ├── config.yaml
         └── ...
 ```
@@ -97,7 +97,7 @@ interaction:
     output: [text]               # default: [text]
 
 tools:
-  # Sub-agents this agent can spawn (must match agents/ subdirectories)
+  # Sub-agents this agent can spawn (declared names of agents/ sub-agents)
   agents:
     - researcher
     - summarizer
@@ -106,7 +106,6 @@ tools:
   builtins:
     - web_search                 # auto-detects backend based on model provider
     - terminal_run               # persistent bash shell scoped to the conversation
-    - upload_file
     - search_conversations
 
   timeout: 60          # Default tool timeout in seconds
@@ -140,7 +139,9 @@ sub-agents; it **requires** a `config.harness`:
 
 ## AGENTS.md Format
 
-Free-form markdown. This becomes the agent's system prompt. Best practices:
+Free-form markdown. This becomes the agent-authored portion of the system
+prompt; Omnigent may append framework-owned lifecycle or metadata instructions
+at runtime. Best practices:
 
 - Start with a clear identity statement ("You are a ...")
 - List capabilities and constraints
@@ -150,7 +151,8 @@ Free-form markdown. This becomes the agent's system prompt. Best practices:
 
 ## Skills Format
 
-Each skill lives in `skills/<skill-name>/SKILL.md`:
+Each skill lives in `skills/<dir>/SKILL.md` (the directory name is free-form
+and need not match the skill's `name`):
 
 ```markdown
 ---
@@ -166,7 +168,8 @@ When researching a topic:
 
 Rules:
 - YAML frontmatter with `name` and `description` (both required)
-- `name` must match the directory name, be lowercase, use `[a-z0-9-]+`
+- `name` must be lowercase and use `[a-z0-9-]+`; it need not match the
+  directory name (the directory is where the skill's files load from)
 - Body is markdown instructions loaded on demand by the agent
 - Referenced in AGENTS.md or config.yaml
 
@@ -181,10 +184,14 @@ list — new tools may be added at any time.
 **Tool recommendation guide:**
 
 - "I want a research agent" → `web_search` + `web_fetch`
-- "I want a coding agent" → `terminal_run` + `upload_file`
-- "I want a data analysis agent" → `terminal_run` + `upload_file` + `download_file`
+- "I want a coding agent" → `terminal_run`
+- "I want a data analysis agent" → `terminal_run`
 - "I want a conversational assistant" → no tools needed (or `web_search` for current info)
 - "I want an agent that can access external APIs" → consider MCP servers (see below)
+
+An agent that shares files with the user sets `tool_groups.files: true` to get
+`sys_files_upload`, `sys_files_list` and `sys_files_download`; they are off by
+default and need no `tools.builtins` entry.
 
 ### MCP servers (external tool integrations)
 
@@ -306,7 +313,6 @@ executor:
 tools:
   builtins:
     - web_search
-    - upload_file
 interaction:
   modalities:
     input: [text, file]
@@ -326,9 +332,9 @@ my-agent/
   AGENTS.md
   agents/
     researcher/
-      config.yaml        # sub-agent spec
-    fact-checker/
-      config.yaml        # another sub-agent
+      config.yaml        # sub-agent spec — declares name: researcher
+    fact-check-worker/
+      config.yaml        # declares name: fact-checker (dir may differ)
 ```
 
 ### Declaring sub-agents
@@ -344,7 +350,8 @@ tools:
     - web_search
 ```
 
-Each name must match a directory under `agents/`. The **parent** must use
+Each name must be the declared `name` of a sub-agent under `agents/`; the
+directory it lives in may differ. The **parent** must use
 `executor.type: omnigent` — that's what provides the spawn tools. Each
 sub-agent is a full agent and may use any executor (`claude_sdk`,
 `agents_sdk`, or `omnigent`).

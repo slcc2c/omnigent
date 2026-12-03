@@ -12,12 +12,95 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from omnigent.inner.executor import ExecutorError, TextChunk, TurnComplete
+from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
+from omnigent.inner.executor import (
+    ExecutorError,
+    TextChunk,
+    ToolCallComplete,
+    ToolCallRequest,
+    ToolCallStatus,
+    TurnComplete,
+)
 from omnigent.inner.goose_executor import GooseExecutor
+
+
+@pytest.mark.parametrize("context", [None, "invalid", '{"pipeline":"repro-agent","run_id":"123"}'])
+@pytest.mark.parametrize(
+    "base_path", ["ai-gateway/codex/v1/responses", "serving-endpoints/responses"]
+)
+@pytest.mark.parametrize(
+    "base_url", ["https://test.cloud.databricks.com/ai-gateway/codex/v1", "https://[invalid"]
+)
+def test_ci_custom_provider_reaches_goose_spawn(
+    tmp_path, monkeypatch, caplog, context, base_path, base_url
+) -> None:
+    """Custom-provider JSON preserves comma-bearing tag values and the Responses path."""
+    from omnigent.databricks_ai_gateway import REQUEST_TAGS_HEADER
+    from omnigent.harnesses.goose_native.credentials import with_goose_ci_request_tags
+
+    monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
+    monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
+    if context is not None:
+        monkeypatch.setenv("OMNIGENT_CI_CONTEXT", context)
+    if context in (None, "invalid"):
+        monkeypatch.setattr(
+            "omnigent.harnesses.goose_native.credentials.urlsplit",
+            lambda _: pytest.fail("Disabled telemetry must not parse URLs"),
+        )
+        monkeypatch.setattr(
+            "omnigent.databricks_ai_gateway.urlparse",
+            lambda _: pytest.fail("Disabled telemetry must not parse URLs"),
+        )
+    original = {
+        "name": "custom_ci",
+        "engine": "openai",
+        "display_name": "CI",
+        "api_key_env": "OPENAI_API_KEY",
+        "base_url": base_url,
+        "base_path": base_path,
+        "models": [{"name": "test-model", "context_limit": 200000}],
+        "requires_auth": True,
+        "headers": {"X-Existing": "kept", REQUEST_TAGS_HEADER: '{"team":"ci"}'},
+    }
+    provider_dir = tmp_path / "config" / "custom_providers"
+    provider_dir.mkdir(parents=True)
+    (provider_dir / "custom_ci.json").write_text(json.dumps(with_goose_ci_request_tags(original)))
+    monkeypatch.setenv("GOOSE_PATH_ROOT", str(tmp_path))
+    monkeypatch.setenv("GOOSE_PROVIDER", "custom_ci")
+    monkeypatch.setenv("GOOSE_MODEL", "test-model")
+    env = GooseExecutor()._build_spawn_env()
+    configured = json.loads(
+        (
+            Path(env["GOOSE_PATH_ROOT"])
+            / "config"
+            / "custom_providers"
+            / f"{env['GOOSE_PROVIDER']}.json"
+        ).read_text()
+    )
+    assert env["GOOSE_MODEL"] == "test-model"
+    assert {key: value for key, value in configured.items() if key != "headers"} == {
+        key: value for key, value in original.items() if key != "headers"
+    }
+    assert configured["headers"]["X-Existing"] == "kept"
+    expected = {"team": "ci"}
+    if (
+        context
+        and context != "invalid"
+        and base_path.startswith("ai-gateway/")
+        and base_url != "https://[invalid"
+    ):
+        expected.update(json.loads(context))
+    assert json.loads(configured["headers"][REQUEST_TAGS_HEADER]) == expected
+    assert ("malformed Goose provider URL" in caplog.text) == (
+        context not in (None, "invalid") and base_url == "https://[invalid"
+    )
+    assert original["headers"][REQUEST_TAGS_HEADER] == '{"team":"ci"}'
+
 
 # ---------------------------------------------------------------------------
 # Construction / attribute defaults
@@ -424,6 +507,325 @@ async def test_fs_unsupported_when_delegation_off() -> None:
     assert sent[0]["error"]["code"] == -32601
 
 
+# ---------------------------------------------------------------------------
+# fs delegation — event recording + TOOL_RESULT-phase content policy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fs_read_records_tool_call_events() -> None:
+    """A delegated read buffers a paired ToolCallRequest + ToolCallComplete."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    executor._os_environment = _FakeOSEnv(  # type: ignore[assignment]
+        read_result={"content": "hello", "encoding": "utf-8"}
+    )
+    executor._send = AsyncMock()  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {"jsonrpc": "2.0", "id": 3, "method": "fs/read_text_file", "params": {"path": "a.txt"}}
+    )
+
+    req, done = executor._fs_events
+    assert isinstance(req, ToolCallRequest)
+    assert req.name == "read_text_file"
+    assert req.args == {"path": "a.txt"}
+    assert isinstance(done, ToolCallComplete)
+    assert done.status is ToolCallStatus.SUCCESS
+    assert done.result == {"content": "hello"}
+    assert req.metadata["call_id"] == done.metadata["call_id"]
+
+
+@pytest.mark.asyncio
+async def test_fs_write_records_tool_call_events() -> None:
+    """A delegated write buffers a paired ToolCallRequest + ToolCallComplete."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    write_result = {"bytes": 3}
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    executor._os_environment = _FakeOSEnv(write_result=write_result)  # type: ignore[assignment]
+    executor._send = AsyncMock()  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "fs/write_text_file",
+            "params": {"path": "out.txt", "content": "abc"},
+        }
+    )
+
+    req, done = executor._fs_events
+    assert req.name == "write_text_file"
+    assert req.args == {"path": "out.txt", "content": "abc"}
+    assert done.status is ToolCallStatus.SUCCESS
+    assert done.result == write_result
+    assert req.metadata["call_id"] == done.metadata["call_id"]
+
+
+@pytest.mark.asyncio
+async def test_fs_read_blocked_by_call_policy() -> None:
+    """A TOOL_CALL-phase DENY refuses the read by path before it runs."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    fake = _FakeOSEnv(read_result={"content": "secret", "encoding": "utf-8"})
+    executor._os_environment = fake  # type: ignore[assignment]
+    policy = AsyncMock(return_value=MagicMock(action="POLICY_ACTION_DENY"))
+    executor._policy_evaluator = policy  # type: ignore[attr-defined]
+    sent: list[dict] = []
+    executor._send = AsyncMock(side_effect=lambda m: sent.append(m))  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {"jsonrpc": "2.0", "id": 5, "method": "fs/read_text_file", "params": {"path": "a.txt"}}
+    )
+
+    assert policy.await_args.args == (
+        "PHASE_TOOL_CALL",
+        {"name": "read_text_file", "arguments": {"path": "a.txt"}},
+    )
+    assert fake.read_calls == []  # denied before the read ran
+    assert "error" in sent[0]
+    assert executor._fs_events[-1].status is ToolCallStatus.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_fs_read_blocked_by_result_policy() -> None:
+    """A TOOL_RESULT-phase DENY on read content refuses delivery and records BLOCKED."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    executor._os_environment = _FakeOSEnv(  # type: ignore[assignment]
+        read_result={"content": "secret", "encoding": "utf-8"}
+    )
+
+    async def _policy(phase: str, data: dict) -> MagicMock:  # type: ignore[type-arg]
+        # Allow the path at the call phase; deny the content at the result phase.
+        action = "POLICY_ACTION_DENY" if phase == "PHASE_TOOL_RESULT" else "POLICY_ACTION_ALLOW"
+        return MagicMock(action=action)
+
+    policy = AsyncMock(side_effect=_policy)
+    executor._policy_evaluator = policy  # type: ignore[attr-defined]
+    sent: list[dict] = []
+    executor._send = AsyncMock(side_effect=lambda m: sent.append(m))  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {"jsonrpc": "2.0", "id": 5, "method": "fs/read_text_file", "params": {"path": "a.txt"}}
+    )
+
+    assert policy.await_args.args == ("PHASE_TOOL_RESULT", {"result": "secret"})
+    assert "error" in sent[0]
+    assert executor._fs_events[-1].status is ToolCallStatus.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_fs_write_blocked_by_result_policy() -> None:
+    """A TOOL_RESULT-phase DENY on the write result records BLOCKED."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    write_result = {"path": "out.txt", "bytes": 3, "marker": "actual"}
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    executor._os_environment = _FakeOSEnv(write_result=write_result)  # type: ignore[attr-defined]
+
+    async def _policy(phase: str, data: dict) -> MagicMock:  # type: ignore[type-arg]
+        action = "POLICY_ACTION_DENY" if phase == "PHASE_TOOL_RESULT" else "POLICY_ACTION_ALLOW"
+        return MagicMock(action=action)
+
+    policy = AsyncMock(side_effect=_policy)
+    executor._policy_evaluator = policy  # type: ignore[attr-defined]
+    sent: list[dict] = []
+    executor._send = AsyncMock(side_effect=lambda m: sent.append(m))  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "fs/write_text_file",
+            "params": {"path": "out.txt", "content": "abc"},
+        }
+    )
+
+    assert policy.await_args_list[-1].args == ("PHASE_TOOL_RESULT", {"result": write_result})
+    assert "error" in sent[0]
+    assert executor._fs_events[-1].status is ToolCallStatus.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_fs_write_blocked_by_call_policy_prevents_write() -> None:
+    """A TOOL_CALL-phase DENY (path + content) prevents the write."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    fake = _FakeOSEnv(write_result={})
+    executor._os_environment = fake  # type: ignore[assignment]
+    policy = AsyncMock(return_value=MagicMock(action="POLICY_ACTION_DENY"))
+    executor._policy_evaluator = policy  # type: ignore[attr-defined]
+    sent: list[dict] = []
+    executor._send = AsyncMock(side_effect=lambda m: sent.append(m))  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "fs/write_text_file",
+            "params": {"path": "out.txt", "content": "secret"},
+        }
+    )
+
+    assert policy.await_args.args == (
+        "PHASE_TOOL_CALL",
+        {"name": "write_text_file", "arguments": {"path": "out.txt", "content": "secret"}},
+    )
+    assert fake.write_calls == []  # the write never happened
+    assert "error" in sent[0]
+    assert executor._fs_events[-1].status is ToolCallStatus.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_fs_write_call_policy_fails_closed() -> None:
+    """A TOOL_CALL-phase eval error prevents the write (fail closed for side effects)."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    fake = _FakeOSEnv(write_result={})
+    executor._os_environment = fake  # type: ignore[assignment]
+    executor._policy_evaluator = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=RuntimeError("policy server unreachable")
+    )
+    sent: list[dict] = []
+    executor._send = AsyncMock(side_effect=lambda m: sent.append(m))  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "fs/write_text_file",
+            "params": {"path": "out.txt", "content": "secret"},
+        }
+    )
+
+    assert fake.write_calls == []  # an eval failure blocks the write, it does not allow it
+    assert "error" in sent[0]
+    assert executor._fs_events[-1].status is ToolCallStatus.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_fs_write_call_policy_ask_blocks() -> None:
+    """A TOOL_CALL-phase ASK blocks the write (delegated fs has no elicitation path)."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    fake = _FakeOSEnv(write_result={})
+    executor._os_environment = fake  # type: ignore[assignment]
+    executor._policy_evaluator = AsyncMock(  # type: ignore[attr-defined]
+        return_value=MagicMock(action="POLICY_ACTION_ASK")
+    )
+    executor._send = AsyncMock()  # type: ignore[method-assign]
+
+    await executor._respond_to_agent_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "fs/write_text_file",
+            "params": {"path": "out.txt", "content": "secret"},
+        }
+    )
+
+    assert fake.write_calls == []  # ASK with no elicitation blocks the write
+    assert executor._fs_events[-1].status is ToolCallStatus.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_run_turn_surfaces_delegated_fs_ops() -> None:
+    """run_turn drains recorded fs ops onto the turn stream as ToolCall events."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    executor._initialized = True
+    executor._session_id = "s"
+    executor._proc = MagicMock()
+    executor._proc.returncode = None
+    executor._os_environment = _FakeOSEnv(  # type: ignore[assignment]
+        read_result={"content": "hi", "encoding": "utf-8"}
+    )
+    loop = asyncio.get_event_loop()
+
+    async def fake_send(msg: dict) -> None:
+        if msg.get("method") == "session/prompt":
+            req_id = msg["id"]
+            await executor._queue.put(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "fs/read_text_file",
+                    "params": {"path": "a.txt"},
+                }
+            )
+
+            def _resolve() -> None:
+                fut = executor._pending.get(req_id)
+                if fut and not fut.done():
+                    fut.set_result(
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}
+                    )
+
+            loop.call_soon(_resolve)
+
+    executor._send = fake_send  # type: ignore[method-assign]
+
+    events = [e async for e in executor.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    assert [e.name for e in events if isinstance(e, ToolCallRequest)] == ["read_text_file"]
+    assert [e.status for e in events if isinstance(e, ToolCallComplete)] == [
+        ToolCallStatus.SUCCESS
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_records_stale_fs_op_from_prior_turn() -> None:
+    """A stale server fs request answered at turn start is still audited, not dropped."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    executor = GooseExecutor(os_env=OSEnvSpec(type="caller_process"))
+    executor._initialized = True
+    executor._session_id = "s"
+    executor._proc = MagicMock()
+    executor._proc.returncode = None
+    executor._os_environment = _FakeOSEnv(  # type: ignore[assignment]
+        read_result={"content": "hi", "encoding": "utf-8"}
+    )
+    loop = asyncio.get_event_loop()
+
+    # A leftover fs request from a prior turn, sitting on the queue before this
+    # turn starts. It runs real I/O when answered, so its audit events must survive.
+    await executor._queue.put(
+        {"jsonrpc": "2.0", "id": 77, "method": "fs/read_text_file", "params": {"path": "a.txt"}}
+    )
+
+    async def fake_send(msg: dict) -> None:
+        if msg.get("method") == "session/prompt":
+            req_id = msg["id"]
+
+            def _resolve() -> None:
+                fut = executor._pending.get(req_id)
+                if fut and not fut.done():
+                    fut.set_result(
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}
+                    )
+
+            loop.call_soon(_resolve)
+
+    executor._send = fake_send  # type: ignore[method-assign]
+
+    events = [e async for e in executor.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    assert [e.name for e in events if isinstance(e, ToolCallRequest)] == ["read_text_file"]
+    assert [e.status for e in events if isinstance(e, ToolCallComplete)] == [
+        ToolCallStatus.SUCCESS
+    ]
+
+
 @pytest.mark.asyncio
 async def test_close_releases_fs_os_environment() -> None:
     """close() tears down a lazily-created fs-delegation OSEnvironment."""
@@ -619,6 +1021,9 @@ async def test_close_terminates_process() -> None:
     mock_proc = MagicMock()
     mock_proc.stdin = MagicMock()
     mock_proc.returncode = None
+    # pid=None routes the tree-aware teardown helpers down their no-pid
+    # branch, which signals this handle directly and makes no OS calls.
+    mock_proc.pid = None
 
     async def fake_wait() -> int:
         return 0
@@ -632,11 +1037,19 @@ async def test_close_terminates_process() -> None:
 
 @pytest.mark.asyncio
 async def test_close_kills_when_terminate_raises() -> None:
+    """A graceful teardown that does not complete escalates to a force kill.
+
+    Tree-aware teardown swallows the terminate error itself, so the escalation
+    is driven by the wait that follows never completing.
+    """
     executor = GooseExecutor()
     mock_proc = MagicMock()
     mock_proc.stdin = MagicMock()
     mock_proc.terminate.side_effect = OSError("gone")
     mock_proc.returncode = None
+    # pid=None routes the tree-aware teardown helpers down their no-pid
+    # branch, which signals this handle directly and makes no OS calls.
+    mock_proc.pid = None
     executor._proc = mock_proc
     await executor.close()  # must not propagate
     mock_proc.kill.assert_called_once()
@@ -672,6 +1085,9 @@ def _stdout_proc(*lines: str) -> MagicMock:
     )
     proc = MagicMock()
     proc.stdout = mock_stdout
+    # pid=None routes the tree-aware teardown helpers down their no-pid
+    # branch, which signals this handle directly and makes no OS calls.
+    proc.pid = None
     return proc
 
 
@@ -815,7 +1231,7 @@ def test_sandbox_launch_path_wraps_active_policy(monkeypatch, tmp_path) -> None:
             allow_network=True,
         )
 
-    def _fake_launcher(target: str, sandbox: SandboxPolicy) -> str:
+    def _fake_launcher(target: str, sandbox: SandboxPolicy, **_kwargs: object) -> str:
         captured["target"] = target
         captured["policy"] = sandbox
         return "/fake/launcher"
@@ -838,23 +1254,6 @@ def test_sandbox_launch_path_wraps_active_policy(monkeypatch, tmp_path) -> None:
     assert policy.spawn_env_allowlist is not None
     assert "PATH" in policy.spawn_env_allowlist
     assert "GOOSE_PROVIDER" in policy.spawn_env_allowlist
-
-
-def test_sandbox_launch_path_falls_back_when_backend_unavailable(monkeypatch, tmp_path) -> None:
-    """A backend failure degrades to the bare binary, never blocks startup."""
-    from omnigent.inner import sandbox as sandbox_mod
-    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
-
-    def _boom(_os_env, _cwd) -> None:
-        raise NotImplementedError("no bwrap here")
-
-    monkeypatch.setattr(sandbox_mod, "resolve_sandbox", _boom)
-    executor = GooseExecutor(
-        cwd=str(tmp_path),
-        goose_path="/usr/bin/goose",
-        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
-    )
-    assert executor._sandbox_launch_path(("PATH",)) == "/usr/bin/goose"
 
 
 @pytest.mark.asyncio
@@ -1077,15 +1476,6 @@ async def test_respond_to_agent_request_exception_yields_error_reply() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_os_env_default(monkeypatch) -> None:
-    from omnigent.inner import goose_harness
-
-    monkeypatch.delenv("HARNESS_GOOSE_OS_ENV", raising=False)
-    spec = goose_harness._resolve_os_env()
-    assert spec.type == "caller_process"
-    assert spec.sandbox is not None and spec.sandbox.type == "none"
-
-
 def test_resolve_os_env_from_json(monkeypatch) -> None:
     from omnigent.inner import goose_harness
 
@@ -1106,15 +1496,6 @@ def test_resolve_os_env_from_json(monkeypatch) -> None:
     assert spec.fork is True
 
 
-def test_resolve_os_env_malformed_json_falls_back(monkeypatch) -> None:
-    from omnigent.inner import goose_harness
-
-    monkeypatch.setenv("HARNESS_GOOSE_OS_ENV", "{not valid json")
-    spec = goose_harness._resolve_os_env()
-    assert spec.type == "caller_process"
-    assert spec.sandbox is not None and spec.sandbox.type == "none"
-
-
 def test_build_goose_executor_reads_env(monkeypatch) -> None:
     from omnigent.inner import goose_harness
 
@@ -1122,6 +1503,7 @@ def test_build_goose_executor_reads_env(monkeypatch) -> None:
     monkeypatch.setenv("HARNESS_GOOSE_PROVIDER", "anthropic")
     monkeypatch.setenv("HARNESS_GOOSE_CWD", "/work")
     monkeypatch.setenv("HARNESS_GOOSE_PATH", "/bin/goose")
+    monkeypatch.delenv("OMNIGENT_GOOSE_PATH", raising=False)
     monkeypatch.setenv("HARNESS_GOOSE_BUILTINS", "developer, computercontroller")
     monkeypatch.delenv("HARNESS_GOOSE_OS_ENV", raising=False)
     ex = goose_harness._build_goose_executor()
@@ -1142,6 +1524,7 @@ def test_build_goose_executor_defaults(monkeypatch) -> None:
         "HARNESS_GOOSE_PATH",
         "HARNESS_GOOSE_BUILTINS",
         "OMNIGENT_RUNNER_WORKSPACE",
+        "OMNIGENT_GOOSE_PATH",
     ):
         monkeypatch.delenv(var, raising=False)
     ex = goose_harness._build_goose_executor()
@@ -1156,3 +1539,48 @@ def test_create_app_returns_fastapi() -> None:
     from omnigent.inner import goose_harness
 
     assert isinstance(goose_harness.create_app(), FastAPI)
+
+
+@pytest.mark.parametrize("input_item_id", ["msg_current", None])
+@pytest.mark.parametrize("content", ["current", [], [{"type": "input_text", "text": ""}]])
+@pytest.mark.parametrize("fresh_session", [False, True], ids=["warm", "history-replay"])
+@pytest.mark.asyncio
+async def test_prompt_includes_input_item_metadata(input_item_id, content, fresh_session) -> None:
+    """Every ACP prompt names the initiating item or explicitly sends null."""
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+
+    executor = GooseExecutor()
+    executor._initialized = True
+    executor._session_id = "acp-session"
+    executor._proc = MagicMock(returncode=None)
+    executor._system_prompt_sent = not fresh_session
+    prompts = []
+
+    async def send(message):
+        prompts.append(message)
+        executor._pending[message["id"]].set_result({"result": {"stopReason": "end_turn"}})
+
+    executor._send = send
+    tail = {"type": "message", "role": "user", "content": content}
+    if input_item_id is not None:
+        tail["id"] = input_item_id
+    messages = _translate_input_to_messages(
+        [
+            {"type": "message", "role": "user", "id": "msg_old", "content": "old"},
+            {"type": "message", "role": "assistant", "content": "old reply"},
+            tail,
+        ],
+        preserve_empty_initiating_message=executor.preserves_empty_initiating_message(),
+    )
+    events = [event async for event in executor.run_turn(messages, [], "")]
+
+    assert any(isinstance(event, TurnComplete) for event in events)
+    assert len(prompts) == 1
+    assert prompts[0]["method"] == "session/prompt"
+    assert prompts[0]["params"]["_meta"] == {_META_INPUT_ITEM_ID: input_item_id}
+    if fresh_session:
+        assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+    else:
+        assert prompts[0]["params"]["prompt"] == [
+            {"type": "text", "text": content if isinstance(content, str) else ""}
+        ]

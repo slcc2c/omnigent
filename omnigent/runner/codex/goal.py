@@ -11,11 +11,14 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
 
 from fastapi.responses import JSONResponse, Response
 
-from omnigent.native_coding_agents import CODEX_NATIVE_CODING_AGENT
+from omnigent.harness_plugins import CODEX_NATIVE_CODING_AGENT
 
 
 class BridgeStateForSession(Protocol):
@@ -27,7 +30,7 @@ class BridgeStateForSession(Protocol):
         *,
         action: str,
         missing_state_log_level: int = logging.WARNING,
-    ) -> Any | None: ...
+    ) -> CodexNativeBridgeState | None: ...
 
 
 class ClientSafeErrorDetail(Protocol):
@@ -45,13 +48,15 @@ class CodexGoalRunner:
         bridge_state_for_session: BridgeStateForSession,
         client_safe_error_detail: ClientSafeErrorDetail,
         logger: logging.Logger,
+        bridge_is_inactive: Callable[[str, CodexNativeBridgeState], bool] | None = None,
     ) -> None:
         self._bridge_state_for_session = bridge_state_for_session
         self._client_safe_error_detail = client_safe_error_detail
         self._logger = logger
+        self._bridge_is_inactive = bridge_is_inactive
 
     @staticmethod
-    def _goal_to_api(goal: dict[str, Any]) -> dict[str, Any]:
+    def _goal_to_api(goal: dict[str, object]) -> dict[str, object]:
         """
         Convert a Codex app-server goal object to Omnigent API field names.
 
@@ -100,7 +105,7 @@ class CodexGoalRunner:
         }
 
     @staticmethod
-    def _goal_result(response: dict[str, Any], *, action: str) -> dict[str, Any]:
+    def _goal_result(response: dict[str, object], *, action: str) -> dict[str, object]:
         """Extract a JSON-RPC ``result`` object from a Codex goal response."""
         result = response.get("result")
         if not isinstance(result, dict):
@@ -135,10 +140,11 @@ class CodexGoalRunner:
         *,
         action: str,
         method: str,
-        params: dict[str, Any],
-    ) -> dict[str, Any] | JSONResponse:
+        params: dict[str, object],
+        require_live: bool = False,
+    ) -> dict[str, object] | JSONResponse:
         """Execute one Codex app-server goal JSON-RPC request."""
-        from omnigent.codex_native_app_server import client_for_transport
+        from omnigent.harnesses.codex_native.app_server import client_for_transport
 
         state = await self._bridge_state_for_session(conv_id, action=f"goal {action}")
         if state is None:
@@ -148,14 +154,25 @@ class CodexGoalRunner:
             client_name="omnigent-codex-native-runner",
         )
         try:
-            await codex_client.connect()
+            try:
+                await codex_client.connect()
+            except (ConnectionRefusedError, FileNotFoundError):
+                if (
+                    method == "thread/goal/get"
+                    and not require_live
+                    and self._bridge_is_inactive is not None
+                    and self._bridge_is_inactive(conv_id, state)
+                ):
+                    # An idle bridge cannot confirm whether the goal still exists.
+                    return {"goal": None, "available": False}
+                raise
             return self._goal_result(
                 await codex_client.request(method, {"threadId": state.thread_id, **params}),
                 action=action,
             )
         except ValueError as exc:
             return self._malformed_response(action, str(exc))
-        except Exception as exc:  # noqa: BLE001 - surface app-server goal failures to AP.
+        except Exception as exc:  # surface app-server goal failures to AP.
             self._logger.warning(
                 "Codex-native %s failed for session=%s",
                 method,
@@ -176,24 +193,36 @@ class CodexGoalRunner:
             with contextlib.suppress(Exception):
                 await codex_client.close()
 
-    async def get(self, conv_id: str) -> Response:
+    async def get(self, conv_id: str, *, require_live: bool = False) -> Response:
         """Read the current Codex app-server goal for a loaded thread."""
         result = await self._request(
             conv_id,
             action="read",
             method="thread/goal/get",
             params={},
+            require_live=require_live,
         )
         if isinstance(result, JSONResponse):
             return result
         goal = result.get("goal")
-        if goal is not None and not isinstance(goal, dict):
+        available = result.get("available", True)
+        if type(available) is not bool or (not available and goal is not None):
+            return self._malformed_response("read", "invalid availability")
+        if not available and require_live:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_goal_failed",
+                    "detail": "Codex-native goal read requires a live Codex bridge.",
+                },
+            )
+        if "goal" not in result or (goal is not None and not isinstance(goal, dict)):
             return self._malformed_response("read", "invalid goal object")
         try:
             api_goal = None if goal is None else self._goal_to_api(goal)
         except ValueError as exc:
             return self._malformed_response("read", str(exc))
-        return JSONResponse({"goal": api_goal})
+        return JSONResponse({"goal": api_goal, "available": available})
 
     async def set(
         self,
@@ -205,7 +234,7 @@ class CodexGoalRunner:
         status: str | None,
     ) -> Response:
         """Create or replace the current Codex app-server goal for a thread."""
-        params: dict[str, Any] = {
+        params: dict[str, object] = {
             "objective": objective,
         }
         if token_budget_provided:
@@ -276,7 +305,7 @@ class CodexGoalRunner:
         self,
         conv_id: str,
         body_type: str | None,
-        body: Any,
+        body: object,
         *,
         session_harness_name: Callable[[str], str | None],
     ) -> Response | None:
@@ -294,7 +323,9 @@ class CodexGoalRunner:
             )
 
         if body_type == "goal_get":
-            return await self.get(conv_id)
+            return await self.get(
+                conv_id, require_live=isinstance(body, dict) and body.get("require_live") is True
+            )
 
         if body_type == "goal_clear":
             return await self.clear(conv_id)
@@ -302,7 +333,8 @@ class CodexGoalRunner:
         if body_type == "goal_set":
             # The AP route validates this too, but direct runner callers should
             # get a clear 400 instead of an app-server validation error.
-            objective = body.get("objective") if isinstance(body, dict) else None
+            body_payload = body if isinstance(body, dict) else {}
+            objective = body_payload.get("objective")
             if not isinstance(objective, str) or not objective.strip():
                 return JSONResponse(
                     status_code=400,
@@ -319,8 +351,8 @@ class CodexGoalRunner:
                         "detail": "Body 'objective' must be at most 4000 characters",
                     },
                 )
-            token_budget_provided = isinstance(body, dict) and "token_budget" in body
-            token_budget = body.get("token_budget") if token_budget_provided else None
+            token_budget_provided = "token_budget" in body_payload
+            token_budget = body_payload.get("token_budget") if token_budget_provided else None
             if token_budget is not None and (
                 isinstance(token_budget, bool)
                 or not isinstance(token_budget, int)
@@ -333,7 +365,7 @@ class CodexGoalRunner:
                         "detail": "Body 'token_budget' must be a positive integer or null",
                     },
                 )
-            status = body.get("status") if isinstance(body, dict) else None
+            status = body_payload.get("status")
             if status is not None and status not in ("active", "paused"):
                 return JSONResponse(
                     status_code=400,

@@ -4,19 +4,62 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import json
+import logging
+import ntpath
+import re
+import threading
+import time
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import Mock
+from urllib.parse import quote
 
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.entities import DEFAULT_ENVIRONMENT_ID, Conversation, ConversationItem, PagedList
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runtime import _globals, session_stream, set_runner_client, set_runner_router
-from omnigent.server.routes.sessions import create_sessions_router
+from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
+from omnigent.host.workspace_tokens import TOKEN_TTL_S, WorkspaceGrant, verify_token
+from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+from omnigent.runtime import (
+    _globals,
+    session_stream,
+    set_runner_client,
+    set_runner_direct_attach_resolver,
+    set_runner_router,
+)
+from omnigent.server._runner_ws_tunnel import DirectAttachEndpoint
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    UnifiedAuthProvider,
+)
+from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes._gzip_route import (
+    GZIP_COMPRESSLEVEL,
+    GZIP_MINIMUM_SIZE,
+    SKIP_GZIP_STATE_KEY,
+    _StateAwareGZipResponder,
+)
+from omnigent.server.routes.sessions import _ancestor_session_ids, create_sessions_router
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
+from tests.debug_log_helpers import capture_debug_rows
+from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
 class _ConversationStore:
@@ -32,37 +75,37 @@ class _ConversationStore:
         :returns: None.
         """
         self._conversations = {
-            "conv_proxy": Conversation(
-                id="conv_proxy",
+            "79b22ebd2309e48fdeb450c65611d51b": Conversation(
+                id="79b22ebd2309e48fdeb450c65611d51b",
                 created_at=1,
                 updated_at=1,
-                root_conversation_id="conv_proxy",
-                agent_id="ag_test",
+                root_conversation_id="79b22ebd2309e48fdeb450c65611d51b",
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
             ),
-            "conv_local": Conversation(
-                id="conv_local",
+            "5d29bee4350489d66feafecfebd94a97": Conversation(
+                id="5d29bee4350489d66feafecfebd94a97",
                 created_at=1,
                 updated_at=1,
-                root_conversation_id="conv_local",
-                agent_id="ag_test",
+                root_conversation_id="5d29bee4350489d66feafecfebd94a97",
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
             ),
-            "conv_claude": Conversation(
-                id="conv_claude",
+            "64a784c3aa907d1774f44313546947c6": Conversation(
+                id="64a784c3aa907d1774f44313546947c6",
                 created_at=1,
                 updated_at=1,
-                root_conversation_id="conv_claude",
-                agent_id="ag_test",
+                root_conversation_id="64a784c3aa907d1774f44313546947c6",
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
                 labels={
                     "omnigent.ui": "terminal",
                     "omnigent.wrapper": "claude-code-native-ui",
                 },
             ),
-            "conv_kiro": Conversation(
-                id="conv_kiro",
+            "823dbd1aab969b5a813fac59bb977a77": Conversation(
+                id="823dbd1aab969b5a813fac59bb977a77",
                 created_at=1,
                 updated_at=1,
-                root_conversation_id="conv_kiro",
-                agent_id="ag_kiro",
+                root_conversation_id="823dbd1aab969b5a813fac59bb977a77",
+                agent_id="2c515637c67d0717ad0bebc2747b71bc",
                 labels={
                     "omnigent.ui": "terminal",
                     "omnigent.wrapper": "kiro-native-ui",
@@ -73,25 +116,62 @@ class _ConversationStore:
             # ref and the regular native wrapper label (NOT the
             # internal "-subagent" label), so the native message
             # bypass runs on its first message.
-            "conv_child_native": Conversation(
-                id="conv_child_native",
+            "01d6217454439d2ce8fdace0d4e089b2": Conversation(
+                id="01d6217454439d2ce8fdace0d4e089b2",
                 created_at=1,
                 updated_at=1,
-                root_conversation_id="conv_parent",
+                root_conversation_id="ead6d59a6b650d19dbdf61ec32426f4e",
                 kind="sub_agent",
-                parent_conversation_id="conv_parent",
-                agent_id="ag_test",
+                parent_conversation_id="ead6d59a6b650d19dbdf61ec32426f4e",
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
                 labels={
                     "omnigent.ui": "terminal",
                     "omnigent.wrapper": "claude-code-native-ui",
                 },
             ),
+            # A three-level spawn lineage for the file-copy tests:
+            # conv_gp (root) -> conv_p (child) -> conv_c (grandchild).
+            "46b658cc1407206c877965810133b32f": Conversation(
+                id="46b658cc1407206c877965810133b32f",
+                created_at=1,
+                updated_at=1,
+                root_conversation_id="46b658cc1407206c877965810133b32f",
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+            ),
+            "b460374fc8e697b296708f52dc9d8179": Conversation(
+                id="b460374fc8e697b296708f52dc9d8179",
+                created_at=1,
+                updated_at=1,
+                root_conversation_id="46b658cc1407206c877965810133b32f",
+                kind="sub_agent",
+                parent_conversation_id="46b658cc1407206c877965810133b32f",
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+            ),
+            "405bfe154d5c0e795a2b87021bc897bf": Conversation(
+                id="405bfe154d5c0e795a2b87021bc897bf",
+                created_at=1,
+                updated_at=1,
+                root_conversation_id="46b658cc1407206c877965810133b32f",
+                kind="sub_agent",
+                parent_conversation_id="b460374fc8e697b296708f52dc9d8179",
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+            ),
         }
         self.appended_items: list[Any] = []
+        # Items appended with a stable_id, keyed by it — the real store uses the
+        # stable_id as the row id, which ``get_item`` looks up.
+        self.persisted_by_stable_id: dict[str, Any] = {}
 
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         """Return the conversation or None."""
         return self._conversations.get(conversation_id)
+
+    def get_item(self, conversation_id: str, item_id: str) -> Any:
+        """Return an appended item by stable id or fake id, else ``None``."""
+        del conversation_id
+        if item_id in self.persisted_by_stable_id:
+            return self.persisted_by_stable_id[item_id]
+        return next((item for item in self.appended_items if item.id == item_id), None)
 
     def list_conversations(
         self,
@@ -128,14 +208,16 @@ class _ConversationStore:
 
         :param conversation_id: Conversation id to update.
         :param title: Optional title to set.
-        :param kwargs: Extra store fields ignored by this test stub.
+        :param kwargs: Additional conversation fields used by relay tests.
         :returns: Updated conversation, or ``None`` if absent.
         """
-        del kwargs
         conv = self._conversations.get(conversation_id)
         if conv is None:
             return None
-        conv.title = title
+        if title is not None:
+            conv.title = title
+        if "reported_model" in kwargs:
+            conv.reported_model = kwargs["reported_model"]
         return conv
 
     def set_labels(
@@ -148,6 +230,22 @@ class _ConversationStore:
         del updated_at
         conv = self._conversations[conversation_id]
         conv.labels.update(updates)
+
+    def set_host_id(
+        self,
+        conversation_id: str,
+        host_id: str,
+        workspace: str | None = None,
+        git_branch: str | None = None,
+    ) -> Conversation:
+        """Set a conversation's host placement fields."""
+        conv = self._conversations[conversation_id]
+        conv.host_id = host_id
+        if workspace is not None:
+            conv.workspace = workspace
+        if git_branch is not None:
+            conv.git_branch = git_branch
+        return conv
 
     def append(
         self,
@@ -176,6 +274,8 @@ class _ConversationStore:
                 created_by=getattr(item, "created_by", None),
             )
             self.appended_items.append(persisted)
+            if getattr(item, "stable_id", None):
+                self.persisted_by_stable_id[item.stable_id] = persisted
             result.append(persisted)
         return result
 
@@ -247,7 +347,7 @@ class _FakeRunnerClient:
         :param exc: Exception to raise on every request.
         :param exc_paths: Per-URL exception overrides — raise only when
             the request targets that exact path, e.g.
-            ``{"/v1/sessions/conv_x/events": ConnectionError("boom")}``.
+            ``{"/v1/sessions/8af356d908005a65f872c246158c6293/events": ConnectionError("boom")}``.
             Lets a test pass one stage (terminal ensure) and fail the
             next (message forward) on the same client.
         :param responses: Per-URL JSON response overrides.
@@ -383,27 +483,57 @@ class _FakeRunnerRouter:
     def __init__(self, client: _FakeRunnerClient) -> None:
         self.client = client
         self.resource_calls: list[str] = []
+        self.resource_conversations: list[Conversation | None] = []
 
-    def client_for_session_resources(self, session_id: str) -> _RoutedRunner:
+    def client_for_session_control(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> _RoutedRunner:
+        return self.client_for_session_resources(conversation_id, conversation=conversation)
+
+    def client_for_session_resources(
+        self,
+        session_id: str,
+        *,
+        conversation: Conversation | None = None,
+    ) -> _RoutedRunner:
         self.resource_calls.append(session_id)
+        self.resource_conversations.append(conversation)
         return _RoutedRunner(self.client)
 
 
 @pytest.fixture
 def runner_globals_reset() -> Iterator[None]:
+    from omnigent.server.routes._sessions.common import (
+        get_server_runner_router,
+        set_server_runner_router,
+    )
+
     prior_client = _globals._runner_client
     prior_router = _globals._runner_router
+    prior_direct = _globals._runner_direct_attach_resolver
+    prior_server_router = get_server_runner_router()
     set_runner_client(None)
     set_runner_router(None)
+    set_runner_direct_attach_resolver(None)
+    set_server_runner_router(None)
     yield
     set_runner_client(prior_client)
     set_runner_router(prior_router)
+    set_runner_direct_attach_resolver(prior_direct)
+    set_server_runner_router(prior_server_router)
 
 
 @pytest.fixture
 def app(runner_globals_reset: None) -> FastAPI:
     del runner_globals_reset
+    return _sessions_app(_ConversationStore())
+
+
+def _sessions_app(conversation_store: _ConversationStore, **router_options: Any) -> FastAPI:
     app = FastAPI()
+    host_registry = HostRegistry()
+    app.state.test_conversation_store = conversation_store
+    app.state.test_host_registry = host_registry
 
     @app.exception_handler(OmnigentError)
     async def _handle_omnigent_error(
@@ -428,8 +558,10 @@ def app(runner_globals_reset: None) -> FastAPI:
 
     app.include_router(
         create_sessions_router(
-            _ConversationStore(),  # type: ignore[arg-type]
+            conversation_store,  # type: ignore[arg-type]
             _StubAgentStore(),  # type: ignore[arg-type]
+            host_registry=host_registry,
+            **router_options,
         ),
         prefix="/v1",
     )
@@ -451,7 +583,7 @@ def _runner_payload() -> dict[str, object]:
                 "id": DEFAULT_ENVIRONMENT_ID,
                 "object": "session.resource",
                 "type": "environment",
-                "session_id": "conv_proxy",
+                "session_id": "79b22ebd2309e48fdeb450c65611d51b",
                 "name": "Primary environment",
                 "metadata": {
                     "environment_type": "caller_process",
@@ -462,7 +594,7 @@ def _runner_payload() -> dict[str, object]:
                 "id": "terminal_runner_s1",
                 "object": "session.resource",
                 "type": "terminal",
-                "session_id": "conv_proxy",
+                "session_id": "79b22ebd2309e48fdeb450c65611d51b",
                 "name": "runner:s1",
                 "environment": DEFAULT_ENVIRONMENT_ID,
                 "metadata": {
@@ -496,12 +628,12 @@ async def test_get_session_labels_uses_labels_only_path(
     fake_runner = _FakeRunnerClient(payload={"status": "running"})
     set_runner_client(fake_runner)  # type: ignore[arg-type]
 
-    resp = await client.get("/v1/sessions/conv_claude/labels")
+    resp = await client.get("/v1/sessions/64a784c3aa907d1774f44313546947c6/labels")
 
     assert resp.status_code == 200
     assert resp.headers["cache-control"] == "no-store"
     assert resp.json() == {
-        "id": "conv_claude",
+        "id": "64a784c3aa907d1774f44313546947c6",
         "labels": {
             "omnigent.ui": "terminal",
             "omnigent.wrapper": "claude-code-native-ui",
@@ -519,11 +651,16 @@ async def test_list_session_resources_proxies_to_bound_runner(
     fake_router = _FakeRunnerRouter(fake_runner)
     set_runner_router(fake_router)  # type: ignore[arg-type]
 
-    resp = await client.get("/v1/sessions/conv_proxy/resources")
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources")
 
     assert resp.status_code == 200
-    assert fake_router.resource_calls == ["conv_proxy"]
-    assert fake_runner.calls == [("GET", "/v1/sessions/conv_proxy/resources")]
+    assert fake_router.resource_calls == ["79b22ebd2309e48fdeb450c65611d51b"]
+    assert [conv.id for conv in fake_router.resource_conversations if conv is not None] == [
+        "79b22ebd2309e48fdeb450c65611d51b"
+    ]
+    assert fake_runner.calls == [
+        ("GET", "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources")
+    ]
     body = resp.json()
     ids = [resource["id"] for resource in body["data"]]
     assert ids == [DEFAULT_ENVIRONMENT_ID, "terminal_runner_s1"]
@@ -537,7 +674,7 @@ async def test_list_session_resources_validates_session_before_proxy(
     fake_router = _FakeRunnerRouter(fake_runner)
     set_runner_router(fake_router)  # type: ignore[arg-type]
 
-    resp = await client.get("/v1/sessions/conv_missing/resources")
+    resp = await client.get("/v1/sessions/5eca720dc2bc6cdc3a99028d7bd0f917/resources")
 
     assert resp.status_code == 404
     assert resp.json()["error"]["code"] == "not_found"
@@ -554,17 +691,60 @@ async def test_list_session_resources_rejects_malformed_runner_response(
     )
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
-    resp = await client.get("/v1/sessions/conv_proxy/resources")
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources")
 
     assert resp.status_code == 502
     assert resp.json()["detail"] == "runner session-resources endpoint returned malformed response"
 
 
 @pytest.mark.asyncio
+async def test_list_session_resources_missing_session_agent_returns_typed_410(
+    client: httpx.AsyncClient,
+) -> None:
+    """A runner 410 ``session_agent_missing`` passes through typed, not as 502.
+
+    The session's bound agent was deleted or rebound — a session-lifecycle
+    condition the client resolves by recreating the agent or starting a new
+    session. The list proxy re-derives the typed 410 from the runner body's
+    error code instead of flattening the non-200 to a generic 502 gateway
+    failure, so the public contract matches the runner's classification.
+    """
+    fake_runner = _FakeRunnerClient(
+        responses={
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources": (
+                410,
+                {
+                    "error": {
+                        "code": "session_agent_missing",
+                        "message": (
+                            "session spec resolver: agent 'ag_gone' for "
+                            "session 'conv_test' was not found"
+                        ),
+                    }
+                },
+            ),
+        },
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources")
+
+    assert resp.status_code == 410
+    body = resp.json()
+    assert body["error"]["code"] == "session_agent_missing"
+    # The client-safe message must not leak the internal resolver text or
+    # the raw agent id — matching the native-terminal payload's hygiene.
+    message = body["error"]["message"]
+    assert "session spec resolver" not in message
+    assert "ag_gone" not in message
+    assert "no longer exists" in message
+
+
+@pytest.mark.asyncio
 async def test_list_session_resources_local_fallback_lists_default(
     client: httpx.AsyncClient,
 ) -> None:
-    resp = await client.get("/v1/sessions/conv_local/resources")
+    resp = await client.get("/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources")
 
     assert resp.status_code == 200
     body = resp.json()
@@ -573,7 +753,7 @@ async def test_list_session_resources_local_fallback_lists_default(
             "id": DEFAULT_ENVIRONMENT_ID,
             "object": "session.resource",
             "type": "environment",
-            "session_id": "conv_local",
+            "session_id": "5d29bee4350489d66feafecfebd94a97",
             "name": "Primary environment",
             "metadata": {
                 "environment_type": "caller_process",
@@ -584,8 +764,11 @@ async def test_list_session_resources_local_fallback_lists_default(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stable_id", [None, "a" * 32, "private-invalid-id"])
 async def test_claude_native_message_forwards_to_runner_without_persisting(
     client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+    stable_id: str | None,
 ) -> None:
     """
     Claude-native web-chat input is runner injection, not Omnigent persistence.
@@ -595,15 +778,17 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
     the web UI render a non-terminal-originated user message.
     """
     fake_runner = _FakeRunnerClient(payload={})
+    caplog.set_level(logging.INFO)
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
     set_runner_client(fake_runner)  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_claude/events",
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/events",
         json={
             "type": "message",
             "data": {
                 "role": "user",
+                **({"stable_id": stable_id} if stable_id is not None else {}),
                 "content": [{"type": "input_text", "text": "hello claude"}],
             },
         },
@@ -618,20 +803,25 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
     assert body["queued"] is True
     assert body["pending_id"].startswith("pending_")
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_claude/resources/terminals"),
-        ("POST", "/v1/sessions/conv_claude/events"),
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"),
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/events"),
     ]
+    forwarded = fake_runner.post_json_calls[1][1]
+    assert re.fullmatch(r"[0-9a-f]{32}", forwarded["delivery_attempt_id"])
+    assert isinstance(forwarded["input_enqueued_at_ms"], int)
+    assert forwarded["input_enqueued_at_ms"] > 0
     assert fake_runner.post_json_calls == [
         (
-            "/v1/sessions/conv_claude/resources/terminals",
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals",
             {
                 "terminal": "claude",
                 "session_key": "main",
                 "ensure_native_terminal": True,
+                "persist_resource_event": True,
             },
         ),
         (
-            "/v1/sessions/conv_claude/events",
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/events",
             {
                 "type": "message",
                 "role": "user",
@@ -640,10 +830,32 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
                 "harness": "claude-native",
                 # Forwarded so the runner resolves the harness spec on the
                 # first message (before POST /v1/sessions caches it).
-                "agent_id": "ag_test",
+                "agent_id": "087b7cb7ac30abf4debfaa578d052ec6",
+                "pending_id": body["pending_id"],
+                "delivery_attempt_id": forwarded["delivery_attempt_id"],
+                "input_enqueued_at_ms": forwarded["input_enqueued_at_ms"],
+                **(
+                    {"stable_id": stable_id, "input_stable_id": stable_id}
+                    if stable_id == "a" * 32
+                    else {}
+                ),
             },
         ),
     ]
+    received = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "native_input_received"
+    ]
+    assert len(received) == 1
+    assert received[0].session_id == "64a784c3aa907d1774f44313546947c6"
+    attrs = received[0].attributes
+    assert attrs["input_received_at_ms"] <= forwarded["input_enqueued_at_ms"]
+    assert attrs.get("input_stable_id") == (stable_id if stable_id == "a" * 32 else None)
+    assert "hello claude" not in json.dumps(attrs)
+    assert "private-invalid-id" not in json.dumps(attrs)
+    lifecycle = [getattr(record, "event_name", None) for record in caplog.records]
+    assert lifecycle.index("native_input_received") < lifecycle.index("native_input_enqueued")
 
 
 @pytest.mark.asyncio
@@ -657,7 +869,7 @@ async def test_claude_native_assistant_message_rejected_not_forwarded(
     set_runner_client(fake_runner)  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_claude/events",
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/events",
         json={
             "type": "message",
             "data": {
@@ -688,7 +900,7 @@ async def test_claude_native_message_surfaces_runner_sse_failure(
     )
     fake_runner = _FakeRunnerClient(
         text_responses={
-            "/v1/sessions/conv_claude/events": (
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/events": (
                 200,
                 sse,
                 {"content-type": "text/event-stream"},
@@ -699,7 +911,7 @@ async def test_claude_native_message_surfaces_runner_sse_failure(
     set_runner_client(fake_runner)  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_claude/events",
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/events",
         json={
             "type": "message",
             "data": {
@@ -714,8 +926,8 @@ async def test_claude_native_message_surfaces_runner_sse_failure(
         "Claude terminal message delivery failed: tmux target missing"
     )
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_claude/resources/terminals"),
-        ("POST", "/v1/sessions/conv_claude/events"),
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"),
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/events"),
     ]
 
 
@@ -738,7 +950,7 @@ async def test_claude_native_message_tunnel_close_mid_forward_returns_502(
         exc_paths={
             # Ensure (terminals POST) succeeds via the default payload;
             # only the message-forward leg drops the tunnel.
-            "/v1/sessions/conv_claude/events": ConnectionError(
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/events": ConnectionError(
                 "tunnel closed before request completed"
             ),
         },
@@ -747,7 +959,7 @@ async def test_claude_native_message_tunnel_close_mid_forward_returns_502(
     set_runner_client(fake_runner)  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_claude/events",
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/events",
         json={
             "type": "message",
             "data": {
@@ -763,8 +975,8 @@ async def test_claude_native_message_tunnel_close_mid_forward_returns_502(
     assert resp.json()["detail"] == "Claude terminal message delivery failed"
     # Ensure ran (and passed) before the forward leg hit the drop.
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_claude/resources/terminals"),
-        ("POST", "/v1/sessions/conv_claude/events"),
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"),
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/events"),
     ]
 
 
@@ -797,7 +1009,7 @@ async def test_native_subagent_terminal_boot_failure_wakes_parent(
     # bypass takes the terminal-failure branch.
     fake_runner = _FakeRunnerClient(
         responses={
-            "/v1/sessions/conv_child_native/resources/terminals": (
+            "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/resources/terminals": (
                 503,
                 {
                     "error": {
@@ -812,7 +1024,7 @@ async def test_native_subagent_terminal_boot_failure_wakes_parent(
     set_runner_client(fake_runner)  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_child_native/events",
+        "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/events",
         json={
             "type": "message",
             "data": {
@@ -830,8 +1042,8 @@ async def test_native_subagent_terminal_boot_failure_wakes_parent(
     # parent-wake status forward. A third call, or the forward missing,
     # both indicate a regression.
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_child_native/resources/terminals"),
-        ("POST", "/v1/sessions/conv_child_native/events"),
+        ("POST", "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/resources/terminals"),
+        ("POST", "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/events"),
     ], f"expected ensure + status-forward; saw {fake_runner.calls!r}"
 
     # The second POST is the parent-wake edge. It must be a failed
@@ -840,7 +1052,7 @@ async def test_native_subagent_terminal_boot_failure_wakes_parent(
     # (runner: ``output or "...turn failed"``). Asserting the exact
     # payload proves the parent is notified — not left running forever.
     forward_url, forward_body = fake_runner.post_json_calls[-1]
-    assert forward_url == "/v1/sessions/conv_child_native/events"
+    assert forward_url == "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/events"
     assert forward_body == {
         "type": "external_session_status",
         "data": {
@@ -869,7 +1081,7 @@ async def test_native_subagent_terminal_boot_failure_surfaces_unreachable_runner
     """
     fake_runner = _FakeRunnerClient(
         responses={
-            "/v1/sessions/conv_child_native/resources/terminals": (
+            "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/resources/terminals": (
                 503,
                 {
                     "error": {
@@ -907,7 +1119,7 @@ async def test_native_subagent_terminal_boot_failure_surfaces_unreachable_runner
     set_runner_client(fake_runner)  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_child_native/events",
+        "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/events",
         json={
             "type": "message",
             "data": {
@@ -921,7 +1133,10 @@ async def test_native_subagent_terminal_boot_failure_surfaces_unreachable_runner
     # be delivered, so the route must not pretend the message landed.
     assert resp.status_code == 503, resp.text
     # The forward was attempted on the child's events endpoint.
-    assert fake_runner.post_json_calls[-1][0] == "/v1/sessions/conv_child_native/events"
+    assert (
+        fake_runner.post_json_calls[-1][0]
+        == "/v1/sessions/01d6217454439d2ce8fdace0d4e089b2/events"
+    )
     assert fake_runner.post_json_calls[-1][1]["type"] == "external_session_status"
     assert fake_runner.post_json_calls[-1][1]["data"]["status"] == "failed"
 
@@ -938,7 +1153,7 @@ def _env_only_payload() -> dict[str, object]:
                 "id": DEFAULT_ENVIRONMENT_ID,
                 "object": "session.resource",
                 "type": "environment",
-                "session_id": "conv_proxy",
+                "session_id": "79b22ebd2309e48fdeb450c65611d51b",
                 "name": "Primary environment",
                 "metadata": {"environment_type": "caller_process", "role": "primary"},
             },
@@ -955,7 +1170,7 @@ def _single_resource_payload() -> dict[str, object]:
         "id": DEFAULT_ENVIRONMENT_ID,
         "object": "session.resource",
         "type": "environment",
-        "session_id": "conv_proxy",
+        "session_id": "79b22ebd2309e48fdeb450c65611d51b",
         "name": "Primary environment",
         "metadata": {"environment_type": "caller_process", "role": "primary"},
     }
@@ -969,12 +1184,12 @@ async def test_list_environments_proxies_to_runner(
     fake_runner = _FakeRunnerClient(payload=_env_only_payload())
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
-    resp = await client.get("/v1/sessions/conv_proxy/resources/environments")
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments")
 
     assert resp.status_code == 200
     assert resp.json()["object"] == "list"
     assert fake_runner.calls == [
-        ("GET", "/v1/sessions/conv_proxy/resources/environments"),
+        ("GET", "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments"),
     ]
 
 
@@ -994,12 +1209,12 @@ async def test_list_terminals_forwards_pagination_params_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/terminals?order=asc&limit=1000&bogus=1",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals?order=asc&limit=1000&bogus=1",
     )
 
     assert resp.status_code == 200
     assert fake_runner.calls == [
-        ("GET", "/v1/sessions/conv_proxy/resources/terminals"),
+        ("GET", "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"),
     ]
     # Exactly the runner endpoint's supported pagination params are
     # forwarded; an unknown param (``bogus``) must be dropped so the
@@ -1007,6 +1222,237 @@ async def test_list_terminals_forwards_pagination_params_to_runner(
     # here means the proxy dropped the whole query string — the
     # refresh-flips-tab-order regression.
     assert fake_runner.get_params == [{"order": "asc", "limit": "1000"}]
+
+
+def _terminals_only_payload() -> dict[str, object]:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "terminal_runner_s1",
+                "object": "session.resource",
+                "type": "terminal",
+                "session_id": "79b22ebd2309e48fdeb450c65611d51b",
+                "name": "runner:s1",
+                "metadata": {
+                    "terminal_name": "runner",
+                    "session_key": "s1",
+                    "running": True,
+                },
+            },
+        ],
+        "first_id": "terminal_runner_s1",
+        "last_id": "terminal_runner_s1",
+        "has_more": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_terminals_adds_direct_attach_url_when_advertised(
+    client: httpx.AsyncClient,
+) -> None:
+    """A runner-advertised loopback listener surfaces per-terminal URLs.
+
+    Permissions are disabled in this harness (single-user mode), which
+    the disclosure gate treats as owner — mirroring the relay's
+    write-attach behavior.
+    """
+    fake_runner = _FakeRunnerClient(payload=_terminals_only_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_direct_attach_resolver(
+        lambda conversation_id: DirectAttachEndpoint(port=54321, token="tok_abc")
+    )
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals")
+
+    assert resp.status_code == 200
+    (item,) = resp.json()["data"]
+    assert item["metadata"]["direct_attach_url"] == (
+        "ws://127.0.0.1:54321/v1/sessions/79b22ebd2309e48fdeb450c65611d51b"
+        "/resources/terminals/terminal_runner_s1/attach?token=tok_abc"
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_terminals_without_resolver_leaves_payload_untouched(
+    client: httpx.AsyncClient,
+) -> None:
+    fake_runner = _FakeRunnerClient(payload=_terminals_only_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals")
+
+    assert resp.status_code == 200
+    (item,) = resp.json()["data"]
+    assert "direct_attach_url" not in item["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_list_terminals_without_runner_advert_leaves_payload_untouched(
+    client: httpx.AsyncClient,
+) -> None:
+    """A resolver miss (runner offline / no listener) adds nothing."""
+    fake_runner = _FakeRunnerClient(payload=_terminals_only_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_direct_attach_resolver(lambda conversation_id: None)
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals")
+
+    assert resp.status_code == 200
+    (item,) = resp.json()["data"]
+    assert "direct_attach_url" not in item["metadata"]
+
+
+_DIRECT_ACCESS_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_DIRECT_ACCESS_URL = f"/v1/sessions/{_DIRECT_ACCESS_SESSION}/workspace/direct-access"
+_DIRECT_ACCESS_KEY = "direct-access-test-key-0123456789abcdef"
+
+
+def _offer_direct_access(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    flag: bool = True,
+    host: bool = True,
+    socket: bool = True,
+    sandbox: str | None = "none",
+) -> None:
+    """Bind the canned session to a host; each keyword can break one precondition."""
+    from omnigent.server.routes import sessions as sessions_module
+
+    if flag:
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.WORKSPACE_DIRECT_ACCESS}))
+    conv = app.state.test_conversation_store._conversations[_DIRECT_ACCESS_SESSION]
+    conv.host_id = "host_direct"
+    conv.workspace = "/workspace"
+    if host:
+        app.state.test_host_registry.register(
+            conv.host_id,
+            object(),  # type: ignore[arg-type]
+            HostHelloFrame(
+                version="0.1.0-test",
+                frame_protocol_version=1,
+                name="direct",
+                workspace_socket="/tmp/omnigent-workspace-t/workspace.sock" if socket else None,
+                workspace_token_key=_DIRECT_ACCESS_KEY if socket else None,
+            ),
+            owner=None,
+        )
+    spec = _direct_access_spec(sandbox)
+    monkeypatch.setattr(sessions_module, "_load_agent_spec_for_session", lambda *_: spec)
+
+
+def _direct_access_spec(sandbox: str | None) -> Any:
+    """An agent spec that is unconfined for ``"none"`` and confined for ``None``."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.spec.types import AgentSpec
+
+    os_env = OSEnvSpec(sandbox=OSEnvSandboxSpec(type=sandbox) if sandbox else None)
+    return AgentSpec(spec_version=1, os_env=os_env)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_sandbox", "status"), [("none", 200), (None, 404)], ids=["unconfined", "confined"]
+)
+async def test_direct_access_for_a_hostless_child_uses_its_own_workspace_and_sandbox(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    child_sandbox: str | None,
+    status: int,
+) -> None:
+    """A sub-agent runs on its parent's host but keeps its own workspace and spec."""
+    import dataclasses
+
+    from omnigent.server.routes import sessions as sessions_module
+
+    _offer_direct_access(app, monkeypatch)
+    conversations = app.state.test_conversation_store._conversations
+    parent = conversations[_DIRECT_ACCESS_SESSION]
+    child = dataclasses.replace(
+        parent,
+        id="child_session",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        root_conversation_id=parent.id,
+        host_id=None,
+        workspace="/workspace/child",
+    )
+    conversations[child.id] = child
+    specs = {parent.id: _direct_access_spec("none"), child.id: _direct_access_spec(child_sandbox)}
+    monkeypatch.setattr(
+        sessions_module, "_load_agent_spec_for_session", lambda conv, *_: specs[conv.id]
+    )
+
+    resp = await client.post(f"/v1/sessions/{child.id}/workspace/direct-access")
+
+    assert resp.status_code == status, resp.text
+    if status == 200:
+        grant = verify_token(_DIRECT_ACCESS_KEY, resp.json()["token"], host_id="host_direct")
+        assert grant == WorkspaceGrant(session_id=child.id, workspace="/workspace/child")
+
+
+@pytest.mark.asyncio
+async def test_direct_access_gives_the_owner_a_token_the_host_accepts(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-user mode is owner mode; the token names this session's workspace."""
+    _offer_direct_access(app, monkeypatch)
+
+    resp = await client.post(_DIRECT_ACCESS_URL)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["host_id"] == "host_direct"
+    assert body["socket_path"] == "/tmp/omnigent-workspace-t/workspace.sock"
+    assert verify_token(_DIRECT_ACCESS_KEY, body["token"], host_id="host_direct") == (
+        WorkspaceGrant(session_id=_DIRECT_ACCESS_SESSION, workspace="/workspace")
+    )
+    assert 0 < body["expires_at"] - time.time() <= TOKEN_TTL_S
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "broken",
+    [{"flag": False}, {"host": False}, {"socket": False}, {"sandbox": None}],
+    ids=["flag-off", "host-offline", "host-without-socket", "confined-session"],
+)
+async def test_direct_access_refuses_when_a_precondition_fails(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    broken: dict[str, Any],
+) -> None:
+    """Every refusal is a 404, so the client keeps using the server route."""
+    _offer_direct_access(app, monkeypatch, **broken)
+
+    resp = await client.post(_DIRECT_ACCESS_URL)
+
+    assert resp.status_code == 404, resp.text
+    assert "token" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_direct_access_readdresses_a_host_on_another_replica(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host live on another replica gets the wrong-replica retry signal, not a 404."""
+    from types import SimpleNamespace
+
+    from omnigent.errors import WrongReplicaError
+
+    _offer_direct_access(app, monkeypatch, host=False)
+    app.state.host_store = SimpleNamespace(get_host=lambda _host_id: object())
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_resources.host_absent_error",
+        lambda _host: WrongReplicaError("host is on another replica", host_id="host_direct"),
+    )
+
+    resp = await client.post(_DIRECT_ACCESS_URL)
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "wrong_replica"
 
 
 @pytest.mark.asyncio
@@ -1017,7 +1463,7 @@ async def test_list_environments_rejects_unknown_session(
     fake_runner = _FakeRunnerClient(payload=_env_only_payload())
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
-    resp = await client.get("/v1/sessions/conv_missing/resources/environments")
+    resp = await client.get("/v1/sessions/5eca720dc2bc6cdc3a99028d7bd0f917/resources/environments")
 
     assert resp.status_code == 404
     assert not fake_runner.calls
@@ -1031,12 +1477,17 @@ async def test_get_resource_by_id_proxies_to_runner(
     fake_runner = _FakeRunnerClient(payload=_single_resource_payload())
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
-    resp = await client.get(f"/v1/sessions/conv_proxy/resources/{DEFAULT_ENVIRONMENT_ID}")
+    resp = await client.get(
+        f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/{DEFAULT_ENVIRONMENT_ID}"
+    )
 
     assert resp.status_code == 200
     assert resp.json()["id"] == DEFAULT_ENVIRONMENT_ID
     assert fake_runner.calls == [
-        ("GET", f"/v1/sessions/conv_proxy/resources/{DEFAULT_ENVIRONMENT_ID}"),
+        (
+            "GET",
+            f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/{DEFAULT_ENVIRONMENT_ID}",
+        ),
     ]
 
 
@@ -1047,7 +1498,7 @@ async def test_get_resource_by_id_404_from_runner(
     """GET /resources/{id} surfaces runner 404."""
     fake_runner = _FakeRunnerClient(
         responses={
-            "/v1/sessions/conv_proxy/resources/nonexistent": (
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/nonexistent": (
                 404,
                 {"error": {"code": "not_found", "message": "Resource 'nonexistent' not found"}},
             ),
@@ -1055,10 +1506,98 @@ async def test_get_resource_by_id_404_from_runner(
     )
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
-    resp = await client.get("/v1/sessions/conv_proxy/resources/nonexistent")
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/nonexistent")
 
     assert resp.status_code == 404
     assert resp.json()["error"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_get_resource_by_id_missing_session_agent_returns_typed_410(
+    client: httpx.AsyncClient,
+) -> None:
+    """A runner 410 ``session_agent_missing`` passes through typed, not as 502.
+
+    The session's bound agent was deleted or rebound — a session-lifecycle
+    condition the client resolves by recreating the agent or starting a new
+    session. The GET proxy re-derives the typed 410 from the runner body's
+    error code instead of flattening the non-200 to a generic 502 gateway
+    failure, so the public contract matches the runner's classification.
+    """
+    fake_runner = _FakeRunnerClient(
+        responses={
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/env_gone": (
+                410,
+                {
+                    "error": {
+                        "code": "session_agent_missing",
+                        "message": (
+                            "session spec resolver: agent 'ag_gone' for "
+                            "session 'conv_test' was not found"
+                        ),
+                    }
+                },
+            ),
+        },
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/env_gone")
+
+    assert resp.status_code == 410
+    body = resp.json()
+    assert body["error"]["code"] == "session_agent_missing"
+    # The client-safe message must not leak the internal resolver text or
+    # the raw agent id — matching the native-terminal payload's hygiene.
+    message = body["error"]["message"]
+    assert "session spec resolver" not in message
+    assert "ag_gone" not in message
+    assert "no longer exists" in message
+
+
+@pytest.mark.asyncio
+async def test_get_resource_by_id_404_with_non_mapping_body(
+    client: httpx.AsyncClient,
+) -> None:
+    """A malformed runner 404 uses the default not-found message."""
+    fake_runner = _FakeRunnerClient(payload=["not", "an", "object"], status_code=404)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/nonexistent")
+
+    assert resp.status_code == 404
+    assert resp.json()["error"]["message"] == "Resource not found"
+
+
+@pytest.mark.asyncio
+async def test_get_resource_by_id_rejects_invalid_runner_json(
+    client: httpx.AsyncClient,
+) -> None:
+    """Malformed runner JSON becomes a controlled 502."""
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/bad-json"
+    fake_runner = _FakeRunnerClient(
+        text_responses={path: (200, "not-json", {"content-type": "application/json"})}
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(path)
+
+    assert resp.status_code == 502
+    assert resp.json()["detail"] == "runner resource endpoint returned invalid JSON"
+
+
+@pytest.mark.asyncio
+async def test_get_resource_by_id_rejects_non_mapping_runner_json(
+    client: httpx.AsyncClient,
+) -> None:
+    """Valid non-object runner JSON becomes a distinct controlled 502."""
+    fake_runner = _FakeRunnerClient(payload=["not", "an", "object"])
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/non-object")
+
+    assert resp.status_code == 502
+    assert resp.json()["detail"] == "runner resource endpoint returned non-object JSON"
 
 
 @pytest.fixture
@@ -1086,6 +1625,40 @@ def bash_terminal_spec(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture
+def bash_only_native_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bind the canned session to a native spec on a bash-only host."""
+    from omnigent.inner.datamodel import TerminalEnvSpec
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.spec.types import AgentSpec
+
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    conv = app.state.test_conversation_store._conversations[session_id]
+    conv.host_id = "host_bash_only"
+    conv.workspace = "/workspace"
+    app.state.test_host_registry.register(
+        conv.host_id,
+        object(),  # type: ignore[arg-type]
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="bash-only",
+            interactive_shells=["bash"],
+        ),
+        owner=None,
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name=CLAUDE_NATIVE_AGENT_NAME,
+        terminals={"zsh": TerminalEnvSpec(command="zsh")},
+    )
+    monkeypatch.setattr(
+        sessions_module,
+        "_load_agent_spec_for_session",
+        lambda conv, agent_store: spec,
+    )
+
+
 @pytest.mark.asyncio
 async def test_create_terminal_proxies_to_runner(
     client: httpx.AsyncClient,
@@ -1096,7 +1669,49 @@ async def test_create_terminal_proxies_to_runner(
         "id": "terminal_bash_s1",
         "object": "session.resource",
         "type": "terminal",
-        "session_id": "conv_proxy",
+        "session_id": "79b22ebd2309e48fdeb450c65611d51b",
+        "name": "bash:s1",
+        "environment": DEFAULT_ENVIRONMENT_ID,
+        "metadata": {
+            "terminal_name": "bash",
+            "session_key": "s1",
+            "running": True,
+        },
+    }
+    fake_runner = _FakeRunnerClient(payload=terminal_resource)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    with capture_debug_rows("server") as rows:
+        resp = await client.post(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            json={"terminal": "bash", "session_key": "s1"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["id"] == "terminal_bash_s1"
+    assert fake_runner.calls == [
+        ("POST", "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"),
+    ]
+    (finished,) = [row for row in rows if row["event_name"] == "terminal_create_finished"]
+    attributes = cast(dict[str, str], finished["attributes"])
+    assert finished["session_id"] == "79b22ebd2309e48fdeb450c65611d51b"
+    assert attributes["terminal"] == "bash"
+    assert attributes["status_code"] == "200"
+    for stage in ("authorize_ms", "ensure_runner_ms", "runner_launch_ms", "total_ms"):
+        assert int(attributes[stage]) >= 0
+
+
+@pytest.mark.asyncio
+async def test_create_terminal_uses_native_host_shell_inventory(
+    client: httpx.AsyncClient,
+    bash_only_native_host: None,
+) -> None:
+    """A native host shell is allowed even when the baked spec differs."""
+    terminal_resource = {
+        "id": "terminal_bash_s1",
+        "object": "session.resource",
+        "type": "terminal",
+        "session_id": "79b22ebd2309e48fdeb450c65611d51b",
         "name": "bash:s1",
         "environment": DEFAULT_ENVIRONMENT_ID,
         "metadata": {
@@ -1109,15 +1724,33 @@ async def test_create_terminal_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_proxy/resources/terminals",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
         json={"terminal": "bash", "session_key": "s1"},
     )
 
-    assert resp.status_code == 200
-    assert resp.json()["id"] == "terminal_bash_s1"
+    assert resp.status_code == 200, resp.text
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_proxy/resources/terminals"),
+        ("POST", "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_create_terminal_rejects_shell_absent_from_native_host(
+    client: httpx.AsyncClient,
+    bash_only_native_host: None,
+) -> None:
+    """A shell baked on the server cannot be launched on a host lacking it."""
+    fake_runner = _FakeRunnerClient(payload={})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.post(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+        json={"terminal": "zsh", "session_key": "s1"},
+    )
+
+    assert resp.status_code == 400
+    assert "bash" in resp.json()["error"]["message"]
+    assert fake_runner.calls == []
 
 
 @pytest.mark.asyncio
@@ -1135,7 +1768,7 @@ async def test_create_terminal_rejected_without_agent_terminal_access(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_proxy/resources/terminals",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
         json={"terminal": "bash", "session_key": "s1"},
     )
 
@@ -1161,7 +1794,7 @@ async def test_create_terminal_rejected_for_undeclared_name(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_proxy/resources/terminals",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
         json={"terminal": "zsh", "session_key": "s1"},
     )
 
@@ -1190,7 +1823,7 @@ async def test_create_terminal_native_bootstrap_exempt_from_gate(
         "id": "terminal_claude_main",
         "object": "session.resource",
         "type": "terminal",
-        "session_id": "conv_proxy",
+        "session_id": "79b22ebd2309e48fdeb450c65611d51b",
         "name": "claude:main",
         "metadata": {"terminal_name": "claude", "session_key": "main", "running": True},
     }
@@ -1198,14 +1831,14 @@ async def test_create_terminal_native_bootstrap_exempt_from_gate(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_proxy/resources/terminals",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
         json={"terminal": "claude", "session_key": "main", "ensure_native_terminal": True},
     )
 
     assert resp.status_code == 200
     assert resp.json()["id"] == "terminal_claude_main"
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_proxy/resources/terminals"),
+        ("POST", "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"),
     ]
 
 
@@ -1245,7 +1878,7 @@ async def test_create_terminal_bootstrap_markers_do_not_bypass_gate_for_other_sh
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_proxy/resources/terminals",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
         json=body,
     )
 
@@ -1316,12 +1949,16 @@ async def test_create_terminal_surfaces_runner_error_without_crashing(
         surface.
     :returns: None.
     """
-    path = "/v1/sessions/conv_proxy/resources/terminals"
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"
     fake_runner = _FakeRunnerClient(responses={path: (runner_status, runner_payload)})
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
-    resp = await client.post(path, json={"terminal": "bash", "session_key": "s1"})
+    with capture_debug_rows("server") as rows:
+        resp = await client.post(path, json={"terminal": "bash", "session_key": "s1"})
 
+    # A failed launch still records its timing, with the runner's status.
+    (finished,) = [row for row in rows if row["event_name"] == "terminal_create_finished"]
+    assert int(cast(dict[str, str], finished["attributes"])["status_code"]) >= 400
     # http_status is derived from the surfaced code; 503 here proves the
     # runner's ``runner_unavailable`` propagated (a 500 would mean it was
     # masked by the old TypeError path or a generic internal error).
@@ -1338,6 +1975,28 @@ async def test_create_terminal_surfaces_runner_error_without_crashing(
 
 
 @pytest.mark.asyncio
+async def test_sign_in_link_proxies_to_runner(
+    client: httpx.AsyncClient,
+) -> None:
+    """GET /sign-in-link validates the session, then asks the runner for the live prompt."""
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/sign-in-link"
+    payload = {
+        "pending": True,
+        "url": "https://signin.example.com/device",
+        "code": "HQ7M-2KPD",
+        "terminal_id": "terminal_claude_main",
+    }
+    fake_runner = _FakeRunnerClient(responses={path: (200, payload)})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(path)
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert fake_runner.calls == [("GET", path)]
+
+
+@pytest.mark.asyncio
 async def test_delete_terminal_proxies_to_runner(
     client: httpx.AsyncClient,
 ) -> None:
@@ -1351,26 +2010,144 @@ async def test_delete_terminal_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.delete(
-        "/v1/sessions/conv_proxy/resources/terminals/terminal_bash_s1",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals/terminal_bash_s1",
     )
 
     assert resp.status_code == 200
     assert resp.json()["deleted"] is True
     assert fake_runner.calls == [
-        ("DELETE", "/v1/sessions/conv_proxy/resources/terminals/terminal_bash_s1"),
+        (
+            "DELETE",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals/terminal_bash_s1",
+        ),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_level,target_level,host_owner,expected_status,admin,inherited",
+    [
+        (LEVEL_READ, LEVEL_OWNER, "alice@example.com", 403, False, False),
+        (LEVEL_EDIT, LEVEL_OWNER, "alice@example.com", 403, False, False),
+        (LEVEL_MANAGE, LEVEL_OWNER, "alice@example.com", 403, False, False),
+        (LEVEL_OWNER, LEVEL_READ, "alice@example.com", 403, False, False),
+        (LEVEL_OWNER, LEVEL_EDIT, "alice@example.com", 403, False, False),
+        (LEVEL_OWNER, LEVEL_MANAGE, "alice@example.com", 403, False, False),
+        (LEVEL_OWNER, LEVEL_OWNER, "bob@example.com", 403, False, False),
+        (LEVEL_OWNER, LEVEL_OWNER, None, 403, False, False),
+        (LEVEL_OWNER, LEVEL_OWNER, "", 404, False, False),
+        (LEVEL_OWNER, LEVEL_OWNER, "alice@example.com", 200, False, False),
+        (LEVEL_READ, LEVEL_READ, "bob@example.com", 403, True, False),
+        (LEVEL_READ, LEVEL_READ, "bob@example.com", 403, True, True),
+        (LEVEL_OWNER, LEVEL_OWNER, "alice@example.com", 200, False, True),
+    ],
+)
+async def test_terminal_transfer_requires_session_and_host_ownership(
+    db_uri: str,
+    runner_globals_reset: None,
+    source_level: int,
+    target_level: int,
+    host_owner: str | None,
+    expected_status: int,
+    admin: bool,
+    inherited: bool,
+) -> None:
+    """Placement changes require authority over both sessions and their host."""
+    del runner_globals_reset
+    source_id = "79b22ebd2309e48fdeb450c65611d51b"
+    target_id = "5d29bee4350489d66feafecfebd94a97"
+    host_id = uuid.uuid4().hex
+    conversations = _ConversationStore()
+    source = conversations.get_conversation(source_id)
+    target = conversations.get_conversation(target_id)
+    assert source is not None and target is not None
+    source.host_id = host_id
+    source.workspace = "/workspace/project"
+    source.git_branch = "feature/rotation"
+    if inherited:
+        parent = conversations.get_conversation("64a784c3aa907d1774f44313546947c6")
+        assert parent is not None
+        parent.host_id = host_id
+        source.host_id = None
+        source.kind = "sub_agent"
+        source.parent_conversation_id = parent.id
+        source.runner_id = "runner_one"
+    permissions = _StubPermissionStore()
+    if admin:
+        permissions.add_admin("alice@example.com")
+    permissions.add_grant("alice@example.com", source_id, source_level)
+    permissions.add_grant("alice@example.com", target_id, target_level)
+    if inherited:
+        permissions.add_grant("alice@example.com", parent.id, source_level)
+    application = FastAPI()
+    if host_owner is not None:
+        hosts = HostStore(db_uri)
+        # An empty owner leaves the host unregistered in a configured store.
+        if host_owner:
+            hosts.upsert_on_connect(host_id, "test-host", host_owner)
+        application.state.host_store = hosts
+
+    @application.exception_handler(OmnigentError)
+    async def handle_error(request: Request, exc: OmnigentError) -> JSONResponse:
+        del request
+        return JSONResponse(status_code=exc.http_status, content={"error": exc.code})
+
+    application.include_router(
+        create_sessions_router(
+            conversations,  # type: ignore[arg-type]
+            Mock(),  # Agent loading is outside the transfer boundary.
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            permission_store=permissions,  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    # No terminal process is needed to exercise authorization and stored placement.
+    runner = _FakeRunnerClient(payload={"id": "terminal_main", "session_id": target_id})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application), base_url="http://server"
+    ) as client:
+        response = await client.post(
+            f"/v1/sessions/{source_id}/resources/terminals/terminal_main/transfer",
+            json={"target_session_id": target_id},
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+    assert response.status_code == expected_status, response.text
+    assert source.host_id == (None if inherited else host_id)
+    assert source.workspace == "/workspace/project"
+    if expected_status == 200 and not inherited:
+        assert response.json()["session_id"] == target_id
+        assert target.host_id == source.host_id
+        assert target.workspace == source.workspace
+        assert target.git_branch == source.git_branch
+    else:
+        if expected_status == 200:
+            assert runner.calls
+            assert response.json()["session_id"] == target_id
+        else:
+            assert runner.calls == []
+        assert target.host_id is None
+        assert target.workspace is None
+        assert target.git_branch is None
 
 
 @pytest.mark.asyncio
 async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     client: httpx.AsyncClient,
+    app: FastAPI,
 ) -> None:
-    """POST terminal transfer validates source and target then proxies."""
+    """POST terminal transfer proxies and carries the source placement."""
+    conversation_store: _ConversationStore = app.state.test_conversation_store
+    source = conversation_store.get_conversation("79b22ebd2309e48fdeb450c65611d51b")
+    assert source is not None
+    source.host_id = "host_arca"
+    source.workspace = "/home/alice/workspace"
+    source.git_branch = "feature/clear"
     terminal_resource = {
         "id": "terminal_bash_s1",
         "object": "session.resource",
         "type": "terminal",
-        "session_id": "conv_local",
+        "session_id": "5d29bee4350489d66feafecfebd94a97",
         "name": "bash:s1",
         "environment": DEFAULT_ENVIRONMENT_ID,
         "metadata": {
@@ -1384,22 +2161,161 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     set_runner_router(router)  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_proxy/resources/terminals/terminal_bash_s1/transfer",
-        json={"target_session_id": "conv_local"},
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals/terminal_bash_s1/transfer",
+        json={"target_session_id": "5d29bee4350489d66feafecfebd94a97"},
     )
 
     assert resp.status_code == 200
-    assert resp.json()["session_id"] == "conv_local"
+    assert resp.json()["session_id"] == "5d29bee4350489d66feafecfebd94a97"
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_proxy/resources/terminals/terminal_bash_s1/transfer"),
+        (
+            "POST",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals/terminal_bash_s1/transfer",
+        ),
     ]
     assert fake_runner.post_json_calls == [
         (
-            "/v1/sessions/conv_proxy/resources/terminals/terminal_bash_s1/transfer",
-            {"target_session_id": "conv_local"},
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals/terminal_bash_s1/transfer",
+            {"target_session_id": "5d29bee4350489d66feafecfebd94a97"},
         ),
     ]
-    assert router.resource_calls == ["conv_proxy"]
+    assert router.resource_calls == ["79b22ebd2309e48fdeb450c65611d51b"]
+    target = conversation_store.get_conversation("5d29bee4350489d66feafecfebd94a97")
+    assert target is not None
+    assert target.host_id == "host_arca"
+    assert target.workspace == "/home/alice/workspace"
+    assert target.git_branch == "feature/clear"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner_status,runner_payload,expected_status,expected_code,expected_message",
+    [
+        # Runner returns its own error body (tunnel dropped mid-transfer,
+        # runner reports offline). The runner's code drives the HTTP status,
+        # and its message is surfaced verbatim.
+        (
+            503,
+            {
+                "error": {
+                    "code": ErrorCode.RUNNER_UNAVAILABLE,
+                    "message": "tunnel closed before request completed",
+                }
+            },
+            503,
+            ErrorCode.RUNNER_UNAVAILABLE,
+            "tunnel closed before request completed",
+        ),
+        # Runner returns an error with no body — fall back to INTERNAL_ERROR
+        # (→500) and the route's default transfer-failure message.
+        (
+            500,
+            {},
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            "Terminal transfer failed",
+        ),
+    ],
+)
+async def test_transfer_terminal_surfaces_runner_error_without_crashing(
+    client: httpx.AsyncClient,
+    runner_status: int,
+    runner_payload: dict[str, Any],
+    expected_status: int,
+    expected_code: str,
+    expected_message: str,
+) -> None:
+    """A runner ``>=400`` (non-404/409) on terminal transfer yields a clean
+    error, not a 500 crash.
+
+    Regression for the masking bug at ``transfer_session_terminal`` — the
+    exact sibling of the one already fixed at ``create_session_terminal``:
+    its ``status >= 400`` branch built ``OmnigentError(..., http_status=status)``,
+    but ``OmnigentError`` has no ``http_status`` arg (it is a derived
+    property), so any runner error other than 404/409 turned into an
+    unhandled ``TypeError`` instead of a legible error. With the bug present,
+    ``client.post`` below raises ``TypeError`` rather than returning a
+    response, so this test errors out — the failure signal.
+
+    :param runner_status: HTTP status the fake runner returns for the
+        transfer proxy POST, e.g. ``503``.
+    :param runner_payload: JSON body the fake runner returns, e.g.
+        ``{"error": {"code": "runner_unavailable", "message": "..."}}``.
+    :param expected_status: HTTP status the route should surface (derived
+        from the error code), e.g. ``503``.
+    :param expected_code: Machine-readable error code the route should
+        surface, e.g. ``"runner_unavailable"``.
+    :param expected_message: The human-readable message the route should
+        surface.
+    :returns: None.
+    """
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    path = f"/v1/sessions/{session_id}/resources/terminals/terminal_bash_s1/transfer"
+    fake_runner = _FakeRunnerClient(responses={path: (runner_status, runner_payload)})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.post(path, json={"target_session_id": "5d29bee4350489d66feafecfebd94a97"})
+
+    # http_status is derived from the surfaced code: 503 proves the runner's
+    # ``runner_unavailable`` propagated; a 500 would mean it was masked by the
+    # old TypeError path or a generic internal error.
+    assert resp.status_code == expected_status
+    body = resp.json()
+    # The runner's own code/message reach the client unchanged — proves the
+    # error was surfaced, not swallowed or replaced by a generic 500.
+    assert body["error"]["code"] == expected_code
+    assert body["error"]["message"] == expected_message
+    # The transfer failed, so no resource is returned.
+    assert "id" not in body
+    # The proxy POST was actually attempted before the error was raised.
+    assert fake_runner.calls == [("POST", path)]
+
+
+@pytest.mark.asyncio
+async def test_transfer_terminal_surfaces_a_runner_conflict_as_409(
+    client: httpx.AsyncClient,
+) -> None:
+    """A terminal-name collision on the target reaches the caller as a 409.
+
+    The runner returns 409 ``resource_conflict`` when the target session
+    already owns a terminal under the same name — a state conflict the
+    caller cannot fix by changing its request. Mapping it to
+    ``INVALID_INPUT`` surfaced it as a 400, so a real collision was
+    indistinguishable from a malformed transfer, and the 409 a client did
+    see had to have come from somewhere else entirely.
+
+    :param client: Server test client.
+    :returns: None.
+    """
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    path = f"/v1/sessions/{session_id}/resources/terminals/terminal_bash_s1/transfer"
+    fake_runner = _FakeRunnerClient(
+        responses={
+            path: (
+                409,
+                {
+                    "error": {
+                        "code": "resource_conflict",
+                        "message": (
+                            "target session already has terminal 'bash' for session key 's1'"
+                        ),
+                    }
+                },
+            ),
+        },
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.post(path, json={"target_session_id": "5d29bee4350489d66feafecfebd94a97"})
+
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["error"]["code"] == ErrorCode.CONFLICT
+    assert body["error"]["message"] == (
+        "target session already has terminal 'bash' for session key 's1'"
+    )
+    assert "id" not in body
+    assert fake_runner.calls == [("POST", path)]
 
 
 @pytest.mark.asyncio
@@ -1409,7 +2325,7 @@ async def test_delete_terminal_surfaces_runner_404(
     """DELETE /resources/terminals/{id} surfaces runner 404."""
     fake_runner = _FakeRunnerClient(
         responses={
-            "/v1/sessions/conv_proxy/resources/terminals/terminal_nope_s1": (
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals/terminal_nope_s1": (
                 404,
                 {"error": {"code": "not_found", "message": "Terminal not found"}},
             ),
@@ -1418,7 +2334,7 @@ async def test_delete_terminal_surfaces_runner_404(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.delete(
-        "/v1/sessions/conv_proxy/resources/terminals/terminal_nope_s1",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals/terminal_nope_s1",
     )
 
     assert resp.status_code == 404
@@ -1446,6 +2362,10 @@ class _InMemoryArtifactStore:
         """Remove bytes."""
         self._blobs.pop(key, None)
 
+    def exists(self, key: str) -> bool:
+        """Whether a blob is stored for ``key`` (cheap metadata probe)."""
+        return key in self._blobs
+
 
 @pytest.fixture
 def file_conv_store() -> _ConversationStore:
@@ -1469,6 +2389,14 @@ def artifact_store() -> _InMemoryArtifactStore:
     return _InMemoryArtifactStore()
 
 
+class _NoAgentStore:
+    """Agent store stub for file tests: holds no agents."""
+
+    def get(self, agent_id: str) -> None:
+        """Return no agent for *agent_id*."""
+        del agent_id
+
+
 @pytest.fixture
 def file_app(
     runner_globals_reset: None,
@@ -1480,6 +2408,21 @@ def file_app(
     del runner_globals_reset
 
     test_app = FastAPI()
+    host_registry = HostRegistry()
+    host_registry.register(
+        "host_files",
+        Mock(),
+        HostHelloFrame(
+            version="0.15.0",
+            frame_protocol_version=1,
+            name="files",
+            capabilities=HOST_CAPABILITIES,
+        ),
+        owner=None,
+    )
+    test_app.state.host_registry = host_registry
+    for session_id in ("64a784c3aa907d1774f44313546947c6", "405bfe154d5c0e795a2b87021bc897bf"):
+        file_conv_store._conversations[session_id].host_id = "host_files"
 
     @test_app.exception_handler(OmnigentError)
     async def _handle(
@@ -1497,9 +2440,10 @@ def file_app(
     test_app.include_router(
         create_sessions_router(
             file_conv_store,  # type: ignore[arg-type]
-            object(),  # type: ignore[arg-type]  — stub agent store
+            _NoAgentStore(),  # type: ignore[arg-type]
             file_store=file_store,  # type: ignore[arg-type]
             artifact_store=artifact_store,  # type: ignore[arg-type]
+            host_registry=host_registry,
         ),
         prefix="/v1",
     )
@@ -1525,19 +2469,19 @@ async def test_upload_and_list_session_files(
 ) -> None:
     """POST + GET /resources/files round-trips through server."""
     resp = await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("report.txt", b"hello world", "text/plain")},
     )
     assert resp.status_code == 201
     body = resp.json()
     assert body["object"] == "session.resource"
     assert body["type"] == "file"
-    assert body["session_id"] == "conv_proxy"
+    assert body["session_id"] == "79b22ebd2309e48fdeb450c65611d51b"
     assert body["name"] == "report.txt"
     file_id = body["id"]
 
     list_resp = await file_client.get(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
     )
     assert list_resp.status_code == 200
     ids = [f["id"] for f in list_resp.json()["data"]]
@@ -1550,13 +2494,13 @@ async def test_get_session_file_validates_ownership(
 ) -> None:
     """GET /resources/files/{id} 404s for wrong session."""
     upload = await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("owned.txt", b"data", "text/plain")},
     )
     file_id = upload.json()["id"]
 
     resp = await file_client.get(
-        f"/v1/sessions/conv_local/resources/files/{file_id}",
+        f"/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources/files/{file_id}",
     )
     assert resp.status_code == 404
 
@@ -1567,13 +2511,13 @@ async def test_download_session_file_content(
 ) -> None:
     """GET /resources/files/{id}/content returns raw bytes."""
     upload = await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("hello.txt", b"hello world", "text/plain")},
     )
     file_id = upload.json()["id"]
 
     resp = await file_client.get(
-        f"/v1/sessions/conv_proxy/resources/files/{file_id}/content",
+        f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}/content",
     )
     assert resp.status_code == 200
     assert resp.content == b"hello world"
@@ -1585,6 +2529,41 @@ async def test_download_session_file_content(
         "attachment; filename=\"hello.txt\"; filename*=UTF-8''hello.txt"
     )
     assert resp.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+async def test_download_session_file_content_is_revalidatable(
+    file_client: httpx.AsyncClient,
+) -> None:
+    """Content is immutable per file id, so it must be cacheable and revalidate to 304.
+
+    Transcripts re-render the same attachments on every session load and
+    the originals run to megabytes; without these headers the browser
+    re-downloads all of them each time.
+    """
+    upload = await file_client.post(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
+        files={"file": ("shot.png", b"pretend-png-bytes", "image/png")},
+    )
+    file_id = upload.json()["id"]
+    url = f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}/content"
+
+    resp = await file_client.get(url)
+    assert resp.status_code == 200
+    etag = resp.headers["etag"]
+    assert etag == f'"{file_id}"'
+    assert resp.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    # A conditional re-request must skip the bytes entirely.
+    cached = await file_client.get(url, headers={"If-None-Match": etag})
+    assert cached.status_code == 304
+    assert cached.content == b""
+    assert cached.headers["etag"] == etag
+
+    # A stale validator still gets the full body back.
+    stale = await file_client.get(url, headers={"If-None-Match": '"file_gone"'})
+    assert stale.status_code == 200
+    assert stale.content == b"pretend-png-bytes"
 
 
 @pytest.mark.asyncio
@@ -1600,7 +2579,7 @@ async def test_download_session_file_html_is_attachment_not_inline(
     nosniff headers neutralize that.
     """
     upload = await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={
             "file": (
                 "evil.html",
@@ -1612,7 +2591,7 @@ async def test_download_session_file_html_is_attachment_not_inline(
     file_id = upload.json()["id"]
 
     resp = await file_client.get(
-        f"/v1/sessions/conv_proxy/resources/files/{file_id}/content",
+        f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}/content",
     )
     assert resp.status_code == 200
     # The bytes are still served verbatim — we don't mangle content,
@@ -1631,21 +2610,792 @@ async def test_delete_session_file(
 ) -> None:
     """DELETE /resources/files/{id} removes the file."""
     upload = await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("temp.txt", b"gone", "text/plain")},
     )
     file_id = upload.json()["id"]
 
     resp = await file_client.delete(
-        f"/v1/sessions/conv_proxy/resources/files/{file_id}",
+        f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}",
     )
     assert resp.status_code == 200
     assert resp.json()["deleted"] is True
 
     get_resp = await file_client.get(
-        f"/v1/sessions/conv_proxy/resources/files/{file_id}",
+        f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}",
     )
     assert get_resp.status_code == 404
+
+
+# ── files:copy — lineage-scoped file copy tests ─────────────────
+
+
+async def _upload_file(
+    client: httpx.AsyncClient,
+    session_id: str,
+    name: str,
+    content: bytes,
+) -> str:
+    """Upload a file to a session and return its id.
+
+    :param client: The file-capable test client.
+    :param session_id: Owning session id.
+    :param name: Filename to upload.
+    :param content: Raw file bytes.
+    :returns: The new file id.
+    """
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": (name, content, "text/plain")},
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+def test_ancestor_session_ids_stops_on_parent_cycle(
+    file_conv_store: _ConversationStore,
+) -> None:
+    """A malformed parent cycle terminates at the first repeated session."""
+    file_conv_store._conversations["1c5312db831f2aff90bd83b0acb5b98a"] = Conversation(
+        id="1c5312db831f2aff90bd83b0acb5b98a",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="1c5312db831f2aff90bd83b0acb5b98a",
+        kind="sub_agent",
+        parent_conversation_id="1204226336299fc62295d6aa5cc5975b",
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+    )
+    file_conv_store._conversations["1204226336299fc62295d6aa5cc5975b"] = Conversation(
+        id="1204226336299fc62295d6aa5cc5975b",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="1c5312db831f2aff90bd83b0acb5b98a",
+        kind="sub_agent",
+        parent_conversation_id="1c5312db831f2aff90bd83b0acb5b98a",
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+    )
+
+    assert _ancestor_session_ids(file_conv_store, "1c5312db831f2aff90bd83b0acb5b98a") == [
+        "1204226336299fc62295d6aa5cc5975b"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_copy_files_from_direct_parent(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+) -> None:
+    """A child copies one parent-owned file into its own namespace."""
+    parent_file = await _upload_file(
+        file_client, "b460374fc8e697b296708f52dc9d8179", "doc.txt", b"parent bytes"
+    )
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["object"] == "session.files.copied"
+    assert body["session_id"] == "405bfe154d5c0e795a2b87021bc897bf"
+    entry = body["mapping"][parent_file]
+    new_id = entry["new_id"]
+    # A copy, not an alias: the new row is distinct from the source.
+    assert new_id != parent_file
+    # The enriched mapping carries the preserved filename + content type so
+    # the caller can attach the copy without a follow-up metadata fetch.
+    assert entry["filename"] == "doc.txt"
+    assert entry["content_type"] == "text/plain"
+
+    # The new row is child-scoped and readable by the child only.
+    copied = file_store.get(new_id, session_id="405bfe154d5c0e795a2b87021bc897bf")
+    assert copied is not None
+    assert copied.filename == "doc.txt"
+    # The source row is unchanged and still owned by the parent.
+    assert file_store.get(parent_file, session_id="b460374fc8e697b296708f52dc9d8179") is not None
+
+    # The bytes match the source.
+    content = await file_client.get(
+        f"/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files/{new_id}/content",
+    )
+    assert content.status_code == 200
+    assert content.content == b"parent bytes"
+
+
+@pytest.mark.asyncio
+async def test_copy_files_carries_source_metadata(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    """A copied downscaled image keeps its source_metadata for the subagent."""
+    source = file_store.create(
+        session_id="b460374fc8e697b296708f52dc9d8179",
+        filename="shot.webp",
+        bytes=3,
+        content_type="image/webp",
+        source_metadata={"width": 6000, "height": 4000},
+    )
+    artifact_store.put(source.id, b"abc")
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={
+            "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+            "file_ids": [source.id],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    new_id = resp.json()["mapping"][source.id]["new_id"]
+
+    copied = file_store.get(new_id, session_id="405bfe154d5c0e795a2b87021bc897bf")
+    assert copied is not None
+    assert copied.source_metadata == {"width": 6000, "height": 4000}
+
+
+def _seed_parent_zip(file_store: Any, artifact_store: _InMemoryArtifactStore, name: str) -> str:
+    """Store a zip in the parent session directly, bypassing the upload route."""
+    stored = file_store.create(
+        session_id="b460374fc8e697b296708f52dc9d8179",
+        filename=name,
+        bytes=4,
+        content_type="application/zip",
+    )
+    artifact_store.put(stored.id, b"PK\x03\x04")
+    return stored.id
+
+
+@pytest.mark.asyncio
+async def test_copy_refuses_a_workspace_file_for_a_harness_without_a_workspace(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    """A copied zip would be dropped by an SDK child, as an uploaded one would."""
+    zip_id = _seed_parent_zip(file_store, artifact_store, "bundle.zip")
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [zip_id]},
+    )
+
+    assert resp.status_code == 415, resp.text
+    assert "local file attachments" in resp.text
+    listed = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf", limit=10)
+    assert listed.data == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded_type", [False, True], ids=["default-type", "recorded-gz"])
+async def test_copy_spends_the_child_workspace_quota(
+    file_client: httpx.AsyncClient,
+    file_conv_store: _ConversationStore,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_type: bool,
+) -> None:
+    """Copies count against the child's workspace quota, like uploads."""
+    from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
+
+    monkeypatch.setattr(
+        "omnigent.server.server_config.filesystem_attachment_file_limit",
+        lambda: 1,
+    )
+    file_conv_store._conversations["405bfe154d5c0e795a2b87021bc897bf"].labels.update(
+        CLAUDE_NATIVE_CODING_AGENT.presentation_labels
+    )
+    first = _seed_parent_zip(file_store, artifact_store, "first.zip")
+    if recorded_type:
+        # Counted by its recorded delivery, since .gz isn't a default extension.
+        stored = file_store.create(
+            session_id="b460374fc8e697b296708f52dc9d8179",
+            filename="second.gz",
+            bytes=2,
+            content_type="application/gzip",
+            source_metadata={"delivery": "filesystem"},
+        )
+        artifact_store.put(stored.id, b"\x1f\x8b")
+        second = stored.id
+    else:
+        second = _seed_parent_zip(file_store, artifact_store, "second.zip")
+    url = "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy"
+    source = "b460374fc8e697b296708f52dc9d8179"
+
+    ok = await file_client.post(url, json={"source_session_id": source, "file_ids": [first]})
+    assert ok.status_code == 200, ok.text
+    over = await file_client.post(url, json={"source_session_id": source, "file_ids": [second]})
+
+    assert over.status_code == 413, over.text
+    listed = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf", limit=10)
+    assert [f.filename for f in listed.data] == ["first.zip"]
+
+
+@pytest.mark.asyncio
+async def test_native_forward_leaves_a_workspace_file_for_the_runner(
+    file_client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A zip reaches the native runner as a file_id, with no resolution warning."""
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    fake_runner = _FakeRunnerClient(payload={})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_client(fake_runner)  # type: ignore[arg-type]
+    upload = await file_client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": ("bundle.zip", b"PK\x03\x04", "application/zip")},
+    )
+    assert upload.status_code == 201, upload.text
+    zip_block = {"type": "input_file", "file_id": upload.json()["id"], "filename": "bundle.zip"}
+
+    with caplog.at_level(logging.WARNING):
+        resp = await file_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "message", "data": {"role": "user", "content": [zip_block]}},
+        )
+
+    assert resp.status_code == 202, resp.text
+    forwarded = next(
+        body for path, body in fake_runner.post_json_calls if path.endswith("/events")
+    )
+    assert forwarded["content"] == [zip_block]
+    assert "File reference resolution failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_native_forward_drops_client_delivery_claims(
+    file_client: httpx.AsyncClient,
+) -> None:
+    """Only an upload's stored record can mark a file for filesystem delivery."""
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    fake_runner = _FakeRunnerClient(payload={})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_client(fake_runner)  # type: ignore[arg-type]
+    upload = await file_client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+    )
+    assert upload.status_code == 201, upload.text
+    content = [
+        {"type": "input_file", "file_id": upload.json()["id"], "delivery": "filesystem"},
+        {
+            "type": "input_file",
+            "filename": "inline.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+            "delivery": "filesystem",
+        },
+    ]
+
+    resp = await file_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "message", "data": {"role": "user", "content": content}},
+    )
+
+    assert resp.status_code == 202, resp.text
+    forwarded = next(
+        body for path, body in fake_runner.post_json_calls if path.endswith("/events")
+    )
+    assert len(forwarded["content"]) == 2
+    assert all("delivery" not in block for block in forwarded["content"])
+
+
+@pytest.mark.asyncio
+async def test_downscaled_upload_reaches_native_resolver(
+    file_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    from omnigent.inner.codex_native_executor import _content_to_input_items
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.runner.app_support import _resolve_forwarded_message_content
+    from omnigent.runtime import content_resolver
+
+    monkeypatch.setattr(content_resolver, "IMAGE_MODEL_BUDGET_BYTES", 1024)
+    monkeypatch.setattr(content_resolver, "IMAGE_MAX_EDGE_PX", 64)
+    original = BytesIO()
+    Image.new("RGB", (300, 200), "red").save(original, format="PNG", compress_level=0)
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    upload = await file_client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": ("photo.png", original.getvalue(), "image/png")},
+    )
+    assert upload.status_code == 201, upload.text
+    file_id = upload.json()["id"]
+    resource = await file_client.get(f"/v1/sessions/{session_id}/resources/files/{file_id}")
+    assert resource.json()["metadata"]["source_metadata"] == {"width": 300, "height": 200}
+    inventory = await file_client.get(f"/v1/sessions/{session_id}/resources")
+    assert inventory.status_code == 200
+    listed = next(entry for entry in inventory.json()["data"] if entry["id"] == file_id)
+    assert listed["metadata"]["source_metadata"] == {"width": 300, "height": 200}
+    authored = [
+        {"type": "input_image", "file_id": file_id, "filename": "photo.png"},
+        {"type": "input_text", "text": "inspect this"},
+    ]
+    resolved = await _resolve_forwarded_message_content(
+        authored, session_id=session_id, server_client=file_client
+    )
+    assert "300×200" in framework_notices(resolved)[0]
+    items = _content_to_input_items(resolved, tmp_path)
+    assert "downscaled-from-300x200" in items[0]["path"]
+    assert items[1] == {"type": "text", "text": "inspect this"}
+    assert len(authored) == 2
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rejects_empty_file_ids(
+    file_client: httpx.AsyncClient,
+) -> None:
+    """The request body requires at least one file id."""
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": []},
+    )
+
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rejects_blank_file_id(
+    file_client: httpx.AsyncClient,
+) -> None:
+    """Each requested file id must be non-empty."""
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [""]},
+    )
+
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rejects_duplicate_file_ids(
+    file_client: httpx.AsyncClient,
+) -> None:
+    """Duplicate source ids are rejected instead of copied twice."""
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={
+            "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+            "file_ids": ["247a8c2023856d2eabf41f938df8f032", "247a8c2023856d2eabf41f938df8f032"],
+        },
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_input"
+
+
+@pytest.mark.asyncio
+async def test_copy_files_multi_file_mapping(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+) -> None:
+    """A multi-file copy returns a complete source→new mapping."""
+    f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"aaa")
+    f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bbb")
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [f1, f2]},
+    )
+    assert resp.status_code == 200, resp.text
+    mapping = resp.json()["mapping"]
+    assert set(mapping.keys()) == {f1, f2}
+    new_ids = {entry["new_id"] for entry in mapping.values()}
+    assert len(new_ids) == 2
+    for new_id in new_ids:
+        assert file_store.get(new_id, session_id="405bfe154d5c0e795a2b87021bc897bf") is not None
+
+
+@pytest.mark.asyncio
+async def test_copy_files_from_grandparent_in_chain(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+) -> None:
+    """Copying from a grandparent (two levels up) is authorized."""
+    gp_file = await _upload_file(
+        file_client, "46b658cc1407206c877965810133b32f", "root.txt", b"grandparent"
+    )
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "46b658cc1407206c877965810133b32f", "file_ids": [gp_file]},
+    )
+    assert resp.status_code == 200, resp.text
+    new_id = resp.json()["mapping"][gp_file]["new_id"]
+    assert file_store.get(new_id, session_id="405bfe154d5c0e795a2b87021bc897bf") is not None
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rejects_source_outside_lineage(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+) -> None:
+    """A source session not in the destination's lineage is forbidden."""
+    # conv_proxy is a top-level session with no link to conv_c's chain.
+    foreign_file = await _upload_file(
+        file_client, "79b22ebd2309e48fdeb450c65611d51b", "x.txt", b"foreign"
+    )
+
+    before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "79b22ebd2309e48fdeb450c65611d51b", "file_ids": [foreign_file]},
+    )
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "forbidden"
+
+    # Nothing was copied into the destination.
+    after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(after) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_copy_files_missing_source_file_is_all_or_nothing(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+) -> None:
+    """A missing source file fails the whole request with no partial copy."""
+    good = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "good.txt", b"ok")
+
+    before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={
+            "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+            "file_ids": [good, "65f7ae83b2200f8c848848e9afc4b8af"],
+        },
+    )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "not_found"
+
+    # The valid file in the batch must NOT have been committed: validation
+    # is all-or-nothing, so the destination is unchanged.
+    after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(after) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_copy_files_missing_blob_surfaces_before_any_write(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    """A source row whose blob is gone fails the request before any child write.
+
+    The metadata-only validation probes ``artifact_store.exists`` (a cheap
+    metadata check, not a blob read), so a dangling row — present metadata,
+    absent blob — is caught during validation and copies nothing, preserving
+    the "missing blob surfaces before any child row is created" guarantee.
+    """
+    good = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "good.txt", b"ok")
+    dangling = await _upload_file(
+        file_client, "b460374fc8e697b296708f52dc9d8179", "gone.txt", b"bye"
+    )
+    # Drop the blob but leave the metadata row — a dangling source.
+    artifact_store.delete(dangling)
+    before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={
+            "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+            "file_ids": [good, dangling],
+        },
+    )
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["error"]["code"] == "not_found"
+    # The valid file in the batch was NOT committed — validation is all-or-nothing.
+    after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(after) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    file_conv_store: _ConversationStore,
+) -> None:
+    """A write that fails mid-batch leaves no rows AND no resource events.
+
+    Resource events fire only after every write lands, so a second-file
+    failure rolls back the first file's row/blob and never persists a
+    ``session.resource.created`` for it — clients must not see a phantom
+    file that was rolled back.
+    """
+    f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"aa")
+    f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bb")
+    file_conv_store.appended_items.clear()
+    before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+
+    real_put = artifact_store.put
+    calls = {"n": 0}
+
+    def _put_then_fail(key: str, data: bytes) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("blob backend down")
+        real_put(key, data)
+
+    artifact_store.put = _put_then_fail  # type: ignore[assignment]
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [f1, f2]},
+    )
+    assert resp.status_code == 500, resp.text
+    assert resp.json()["error"]["code"] == "internal_error"
+    assert "Failed to copy files" in resp.json()["error"]["message"]
+
+    # First file's row + blob rolled back: destination unchanged.
+    after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(after) == len(before)
+    # No phantom resource event persisted for the rolled-back first file.
+    events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
+    assert events == [], f"rolled-back copy must persist no resource events, got {events}"
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rollback_deletes_blobs_when_row_delete_fails(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Rollback still attempts blob cleanup if row cleanup fails."""
+    f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"aa")
+    f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bb")
+
+    real_put = artifact_store.put
+    calls = {"n": 0}
+
+    def _put_then_fail(key: str, data: bytes) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("blob backend down")
+        real_put(key, data)
+
+    deleted_blobs: list[str] = []
+    real_artifact_delete = artifact_store.delete
+
+    def _record_blob_delete(key: str) -> None:
+        deleted_blobs.append(key)
+        real_artifact_delete(key)
+
+    def _row_delete_fails(file_id: str, *, session_id: str) -> bool:
+        del file_id, session_id
+        raise RuntimeError("row delete down")
+
+    artifact_store.put = _put_then_fail  # type: ignore[assignment]
+    artifact_store.delete = _record_blob_delete  # type: ignore[assignment]
+    monkeypatch.setattr(file_store, "delete", _row_delete_fails)
+    caplog.set_level(logging.WARNING, logger="omnigent.server.routes.sessions")
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [f1, f2]},
+    )
+
+    assert resp.status_code == 500, resp.text
+    assert len(deleted_blobs) == 2
+    assert "Failed to delete copied file row during rollback" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rollback_logs_blob_delete_failures(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Rollback logs blob cleanup failures after deleting rows."""
+    f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"aa")
+    f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bb")
+
+    real_put = artifact_store.put
+    calls = {"n": 0}
+
+    def _put_then_fail(key: str, data: bytes) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("blob backend down")
+        real_put(key, data)
+
+    deleted_rows: list[str] = []
+    real_file_delete = file_store.delete
+
+    def _record_row_delete(file_id: str, *, session_id: str) -> bool:
+        deleted_rows.append(file_id)
+        return real_file_delete(file_id, session_id=session_id)
+
+    def _blob_delete_fails(key: str) -> None:
+        del key
+        raise RuntimeError("blob delete down")
+
+    artifact_store.put = _put_then_fail  # type: ignore[assignment]
+    artifact_store.delete = _blob_delete_fails  # type: ignore[assignment]
+    monkeypatch.setattr(file_store, "delete", _record_row_delete)
+    caplog.set_level(logging.WARNING, logger="omnigent.server.routes.sessions")
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [f1, f2]},
+    )
+
+    assert resp.status_code == 500, resp.text
+    assert len(deleted_rows) == 2
+    assert "Failed to delete copied file blob during rollback" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_copy_files_self_source_is_rejected(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+) -> None:
+    """A session may not name ITSELF as the source — lineage is ancestors only."""
+    own = await _upload_file(file_client, "405bfe154d5c0e795a2b87021bc897bf", "self.txt", b"mine")
+    before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "405bfe154d5c0e795a2b87021bc897bf", "file_ids": [own]},
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["error"]["code"] == "forbidden"
+
+    # Nothing copied — the destination is unchanged.
+    after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(after) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rejects_over_count_before_any_blob_read(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Over the file-count limit → 400, with NO blob reads and no copies.
+
+    The cap is enforced from metadata during validation, so a rejected
+    request must not call ``artifact_store.get`` even once — that is the
+    whole point of the bound (a rejected request never buffers a blob).
+    """
+    import omnigent.server.server_config as server_config
+
+    monkeypatch.setattr(server_config, "copy_file_count_limit", lambda: 2)
+    f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"a")
+    f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"b")
+    f3 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "c.txt", b"c")
+    before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+
+    get_calls = {"n": 0}
+    real_get = artifact_store.get
+
+    def _counting_get(key: str) -> bytes:
+        get_calls["n"] += 1
+        return real_get(key)
+
+    artifact_store.get = _counting_get  # type: ignore[assignment]
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [f1, f2, f3]},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_input"
+    # No blob was read and nothing was copied.
+    assert get_calls["n"] == 0
+    after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(after) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_copy_files_rejects_over_total_bytes_before_any_blob_read(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Over the total-bytes limit → 400, with NO blob reads and no copies."""
+    import omnigent.server.server_config as server_config
+
+    monkeypatch.setattr(server_config, "copy_total_bytes_limit", lambda: 5)
+    f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"aaa")
+    f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bbb")
+    before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+
+    get_calls = {"n": 0}
+    real_get = artifact_store.get
+
+    def _counting_get(key: str) -> bytes:
+        get_calls["n"] += 1
+        return real_get(key)
+
+    artifact_store.get = _counting_get  # type: ignore[assignment]
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [f1, f2]},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_input"
+    assert get_calls["n"] == 0
+    after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(after) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_copy_files_at_limit_boundary_succeeds(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exactly at the count and total-bytes limits → succeeds."""
+    import omnigent.server.server_config as server_config
+
+    monkeypatch.setattr(server_config, "copy_file_count_limit", lambda: 2)
+    monkeypatch.setattr(server_config, "copy_total_bytes_limit", lambda: 6)
+    f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"aaa")
+    f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bbb")
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [f1, f2]},
+    )
+    assert resp.status_code == 200, resp.text
+    mapping = resp.json()["mapping"]
+    assert set(mapping.keys()) == {f1, f2}
+
+
+@pytest.mark.asyncio
+async def test_copy_files_then_download_returns_bytes(
+    file_client: httpx.AsyncClient,
+) -> None:
+    """After copy, the child can download the copied content."""
+    parent_file = await _upload_file(
+        file_client, "b460374fc8e697b296708f52dc9d8179", "payload.bin", b"\x00\x01\x02data"
+    )
+
+    copy_resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
+    )
+    new_id = copy_resp.json()["mapping"][parent_file]["new_id"]
+
+    resp = await file_client.get(
+        f"/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files/{new_id}/content",
+    )
+    assert resp.status_code == 200
+    assert resp.content == b"\x00\x01\x02data"
 
 
 # ── Phase 1d: integration hardening tests ────────────────────────
@@ -1657,10 +3407,948 @@ async def test_files_route_not_captured_as_resource_id(
 ) -> None:
     """'files' is a typed collection route, not a resource id."""
     resp = await file_client.get(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
     )
     assert resp.status_code == 200
     assert resp.json()["object"] == "list"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiple", [False, True])
+async def test_repository_branches_use_stored_launch_targets(
+    app: FastAPI, client: httpx.AsyncClient, multiple: bool
+) -> None:
+    from omnigent.server.managed_hosts import managed_repo_labels
+
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    conversation = app.state.test_conversation_store.get_conversation(session_id)
+    urls = (
+        ["https://github.com/one/api", "https://github.com/two/api"]
+        if multiple
+        else ["https://github.com/one/api"]
+    )
+    conversation.labels = managed_repo_labels([f"{url}#main" for url in urls])
+    conversation.workspace = "/sandbox/workspace"
+    original_labels = dict(conversation.labels)
+    payload = {"repositories": [{"url": url, "branch": "feature", "pushed": True} for url in urls]}
+    runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{session_id}/resources/repository-branches"
+
+    response = await client.get(
+        path, params={"repositories": '[{"url":"file:///secret","path":"../../secret"}]'}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == payload
+    assert runner.calls == [("GET", path)]
+    assert json.loads(runner.get_params[0]["repositories"]) == [
+        {"url": url, "path": name if multiple else ""}
+        for url, name in zip(urls, ["one__api", "two__api"], strict=False)
+    ]
+    assert conversation.labels == original_labels
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_state",
+    ["offline-host", "live-host", "old-runner", "old-host", "timeout", "unbound-runner"],
+)
+async def test_repository_branches_fall_back_without_waking_source(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, source_state: str
+) -> None:
+    from omnigent.server.managed_hosts import managed_repo_labels
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.server.routes.sessions import routes_resources
+
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    url = "https://github.com/one/api"
+    conversation = app.state.test_conversation_store.get_conversation(session_id)
+    conversation.labels = managed_repo_labels([f"{url}#main"])
+    conversation.workspace = "/sandbox/workspace"
+    conversation.host_id = "source-host"
+    monkeypatch.setattr(app.state.test_host_registry, "get", lambda _host_id: object())
+    wake = Mock(side_effect=AssertionError("Branch suggestions must not wake the source"))
+    monkeypatch.setattr(routes_resources, "ensure_runner_connected", wake)
+    runner = _FakeRunnerRouter(
+        _FakeRunnerClient(payload={"detail": "Not Found"}, status_code=404)
+        if source_state == "old-runner"
+        else _OfflineRunnerClient()  # type: ignore[arg-type]
+    )
+    if source_state == "unbound-runner":
+        monkeypatch.setattr(
+            runner,
+            "client_for_session_resources",
+            Mock(
+                side_effect=OmnigentError(
+                    "Session is not bound to a runner", code=ErrorCode.CONFLICT
+                )
+            ),
+        )
+    set_runner_router(runner)  # type: ignore[arg-type]
+    host_reads = []
+
+    async def read(**kwargs):
+        host_reads.append(kwargs)
+        assert kwargs["op"] == "repository_branches"
+        assert kwargs["workspace"] == conversation.workspace
+        assert kwargs["params"] == {"repositories": [{"url": url, "path": ""}]}
+        if source_state == "offline-host":
+            raise _host_filesystem.HostFsUnavailableError("offline")
+        if source_state == "old-host":
+            raise _host_filesystem.HostFsError(400, "invalid_request", "unknown fs op")
+        if source_state == "timeout":
+            raise TimeoutError("Repository branch lookup deadline expired")
+        return {"repositories": [{"url": url, "branch": "feature", "pushed": False}]}
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read)
+    response = await client.get(f"/v1/sessions/{session_id}/resources/repository-branches")
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "repositories": [
+            {
+                "url": url,
+                "branch": "feature" if source_state == "live-host" else None,
+                "pushed": False if source_state == "live-host" else None,
+            }
+        ]
+    }
+    assert len(host_reads) == (0 if source_state in {"old-runner", "unbound-runner"} else 1)
+    wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("granted", [False, True])
+async def test_repository_branches_require_session_read_access(
+    runner_globals_reset: None, granted: bool
+) -> None:
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    permissions = _StubPermissionStore()
+    if granted:
+        permissions.add_grant("alice@example.com", session_id, LEVEL_READ)
+    app = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        response = await client.get(
+            f"/v1/sessions/{session_id}/resources/repository-branches",
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+    assert response.status_code == (200 if granted else 404)
+    if granted:
+        assert response.json() == {"repositories": []}
+
+
+@pytest.mark.asyncio
+async def test_github_info_proxies_to_runner(client: httpx.AsyncClient) -> None:
+    """GET /resources/github proxies to the runner and returns its payload.
+
+    Also guards route ordering: registered before the generic
+    ``/resources/{resource_id}`` lookup so ``github`` is not a resource id.
+    """
+    payload = {
+        "object": "session.github.info",
+        "available": True,
+        "authenticated": True,
+        "branch": "feature",
+        "base_ref": "main",
+        "pr": None,
+    }
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github")
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert (
+        "GET",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github",
+    ) in fake_runner.calls
+
+
+@pytest.mark.asyncio
+async def test_only_a_github_info_poll_lets_the_runner_answer_from_its_previous_read(
+    client: httpx.AsyncClient,
+) -> None:
+    """A client's poll forwards ``allow_cached``; other reads ask the runner for a fresh one."""
+    runner = _FakeRunnerClient(payload={"object": "session.github.info", "available": True})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github"
+
+    polled = await client.get(path, params={"allow_cached": "true"})
+    plain = await client.get(path)
+
+    assert (polled.status_code, plain.status_code) == (200, 200)
+    assert runner.get_params == [{"allow_cached": True}, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [{}, {"allow_cached": "true"}], ids=["one-shot", "poll"])
+async def test_github_info_serves_a_tunnelled_runners_late_answer_unchanged(
+    client: httpx.AsyncClient, params: dict[str, str]
+) -> None:
+    """A runner answer that arrives over the tunnel late and in parts is served unchanged."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        ResponseBodyFrame,
+        ResponseEndFrame,
+        ResponseHeadFrame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+
+    class _QuietRunnerSocket:
+        async def send_text(self, data: str) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            return await asyncio.Future()
+
+    registry = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.1.0", frame_protocol_version=1, harnesses=[], envs=[])
+    registry.register("runner_one", _QuietRunnerSocket(), hello)
+    runner_client = httpx.AsyncClient(
+        transport=WSTunnelTransport(registry, "runner_one"),
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    )
+    set_runner_router(_FakeRunnerRouter(runner_client))  # type: ignore[arg-type]
+    payload = {"object": "session.github.info", "available": True, "pr": None}
+
+    read = asyncio.create_task(
+        client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github", params=params)
+    )
+    session = registry.get("runner_one")
+    assert session is not None
+    await poll_until_async(lambda: len(session.in_flight) == 1, timeout_s=budget(5))
+    request_id = next(iter(session.in_flight))
+    await asyncio.sleep(0.2)
+    registry.route_response_frame(
+        "runner_one",
+        ResponseHeadFrame(
+            id=request_id, status=200, headers=[["content-type", "application/json"]]
+        ),
+    )
+    await asyncio.sleep(0.2)
+    registry.route_response_frame(
+        "runner_one", ResponseBodyFrame(id=request_id, body=json.dumps(payload), encoding="utf-8")
+    )
+    registry.route_response_frame("runner_one", ResponseEndFrame(id=request_id))
+    resp = await asyncio.wait_for(read, timeout=budget(5))
+    await runner_client.aclose()
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == payload
+    assert not session.in_flight
+
+
+def _pr_app(db_uri: str, **router_options: Any) -> FastAPI:
+    """App whose sessions keep their pull requests in a real SQLite store."""
+    SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
+    conversation_store = _ConversationStore()
+    conversation_store.storage_location = db_uri  # type: ignore[attr-defined]
+    return _sessions_app(conversation_store, **router_options)
+
+
+@pytest.fixture
+async def pr_client(runner_globals_reset: None, db_uri: str) -> AsyncIterator[httpx.AsyncClient]:
+    del runner_globals_reset
+    transport = httpx.ASGITransport(app=_pr_app(db_uri))
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as c:
+        yield c
+
+
+def _reported_pr(url: str, number: int, relationship: str) -> dict[str, object]:
+    return {
+        "url": url,
+        "provider": "github",
+        "host": "github.com",
+        "repository": url.removeprefix("https://github.com/").split("/pull/")[0],
+        "number": number,
+        "relationship": relationship,
+        "source": "native_hook",
+        "first_seen_at": 100.0,
+        "last_seen_at": 100.0,
+        "title": None,
+        "title_checked_at": 0,
+        "title_lookup_timed_out": False,
+    }
+
+
+_PR_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_FIRST_PR = "https://github.com/example/one/pull/42"
+_SECOND_PR = "https://github.com/example/two/pull/7"
+
+
+def _pr_info(selected: str = _FIRST_PR) -> dict[str, object]:
+    return {
+        "object": "session.github.info",
+        "available": True,
+        "tracking_available": True,
+        "prs": [
+            _reported_pr(_FIRST_PR, 42, "created"),
+            _reported_pr(_SECOND_PR, 7, "inferred"),
+        ],
+        "selected_pr_url": selected,
+        "pr": {"number": 42, "title": "Ship it", "state": "OPEN", "url": _FIRST_PR},
+    }
+
+
+class _WrongReplicaRunnerClient:
+    """Runner client on a sharded deployment whose tunnel is on another replica."""
+
+    async def post(self, url: str, **_kwargs: Any) -> Any:
+        raise OmnigentError(f"runner is on another replica ({url})", code=ErrorCode.WRONG_REPLICA)
+
+
+@pytest.mark.asyncio
+async def test_session_pull_requests_stay_listed_and_unlinkable_offline(
+    pr_client: httpx.AsyncClient,
+) -> None:
+    """The server keeps what the runner reports, so the tab still works while it sleeps."""
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_pr_info())))  # type: ignore[arg-type]
+    live = await pr_client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")
+    assert live.status_code == 200, live.text
+    assert [pr["url"] for pr in live.json()["prs"]] == [_FIRST_PR, _SECOND_PR]
+    assert live.json()["prs"][0]["state"] == "OPEN"
+
+    set_runner_router(_FakeRunnerRouter(_OfflineRunnerClient()))  # type: ignore[arg-type]
+    assert (await pr_client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")).status_code == 503
+    listed = await pr_client.get(f"/v1/sessions/{_PR_SESSION}/pull-requests")
+    assert [pr["url"] for pr in listed.json()["data"]] == [_FIRST_PR, _SECOND_PR]
+    assert (listed.json()["data"][0]["title"], listed.json()["data"][0]["state"]) == (
+        "Ship it",
+        "OPEN",
+    )
+    unlinked = await pr_client.delete(
+        f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR}
+    )
+    assert unlinked.status_code == 200, unlinked.text
+    assert [pr["url"] for pr in unlinked.json()["data"]] == [_SECOND_PR]
+
+
+@pytest.mark.asyncio
+async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
+    pr_client: httpx.AsyncClient,
+) -> None:
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    # The first read imports the host's list; until then the host's own list decides.
+    await pr_client.get(path)
+    assert runner.get_params[-1] is None
+
+    # Unlinked offline, the PR stays unlinked though the host still reports and selects it.
+    set_runner_router(_FakeRunnerRouter(_OfflineRunnerClient()))  # type: ignore[arg-type]
+    await pr_client.delete(f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    refreshed = await pr_client.get(path)
+    assert runner.get_params[-1] == {"server_tracked": True, "default_pr_url": _SECOND_PR}
+    assert [pr["url"] for pr in refreshed.json()["prs"]] == [_SECOND_PR]
+    assert "selected_pr_url" not in refreshed.json()
+
+    # A PR the session doesn't link is refused before the host is asked.
+    asked = len(runner.get_params)
+    refused = await pr_client.get(path, params={"pr_url": _FIRST_PR})
+    assert refused.status_code == 400
+    assert len(runner.get_params) == asked
+
+    # Relinking clears the unlink, and later requests vouch for the PR.
+    linked = await pr_client.post(f"{path}/prs", json={"url": _FIRST_PR, "action": "attach"})
+    assert linked.status_code == 200, linked.text
+    assert [pr["url"] for pr in linked.json()["prs"]] == [_FIRST_PR, _SECOND_PR]
+    await pr_client.get(path, params={"pr_url": _FIRST_PR})
+    assert runner.get_params[-1] == {"pr_url": _FIRST_PR, "server_tracked": True}
+    labels = await pr_client.get(f"{path}/labels", params={"pr_url": _FIRST_PR})
+    assert labels.status_code == 200, labels.text
+    assert runner.get_params[-1] == {"pr_url": _FIRST_PR, "server_tracked": True}
+
+    # Online, an unlink also reaches the runner, so its own list stops reporting the PR.
+    await pr_client.delete(f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR})
+    assert runner.post_json_calls[-1][1]["action"] == "remove"
+
+
+@pytest.mark.asyncio
+async def test_a_cached_runner_answer_does_not_replace_a_newer_stored_state(
+    pr_client: httpx.AsyncClient,
+) -> None:
+    """A runner answer from an earlier read is stored as of when that read began."""
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    merged = {**_pr_info(), "pr": {**_pr_info()["pr"], "state": "MERGED"}}  # type: ignore[dict-item]
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=merged)))  # type: ignore[arg-type]
+    assert (await pr_client.get(path)).status_code == 200
+
+    cached = {**_pr_info(), "cache_age_s": 60.0}
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=cached)))  # type: ignore[arg-type]
+    answered = await pr_client.get(path)
+    assert answered.status_code == 200, answered.text
+    assert "cache_age_s" not in answered.json()
+    listed = await pr_client.get(f"/v1/sessions/{_PR_SESSION}/pull-requests")
+    assert listed.json()["data"][0]["state"] == "MERGED"
+
+
+@pytest.mark.asyncio
+async def test_linking_checks_the_session_limit_before_asking_the_host(
+    pr_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores import session_pull_request_store
+
+    monkeypatch.setattr(session_pull_request_store, "MAX_PRS_PER_SESSION", 2)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    await pr_client.get(path)
+
+    response = await pr_client.post(
+        f"{path}/prs", json={"url": "https://github.com/example/three/pull/1", "action": "attach"}
+    )
+    assert response.status_code == 409
+    assert runner.post_json_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_unlink_is_stored_once_the_host_accepts_it(
+    pr_client: httpx.AsyncClient,
+) -> None:
+    """Web clients that predate stored PRs unlink through the host, as before."""
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    listed = f"/v1/sessions/{_PR_SESSION}/pull-requests"
+    await pr_client.get(path)
+    body = {"url": _FIRST_PR, "action": "remove"}
+
+    set_runner_router(_FakeRunnerRouter(_OfflineRunnerClient()))  # type: ignore[arg-type]
+    assert (await pr_client.post(f"{path}/prs", json=body)).status_code == 503
+    assert len((await pr_client.get(listed)).json()["data"]) == 2
+
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    unlinked = await pr_client.post(f"{path}/prs", json=body)
+    assert unlinked.status_code == 200, unlinked.text
+    assert [pr["url"] for pr in unlinked.json()["prs"]] == [_SECOND_PR]
+    assert [pr["url"] for pr in (await pr_client.get(listed)).json()["data"]] == [_SECOND_PR]
+
+
+class _OnlineRunnerRouter(_FakeRunnerRouter):
+    """Routes to a runner whose tunnel is on this replica."""
+
+    def runner_is_online(self, runner_id: str) -> bool:
+        return runner_id == "runner_pr"
+
+
+@pytest.mark.asyncio
+async def test_a_listed_session_is_imported_from_its_runner_in_the_background(
+    runner_globals_reset: None, db_uri: str
+) -> None:
+    """An idle session's PRs reach the server without anyone opening the session."""
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    del runner_globals_reset
+    SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
+    conversation_store = _ConversationStore()
+    conversation_store.storage_location = db_uri  # type: ignore[attr-defined]
+    conversation_store._conversations[_PR_SESSION].runner_id = "runner_pr"
+    refresher = PullRequestRefresher()
+    app = _sessions_app(conversation_store, pull_request_refresher=refresher)
+    set_runner_router(_OnlineRunnerRouter(_FakeRunnerClient(payload=_pr_info())))  # type: ignore[arg-type]
+    listed = f"/v1/sessions/{_PR_SESSION}/pull-requests"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        before = (await client.get(listed)).json()
+        refresher.request(_PR_SESSION)
+        await asyncio.sleep(0)
+        while refresher._running:
+            await asyncio.gather(*refresher._running.values())
+        after = (await client.get(listed)).json()
+    assert (before["data"], before["synced"]) == ([], False)
+    assert [pr["url"] for pr in after["data"]] == [_FIRST_PR, _SECOND_PR]
+    assert (after["synced"], after["data"][0]["state"]) == (True, "OPEN")
+
+
+@pytest.mark.asyncio
+async def test_background_pr_refreshes_and_plain_reads_ask_the_runner_for_a_fresh_read(
+    runner_globals_reset: None, db_uri: str
+) -> None:
+    """Only a client's poll may take the runner's earlier read; refreshes after turns may not."""
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    del runner_globals_reset
+    SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
+    conversation_store = _ConversationStore()
+    conversation_store.storage_location = db_uri  # type: ignore[attr-defined]
+    conversation_store._conversations[_PR_SESSION].runner_id = "runner_pr"
+    refresher = PullRequestRefresher()
+    app = _sessions_app(conversation_store, pull_request_refresher=refresher)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_OnlineRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        refresher.request(_PR_SESSION)
+        await asyncio.sleep(0)
+        while refresher._running:
+            await asyncio.gather(*refresher._running.values())
+        plain = await client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")
+    assert plain.status_code == 200, plain.text
+    gets = [url for method, url in runner.calls if method == "GET"]
+    github_reads = [
+        params or {}
+        for url, params in zip(gets, runner.get_params, strict=True)
+        if url.endswith("/resources/github")
+    ]
+    assert len(github_reads) == 2
+    assert all("allow_cached" not in params for params in github_reads)
+
+
+@pytest.mark.asyncio
+async def test_pull_request_list_pages_by_url(pr_client: httpx.AsyncClient) -> None:
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_pr_info())))  # type: ignore[arg-type]
+    await pr_client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")
+    path = f"/v1/sessions/{_PR_SESSION}/pull-requests"
+
+    first = (await pr_client.get(path, params={"limit": 1})).json()
+    assert ([pr["url"] for pr in first["data"]], first["has_more"]) == ([_FIRST_PR], True)
+    assert first["first_id"] == first["last_id"] == _FIRST_PR
+    rest = (await pr_client.get(path, params={"limit": 1, "after": first["last_id"]})).json()
+    assert ([pr["url"] for pr in rest["data"]], rest["has_more"]) == ([_SECOND_PR], False)
+
+    unknown = await pr_client.get(path, params={"after": "https://github.com/example/x/pull/1"})
+    assert unknown.status_code == 400
+    too_long = await pr_client.delete(path, params={"url": "https://e.com/" + "x" * 2048})
+    assert too_long.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_github_routes_keep_working_when_pull_request_storage_fails(
+    pr_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.session_pull_request_store import SessionPullRequestStore
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("no such column: pull_requests")
+
+    for method in ("read", "apply_report", "check_room", "attach", "remove"):
+        monkeypatch.setattr(SessionPullRequestStore, method, unavailable)
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_pr_info())))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    for suffix in ("", "/changes"):
+        response = await pr_client.get(f"{path}{suffix}")
+        assert response.status_code == 200, (suffix, response.text)
+    assert response.json()["selected_pr_url"] == _FIRST_PR
+    for action in ("attach", "remove"):
+        response = await pr_client.post(f"{path}/prs", json={"url": _SECOND_PR, "action": action})
+        assert response.status_code == 200, (action, response.text)
+
+
+@pytest.mark.asyncio
+async def test_unlink_on_the_wrong_replica_asks_the_client_to_re_address(
+    pr_client: httpx.AsyncClient,
+) -> None:
+    set_runner_router(_FakeRunnerRouter(_WrongReplicaRunnerClient()))  # type: ignore[arg-type]
+    response = await pr_client.delete(
+        f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("level", "list_status", "unlink_status"),
+    # Without a grant the session reads as missing.
+    [(None, 404, 404), (LEVEL_READ, 200, 403), (LEVEL_EDIT, 200, 403), (LEVEL_OWNER, 200, 200)],
+)
+async def test_stored_pull_request_routes_check_session_access(
+    runner_globals_reset: None,
+    db_uri: str,
+    level: str | None,
+    list_status: int,
+    unlink_status: int,
+) -> None:
+    del runner_globals_reset
+    permissions = _StubPermissionStore()
+    if level is not None:
+        permissions.add_grant("alice@example.com", _PR_SESSION, level)
+    app = _pr_app(
+        db_uri,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    set_runner_router(_FakeRunnerRouter(_OfflineRunnerClient()))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/pull-requests"
+    headers = {"X-Forwarded-Email": "alice@example.com"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        assert (await client.get(path, headers=headers)).status_code == list_status
+        unlink = await client.delete(path, params={"url": _FIRST_PR}, headers=headers)
+        assert unlink.status_code == unlink_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resource, added",
+    [("labels", "bug"), ("reviewers", {"login": "octocat", "kind": "user"})],
+)
+async def test_github_pr_edit_relays_the_runner_refusal(
+    client: httpx.AsyncClient, resource: str, added: object
+) -> None:
+    """A provider refusal keeps the runner's status and message for the panel."""
+    from omnigent.runner import github_resource
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.server.routes.sessions import routes_resources
+
+    path = f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/{resource}"
+    detail = f"The GitHub account on the host cannot edit this pull request's {resource}."
+    fake_runner = _FakeRunnerClient(responses={path: (400, {"detail": detail})})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    timeouts: list[float | None] = []
+    proxy_get, proxy_post = fake_runner.get, fake_runner.post
+
+    async def get(url: str, *, params: Any = None, timeout: float | None = None) -> httpx.Response:
+        timeouts.append(timeout)
+        return await proxy_get(url, params=params, timeout=timeout)
+
+    async def post(url: str, *, json: Any = None, timeout: float | None = None) -> httpx.Response:
+        timeouts.append(timeout)
+        return await proxy_post(url, json=json, timeout=timeout)
+
+    fake_runner.get, fake_runner.post = get, post  # type: ignore[method-assign]
+
+    resp = await client.post(
+        path, json={"pr_url": "https://github.com/acme/widgets/pull/17", "add": [added]}
+    )
+    malformed = await client.post(path, json={"add": [added]})
+    await client.get(path, params={"pr_url": "https://github.com/acme/widgets/pull/17"})
+
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == detail
+    assert malformed.status_code == 400
+    # The server and the host tunnel both outwait the runner's label request budget.
+    assert timeouts == [routes_resources._PR_EDIT_PROXY_TIMEOUT_S] * 2
+    assert github_resource._PR_EDIT_REQUEST_SECONDS < routes_resources._PR_EDIT_PROXY_TIMEOUT_S
+    assert github_resource._PR_EDIT_REQUEST_SECONDS < _host_filesystem._FS_TIMEOUT_S
+    assert fake_runner.post_json_calls == [
+        (path, {"pr_url": "https://github.com/acme/widgets/pull/17", "add": [added], "remove": []})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_github_attachment_forwards_the_bytes_and_relays_the_refusal(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file's raw bytes reach the runner with the PR and name, under the upload wait."""
+    from omnigent.runner import github_resource
+    from omnigent.server.routes.sessions import routes_resources
+
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/attachments"
+    pr_url = "https://github.com/acme/widgets/pull/17"
+    asset = {
+        "object": "session.github.pr_attachment",
+        "url": "https://github.com/user-attachments/assets/1",
+    }
+    fake_runner = _FakeRunnerClient()
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    forwarded: list[tuple[str, dict[str, str], bytes, float | None]] = []
+    answers = [httpx.Response(200, json=asset), httpx.Response(400, json={"detail": "No push"})]
+
+    async def post(
+        url: str,
+        *,
+        params: dict[str, str],
+        content: bytes,
+        headers: dict[str, str],
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        assert headers == {"Content-Type": "application/octet-stream"}
+        forwarded.append((url, params, content, timeout))
+        return answers.pop(0)
+
+    fake_runner.post = post  # type: ignore[method-assign]
+    upload = {"file": ("shot.png", b"\x89PNG-bytes", "image/png")}
+
+    uploaded = await client.post(path, data={"pr_url": pr_url}, files=upload)
+    refused = await client.post(path, data={"pr_url": pr_url}, files=upload)
+    monkeypatch.setattr(routes_resources, "_MAX_PR_ATTACHMENT_BYTES", 4)
+    oversized = await client.post(path, data={"pr_url": pr_url}, files=upload)
+
+    assert (uploaded.status_code, uploaded.json()) == (200, asset)
+    assert (refused.status_code, refused.json()["detail"]) == (400, "No push")
+    assert oversized.status_code == 413
+    assert (
+        forwarded
+        == [
+            (
+                path,
+                {"pr_url": pr_url, "name": "shot.png"},
+                b"\x89PNG-bytes",
+                routes_resources._PR_ATTACHMENT_PROXY_TIMEOUT_S,
+            )
+        ]
+        * 2
+    )
+    assert (
+        github_resource._ATTACHMENT_REQUEST_SECONDS
+        < routes_resources._PR_ATTACHMENT_PROXY_TIMEOUT_S
+    )
+
+
+def test_pr_attachments_fit_one_tunnel_frame() -> None:
+    """The largest attachment, base64-encoded, fits a runner or host tunnel frame.
+
+    A bigger frame is refused with close code 1009, which drops every request on
+    that tunnel. The host's ``websockets.connect`` uses the same 100 MB limit.
+    """
+    from omnigent.runner import pr_resource
+    from omnigent.server.routes.sessions import routes_resources
+    from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
+
+    largest = routes_resources._MAX_PR_ATTACHMENT_BYTES
+    assert largest == pr_resource._MAX_VIDEO_ATTACHMENT_BYTES
+    encoded_length = 4 * -(-largest // 3)  # base64's exact output length
+    assert encoded_length < RUNNER_TUNNEL_MAX_MESSAGE_BYTES * 0.95
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "extra"), [("merge", {}), ("merge-as", {"account": "personal"})]
+)
+async def test_github_merge_relays_the_runner_refusal(
+    client: httpx.AsyncClient, route: str, extra: dict[str, str]
+) -> None:
+    """A refused merge keeps the runner's status and message, with the PR edit wait."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    path = f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/{route}"
+    detail = "The pull request's branch changed since the panel loaded."
+    fake_runner = _FakeRunnerClient(responses={path: (400, {"detail": detail})})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    timeouts: list[float | None] = []
+    proxy_post = fake_runner.post
+
+    async def post(url: str, *, json: Any = None, timeout: float | None = None) -> httpx.Response:
+        timeouts.append(timeout)
+        return await proxy_post(url, json=json, timeout=timeout)
+
+    fake_runner.post = post  # type: ignore[method-assign]
+    body = {
+        "pr_url": "https://github.com/acme/widgets/pull/17",
+        "merge_method": "merge",
+        "expected_head": "a" * 40,
+        **extra,
+    }
+
+    resp = await client.post(path, json={**body, "admin": True})
+
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == detail
+    assert timeouts == [routes_resources._PR_EDIT_PROXY_TIMEOUT_S]
+    # Only the known fields are forwarded.
+    assert fake_runner.post_json_calls == [(path, body)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", [None, "", " ", 7])
+async def test_github_merge_as_requires_an_account(
+    client: httpx.AsyncClient, account: object
+) -> None:
+    """Without an account to bind, merge-as is refused, never sent as a plain merge."""
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/merge-as"
+    fake_runner = _FakeRunnerClient(payload={"object": "session.github.pr_merge"})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    body = {
+        "pr_url": "https://github.com/acme/widgets/pull/17",
+        "merge_method": "merge",
+        "expected_head": "a" * 40,
+        "account": account,
+    }
+
+    resp = await client.post(path, json=body)
+
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Expected an account to merge as"
+    assert fake_runner.post_json_calls == []
+
+
+@pytest.mark.asyncio
+async def test_github_changes_proxies_to_runner(client: httpx.AsyncClient) -> None:
+    """GET /resources/github/changes proxies the PR file list to the runner."""
+    fake_runner = _FakeRunnerClient(payload={"object": "list", "data": [], "has_more": False})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    params = {"head_sha": "a" * 40, "base_sha": "b" * 40}
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/changes", params=params
+    )
+
+    assert resp.status_code == 200
+    assert (
+        "GET",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/changes",
+    ) in fake_runner.calls
+    assert params in fake_runner.get_params
+
+
+@pytest.mark.asyncio
+async def test_github_pr_diff_proxies_whole_patch(client: httpx.AsyncClient) -> None:
+    """GET /resources/github/diff (no path) proxies the whole-PR patch."""
+    payload = {"object": "session.github.pr_diff", "patch": "diff --git a/x b/x\n"}
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/diff")
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert (
+        "GET",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/diff",
+    ) in fake_runner.calls
+
+
+@pytest.mark.asyncio
+async def test_github_commit_diff_forwards_the_commit_to_the_runner(
+    client: httpx.AsyncClient,
+) -> None:
+    """GET /resources/github/commit-diff?commit_sha=... proxies that one commit's patch."""
+    payload = {"object": "session.github.pr_diff", "patch": "commit patch\n"}
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    commit = "c" * 40
+
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/commit-diff",
+        params={"commit_sha": commit},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert {"commit_sha": commit} in fake_runner.get_params
+    assert (
+        "GET",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/commit-diff",
+    ) in fake_runner.calls
+
+
+@pytest.mark.asyncio
+async def test_github_compare_diff_forwards_both_commits_to_the_runner(
+    client: httpx.AsyncClient,
+) -> None:
+    """GET /resources/github/compare-diff proxies the head and the picked commit."""
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/compare-diff"
+    payload = {"object": "session.github.pr_diff", "patch": "through head\n"}
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    head, start = "a" * 40, "c" * 40
+
+    resp = await client.get(path, params={"head_sha": head, "from_sha": start})
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert {"head_sha": head, "from_sha": start} in fake_runner.get_params
+    assert ("GET", path) in fake_runner.calls
+
+
+@pytest.mark.asyncio
+async def test_github_commit_diff_on_a_runner_without_the_route_is_not_a_whole_pr_patch(
+    client: httpx.AsyncClient,
+) -> None:
+    """A runner that predates the commit route answers 404, never the whole-PR patch."""
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/commit-diff"
+    fake_runner = _FakeRunnerClient(
+        responses={path: (404, {"detail": "Not Found"})},
+        payload={"object": "session.github.pr_diff", "patch": "whole PR patch"},
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(path, params={"commit_sha": "c" * 40})
+
+    assert resp.status_code == 404
+    assert "whole PR patch" not in resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "params", "detail"),
+    [
+        ("commits", {}, "Expected head_sha to be a full commit SHA"),
+        (
+            "commits",
+            {"head_sha": "a" * 40},
+            "The pull request changed; refresh to see its latest revision.",
+        ),
+        ("commit-diff", {"commit_sha": "abc"}, "Expected commit_sha to be a full commit SHA"),
+        (
+            "commit-diff",
+            {"commit_sha": "e" * 40},
+            "That commit is not part of the selected pull request.",
+        ),
+    ],
+)
+async def test_github_commit_rejections_keep_the_runner_status_and_detail(
+    client: httpx.AsyncClient, resource: str, params: dict[str, str], detail: str
+) -> None:
+    """A runner 400 keeps its status and detail; the public route must not flatten it to 502."""
+    path = f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/{resource}"
+    fake_runner = _FakeRunnerClient(responses={path: (400, {"detail": detail})})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(path, params={"pr_url": "https://github.com/a/b/pull/1", **params})
+
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": detail}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_path", "status"),
+    [
+        (None, 200),
+        ("old/%2F #?.py", 200),
+        ("folder/../old.py", 400),
+        ("folder//old.py", 400),
+        ("", 400),
+        ("/old.py", 400),
+    ],
+)
+async def test_github_diff_proxies_path_and_base(
+    client: httpx.AsyncClient, previous_path: str | None, status: int
+) -> None:
+    """GET /resources/github/diff/{path} proxies the path + base to the runner."""
+    payload = {
+        "object": "session.github.file_diff",
+        "path": "src/app.py",
+        "before": "old",
+        "after": "new",
+    }
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    params = {"base": "main"}
+    if previous_path is not None:
+        params["previous_path"] = previous_path
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/diff/src/app.py",
+        params=params,
+    )
+
+    assert resp.status_code == status, resp.text
+    if status == 400:
+        assert fake_runner.calls == []
+        return
+    assert resp.json() == payload
+    assert (
+        "GET",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/diff/src/app.py",
+    ) in fake_runner.calls
+    assert params in fake_runner.get_params
 
 
 @pytest.mark.asyncio
@@ -1669,12 +4357,12 @@ async def test_files_appear_in_unified_inventory(
 ) -> None:
     """Uploaded files appear in GET /resources with type 'file'."""
     upload = await file_client.post(
-        "/v1/sessions/conv_local/resources/files",
+        "/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources/files",
         files={"file": ("report.txt", b"data", "text/plain")},
     )
     file_id = upload.json()["id"]
 
-    resp = await file_client.get("/v1/sessions/conv_local/resources")
+    resp = await file_client.get("/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources")
     assert resp.status_code == 200
     body = resp.json()
     ids = [r["id"] for r in body["data"]]
@@ -1682,7 +4370,7 @@ async def test_files_appear_in_unified_inventory(
     file_resource = next(r for r in body["data"] if r["id"] == file_id)
     assert file_resource["type"] == "file"
     assert file_resource["object"] == "session.resource"
-    assert file_resource["session_id"] == "conv_local"
+    assert file_resource["session_id"] == "5d29bee4350489d66feafecfebd94a97"
 
 
 @pytest.mark.asyncio
@@ -1693,22 +4381,22 @@ async def test_delete_for_session_cleans_up_all_files(
     """delete_all_for_session removes all session files."""
     for name in ("a.txt", "b.txt", "c.txt"):
         await file_client.post(
-            "/v1/sessions/conv_proxy/resources/files",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
             files={"file": (name, b"data", "text/plain")},
         )
 
     list_resp = await file_client.get(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
     )
     assert len(list_resp.json()["data"]) == 3
 
     # Use the injected file_store fixture directly — no closure
     # introspection needed.
-    deleted_ids = file_store.delete_all_for_session("conv_proxy")
+    deleted_ids = file_store.delete_all_for_session("79b22ebd2309e48fdeb450c65611d51b")
     assert len(deleted_ids) == 3
 
     list_after = await file_client.get(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
     )
     assert len(list_after.json()["data"]) == 0
 
@@ -1729,24 +4417,24 @@ def test_resource_lifecycle_event_schemas_in_union() -> None:
         {
             "type": "session.resource.created",
             "resource": {
-                "id": "file_abc",
+                "id": "2e6cfcecf239b5c4a5e4548682173207",
                 "object": "session.resource",
                 "type": "file",
-                "session_id": "conv_1",
+                "session_id": "8e32600337d08f59ad381caf96a90659",
                 "name": "test.txt",
                 "metadata": {},
             },
         }
     )
     assert isinstance(created, SessionResourceCreatedEvent)
-    assert created.resource["id"] == "file_abc"
+    assert created.resource["id"] == "2e6cfcecf239b5c4a5e4548682173207"
 
     deleted = adapter.validate_python(
         {
             "type": "session.resource.deleted",
             "resource_id": "terminal_bash_s1",
             "resource_type": "terminal",
-            "session_id": "conv_1",
+            "session_id": "8e32600337d08f59ad381caf96a90659",
         }
     )
     assert isinstance(deleted, SessionResourceDeletedEvent)
@@ -1824,7 +4512,7 @@ async def test_filesystem_list_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem",
     )
     assert resp.status_code == 200
     assert resp.json()["object"] == "list"
@@ -1832,7 +4520,7 @@ async def test_filesystem_list_proxies_to_runner(
     assert fake_runner.calls == [
         (
             "GET",
-            "/v1/sessions/conv_proxy/resources/environments/default/filesystem?limit=20&order=desc",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem?limit=20&order=desc",
         ),
     ]
 
@@ -1846,7 +4534,7 @@ async def test_filesystem_list_forwards_custom_limit_and_order(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem?limit=1000&order=asc",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem?limit=1000&order=asc",
     )
 
     assert resp.status_code == 200
@@ -1854,7 +4542,7 @@ async def test_filesystem_list_forwards_custom_limit_and_order(
     assert fake_runner.calls == [
         (
             "GET",
-            "/v1/sessions/conv_proxy/resources/environments/default/filesystem?limit=1000&order=asc",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem?limit=1000&order=asc",
         ),
     ]
 
@@ -1868,7 +4556,7 @@ async def test_filesystem_list_forwards_after_cursor(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem"
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem"
         "?limit=100&order=asc&after=README.md",
     )
 
@@ -1890,7 +4578,7 @@ async def test_filesystem_list_forwards_before_cursor(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem"
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem"
         "?limit=50&order=asc&before=src",
     )
 
@@ -1910,7 +4598,7 @@ async def test_filesystem_list_omits_absent_cursors(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem?limit=50",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem?limit=50",
     )
 
     assert resp.status_code == 200
@@ -1931,7 +4619,7 @@ async def test_filesystem_path_forwards_pagination_params(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem/src"
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/src"
         "?limit=1000&order=asc",
     )
 
@@ -1952,7 +4640,7 @@ async def test_filesystem_path_omits_absent_cursors(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem/src"
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/src"
         "?limit=100&order=asc",
     )
 
@@ -1962,6 +4650,80 @@ async def test_filesystem_path_omits_absent_cursors(
     # proxied URL — "after=None" or "before=None" would break the runner.
     assert "after" not in forwarded_url
     assert "before" not in forwarded_url
+
+
+@pytest.mark.asyncio
+async def test_filesystem_base_host_forwards_an_absolute_path(
+    client: httpx.AsyncClient,
+) -> None:
+    """``?base=host`` reads a bare ``{path}`` as an absolute host path and
+    forwards it to the runner ``%2F``-encoded.
+
+    This is the wire form that survives a reverse proxy which merges the ``//``
+    the old leading-``%2F`` marker decoded to (the Databricks Apps front door
+    does exactly that). The path arrives here with literal slashes and no
+    leading marker; ``base=host`` is what restores its absoluteness, so a
+    directory above the workspace lists instead of showing an empty tree.
+    """
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        "/filesystem/Users/me/reports?limit=1000&order=asc&base=host",
+    )
+
+    assert resp.status_code == 200
+    forwarded_url = fake_runner.calls[0][1]
+    # The runner receives an absolute path: the leading slash re-added and
+    # sent as %2F, interior slashes literal.
+    assert "/filesystem/%2FUsers/me/reports?" in forwarded_url
+
+
+@pytest.mark.asyncio
+async def test_filesystem_bare_path_without_base_is_workspace_relative(
+    client: httpx.AsyncClient,
+) -> None:
+    """Without ``base=host`` a bare ``{path}`` stays workspace-relative.
+
+    This is the exact shape a slash-merging proxy produced from the old
+    absolute wire form — the regression. Pinned as the contrast that documents
+    why ``base=host`` is load-bearing: the runner must NOT receive a ``%2F``
+    absolute path here.
+    """
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        "/filesystem/Users/me/reports?limit=1000&order=asc",
+    )
+
+    assert resp.status_code == 200
+    forwarded_url = fake_runner.calls[0][1]
+    assert "/filesystem/Users/me/reports?" in forwarded_url
+    assert "%2F" not in forwarded_url
+
+
+@pytest.mark.asyncio
+async def test_filesystem_root_base_host_forwards_filesystem_root(
+    client: httpx.AsyncClient,
+) -> None:
+    """``?base=host`` on the no-path route browses the filesystem root, not the
+    workspace root: navigating up to ``/`` must not silently show the workspace.
+    """
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        "/filesystem?limit=1000&order=asc&base=host",
+    )
+
+    assert resp.status_code == 200
+    forwarded_url = fake_runner.calls[0][1]
+    # Root reconstructs to "/" -> %2F with an empty remainder.
+    assert "/filesystem/%2F?" in forwarded_url
 
 
 @pytest.mark.asyncio
@@ -1981,10 +4743,379 @@ async def test_filesystem_read_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem/hello.txt",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/hello.txt",
     )
     assert resp.status_code == 200
     assert resp.json()["content"] == "hello world"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("windows_single_slash", [True, False])
+@pytest.mark.parametrize(
+    ("path", "query", "status"),
+    [
+        ("", {"scope": "workspace"}, 200),
+        ("", {"scope": "workspace", "base": "host"}, 400),
+        ("/sample.png", {"scope": "workspace", "base": "host"}, 400),
+        ("/C:/workspace/sample.png", {"scope": "workspace"}, 400),
+        ("/sample.png", {"scope": "reach"}, 422),
+    ],
+)
+async def test_filesystem_workspace_scope_validates_the_request(
+    client: httpx.AsyncClient,
+    path: str,
+    query: dict[str, str],
+    status: int,
+    windows_single_slash: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not windows_single_slash:
+        # Python 3.13+ does not consider a single leading slash Windows-absolute.
+        original_isabs = ntpath.isabs
+        monkeypatch.setattr(
+            ntpath,
+            "isabs",
+            lambda path: (
+                original_isabs(path) and not (path.startswith("/") and not path.startswith("//"))
+            ),
+        )
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    response = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        f"/filesystem{path}",
+        params=query,
+    )
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.headers["X-Omnigent-File-Scope"] == "workspace"
+        assert response.headers["Access-Control-Expose-Headers"] == "X-Omnigent-File-Scope"
+    else:
+        assert fake_runner.calls == []
+        assert "X-Omnigent-File-Scope" not in response.headers
+
+
+@contextlib.asynccontextmanager
+async def _runner_app_client(runner: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """Route session resources to a stub runner app over a real httpx client.
+
+    The download proxy streams through ``build_request``/``send`` rather
+    than the canned ``get`` the fake client answers, so it needs a client
+    with real transport semantics.
+
+    :param runner: Stub runner app serving the filesystem route.
+    :returns: The client bound to the stub, installed as the runner router.
+    """
+    transport = httpx.ASGITransport(app=runner)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as runner_http:
+        set_runner_router(_FakeRunnerRouter(runner_http))  # type: ignore[arg-type]
+        yield runner_http
+
+
+_FS_ROUTE = (
+    "/v1/sessions/{session_id}/resources/environments/{environment_id}"
+    "/filesystem/{relative_path:path}"
+)
+_DOWNLOAD_URL = (
+    "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+    "/filesystem/data/big.bin?download=true"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, "workspace"])
+@pytest.mark.parametrize("range_header", [None, "bytes=4096-8191", "bytes=16384-"])
+async def test_filesystem_download_streams_runner_attachment(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+    scope: str | None,
+    range_header: str | None,
+) -> None:
+    """``?download=true`` forwards the runner's attachment and headers verbatim.
+
+    The download URL is assembled separately from the listing/read URL, so
+    this also pins that the owner's workspace-relative download carries the
+    ``scope=reach`` mark the runner needs to follow an outward symlink.
+    """
+    payload = bytes(range(256)) * 64
+    (tmp_path / "big.bin").write_bytes(payload)
+    runner = FastAPI()
+    seen: list[tuple[str, bool, str | None]] = []
+
+    @runner.get(_FS_ROUTE)
+    async def _serve(
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        download: bool = False,
+        scope: str | None = None,
+    ) -> FileResponse:
+        del session_id, environment_id
+        seen.append((relative_path, download, scope))
+        return FileResponse(
+            tmp_path / "big.bin",
+            filename="big.bin",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async with _runner_app_client(runner):
+        resp = await client.get(
+            _DOWNLOAD_URL + (f"&scope={scope}" if scope else ""),
+            headers={"Range": range_header} if range_header else {},
+        )
+
+    assert seen == [("data/big.bin", True, scope or "reach")]
+    if range_header == "bytes=16384-":
+        assert resp.status_code == 416
+        assert resp.headers["content-range"] == f"bytes */{len(payload)}"
+        return
+    assert resp.status_code == (206 if range_header else 200)
+    expected = payload[4096:8192] if range_header else payload
+    assert resp.content == expected
+    assert resp.headers["content-disposition"] == 'attachment; filename="big.bin"'
+    assert resp.headers["content-length"] == str(len(expected))
+    assert resp.headers["accept-ranges"] == "bytes"
+    if range_header:
+        assert resp.headers["content-range"] == f"bytes 4096-8191/{len(payload)}"
+    assert "content-encoding" not in resp.headers
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers.get("X-Omnigent-File-Scope") == scope
+
+
+@pytest.mark.asyncio
+async def test_filesystem_download_rejects_runner_without_download_support(
+    client: httpx.AsyncClient,
+) -> None:
+    """A runner that ignores ``download`` answers the capped JSON envelope.
+
+    Serving that would truncate silently, so the proxy fails loudly instead.
+    """
+    runner = FastAPI()
+
+    @runner.get(_FS_ROUTE)
+    async def _serve(session_id: str, environment_id: str, relative_path: str) -> JSONResponse:
+        del session_id, environment_id, relative_path
+        return JSONResponse(
+            {
+                "object": "session.environment.filesystem.file_content",
+                "content": "partial",
+                "truncated": True,
+            }
+        )
+
+    async with _runner_app_client(runner):
+        resp = await client.get(_DOWNLOAD_URL)
+
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "runner_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_status", "code"),
+    [(404, "path_not_found"), (400, "invalid_path"), (403, "path_unreachable")],
+)
+async def test_filesystem_download_forwards_runner_errors(
+    client: httpx.AsyncClient,
+    runner_status: int,
+    code: str,
+) -> None:
+    """A missing, directory, or out-of-grant path keeps the runner's status and code."""
+    runner = FastAPI()
+
+    @runner.get(_FS_ROUTE)
+    async def _serve(session_id: str, environment_id: str, relative_path: str) -> JSONResponse:
+        del session_id, environment_id, relative_path
+        return JSONResponse(
+            status_code=runner_status,
+            content={"error": {"code": code, "message": "nope"}},
+        )
+
+    async with _runner_app_client(runner):
+        resp = await client.get(_DOWNLOAD_URL)
+
+    assert resp.status_code == runner_status
+    assert resp.json()["error"] == {"code": code, "message": "nope"}
+
+
+@pytest.mark.asyncio
+async def test_filesystem_download_missing_session_agent_returns_typed_410(
+    client: httpx.AsyncClient,
+) -> None:
+    """A runner 410 ``session_agent_missing`` on download is typed and sanitized.
+
+    The session's bound agent was deleted or rebound — a session-lifecycle
+    condition. The download proxy re-derives the typed 410 with the fixed
+    client-safe message instead of forwarding the runner's raw resolver
+    text (which names the resolver and the raw agent id) verbatim.
+    """
+    runner = FastAPI()
+
+    @runner.get(_FS_ROUTE)
+    async def _serve(session_id: str, environment_id: str, relative_path: str) -> JSONResponse:
+        del session_id, environment_id, relative_path
+        return JSONResponse(
+            status_code=410,
+            content={
+                "error": {
+                    "code": "session_agent_missing",
+                    "message": (
+                        "session spec resolver: agent 'ag_gone' for "
+                        "session 'conv_test' was not found"
+                    ),
+                }
+            },
+        )
+
+    async with _runner_app_client(runner):
+        resp = await client.get(_DOWNLOAD_URL)
+
+    assert resp.status_code == 410
+    body = resp.json()
+    assert body["error"]["code"] == "session_agent_missing"
+    message = body["error"]["message"]
+    assert "session spec resolver" not in message
+    assert "ag_gone" not in message
+    assert "no longer exists" in message
+
+
+@pytest.mark.asyncio
+async def test_filesystem_write_missing_session_agent_returns_typed_410(
+    client: httpx.AsyncClient,
+) -> None:
+    """A runner 410 ``session_agent_missing`` on a mutation is typed and sanitized.
+
+    Same lifecycle condition as the read/download paths: the mutation proxy
+    re-derives the typed 410 with the fixed client-safe message instead of
+    forwarding the runner's raw resolver text verbatim.
+    """
+    path = (
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        "/filesystem/new.txt"
+    )
+    fake_runner = _FakeRunnerClient(
+        responses={
+            path: (
+                410,
+                {
+                    "error": {
+                        "code": "session_agent_missing",
+                        "message": (
+                            "session spec resolver: agent 'ag_gone' for "
+                            "session 'conv_test' was not found"
+                        ),
+                    }
+                },
+            ),
+        },
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.put(path, json={"content": "hello", "encoding": "utf-8"})
+
+    assert resp.status_code == 410
+    body = resp.json()
+    assert body["error"]["code"] == "session_agent_missing"
+    message = body["error"]["message"]
+    assert "session spec resolver" not in message
+    assert "ag_gone" not in message
+    assert "no longer exists" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "download", "write"])
+async def test_filesystem_forwards_a_literal_percent_still_encoded(
+    client: httpx.AsyncClient,
+    operation: str,
+) -> None:
+    """A name the server decoded to a literal ``%2F`` reaches the runner as that name.
+
+    Forwarded verbatim it would decode once more into an absolute path,
+    past the owner-only gate the server applied at workspace level.
+    """
+    runner = FastAPI()
+    seen: list[str] = []
+
+    @runner.get(_FS_ROUTE)
+    @runner.put(_FS_ROUTE)
+    async def _serve(session_id: str, environment_id: str, relative_path: str) -> JSONResponse:
+        del session_id, environment_id
+        seen.append(relative_path)
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"code": "path_not_found", "message": "nope"}},
+        )
+
+    url = (
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        "/filesystem/%252Fetc/passwd"
+    )
+    async with _runner_app_client(runner):
+        if operation == "write":
+            await client.put(url, json={"content": "x", "encoding": "utf-8"})
+        else:
+            await client.get(url, params={"download": "true"} if operation == "download" else None)
+
+    assert seen == ["%2Fetc/passwd"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "environments/default/filesystem",
+        "environments/default/diff",
+        "github/diff",
+        "environments/default/search",
+    ],
+)
+@pytest.mark.parametrize("name", ["docs/release #1?.md", "notes/%2Fdata.txt"])
+async def test_resource_reads_preserve_literal_paths(
+    client: httpx.AsyncClient, resource: str, name: str
+) -> None:
+    runner = FastAPI()
+    seen: list[tuple[str, str]] = []
+
+    @runner.get(f"/v1/sessions/{{session_id}}/resources/{resource}/{{relative_path:path}}")
+    async def serve(request: Request, session_id: str, relative_path: str) -> JSONResponse:
+        del session_id
+        seen.append((relative_path, request.query_params.get("q", "")))
+        return JSONResponse({"path": relative_path})
+
+    base = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources"
+    async with _runner_app_client(runner):
+        response = await client.get(f"{base}/{resource}/{quote(name)}", params={"q": "notes"})
+    assert response.status_code == 200, response.text
+    assert seen == [(name, "notes" if resource.endswith("search") else "")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,resource",
+    [
+        ("GET", "environments/default/filesystem"),
+        ("PUT", "environments/default/filesystem"),
+        ("PATCH", "environments/default/filesystem"),
+        ("DELETE", "environments/default/filesystem"),
+        ("GET", "environments/default/diff"),
+        ("GET", "github/diff"),
+        ("GET", "environments/default/search"),
+    ],
+)
+async def test_resource_paths_reject_parent_segments_before_forwarding(
+    client: httpx.AsyncClient, method: str, resource: str
+) -> None:
+    runner = _FakeRunnerClient(payload={})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    base = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources"
+    response = await client.request(
+        method,
+        f"{base}/{resource}/folder/%2E%2E/notes.txt",
+        params={"q": "notes"},
+        json={"content": "notes", "encoding": "utf-8", "old_text": "old", "new_text": "new"},
+    )
+    assert response.status_code == 400, response.text
+    assert runner.calls == []
 
 
 @pytest.mark.asyncio
@@ -1996,14 +5127,147 @@ async def test_filesystem_write_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.put(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem/new.txt",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/new.txt",
         json={"content": "hello", "encoding": "utf-8"},
     )
     assert resp.status_code == 200
     assert resp.json()["created"] is True
     assert fake_runner.calls == [
-        ("PUT", "/v1/sessions/conv_proxy/resources/environments/default/filesystem/new.txt"),
+        (
+            "PUT",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/new.txt",
+        ),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first_wake", [False, True])
+@pytest.mark.parametrize("operation", ["save", "download"])
+async def test_filesystem_operation_reconnects_runner_on_live_host(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_first_wake: bool,
+    operation: str,
+) -> None:
+    """Save and Download reconnect before forwarding, including Retry after a failed wake."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    store = app.state.test_conversation_store
+    conv = store._conversations[session_id]
+    conv.host_id = "host_save"
+    conv.runner_id = "runner_old"
+    conv.workspace = "/workspace"
+    registry = app.state.test_host_registry
+    app.state.host_registry = registry
+    registry.register(
+        conv.host_id,
+        object(),  # type: ignore[arg-type]
+        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="save-host"),
+        owner=None,
+    )
+    payload = bytes(range(256))
+    (tmp_path / "download.bin").write_bytes(payload)
+    runner = FastAPI()
+    runner_calls: list[tuple[str, str]] = []
+
+    @runner.api_route(_FS_ROUTE, methods=["GET", "PUT"], response_model=None)
+    async def _serve(request: Request) -> FileResponse | JSONResponse:
+        runner_calls.append((request.method, request.url.path))
+        if request.method == "GET":
+            assert request.query_params["download"] == "true"
+            return FileResponse(tmp_path / "download.bin", filename="download.bin")
+        return JSONResponse(_fs_write_payload())
+
+    connected = False
+
+    class _SleepingRouter(_FakeRunnerRouter):
+        def client_for_session_resources(
+            self, session_id: str, *, conversation: Conversation | None = None
+        ) -> _RoutedRunner:
+            if not connected:
+                raise OmnigentError("runner disconnected", code=ErrorCode.RUNNER_UNAVAILABLE)
+            assert conversation is not None and conversation.runner_id == "runner_new"
+            return super().client_for_session_resources(session_id, conversation=conversation)
+
+    attempts = 0
+
+    async def _launch(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal connected, attempts
+        attempts += 1
+        assert runner_calls == []
+        if fail_first_wake and attempts == 1:
+            raise OmnigentError("wake timed out", code=ErrorCode.RUNNER_UNAVAILABLE)
+        # Recovery replaces the row: forwarding with the old binding would fail.
+        store._conversations[session_id] = replace(conv, runner_id="runner_new")
+        connected = True
+        return SimpleNamespace(runner_id="runner_new", error_code=None, error=None)
+
+    async def _wait(*_args: Any, **kwargs: Any) -> Any:
+        assert kwargs["runner_id"] == "runner_new"
+        assert connected
+        return fake_runner
+
+    async def _no_managed_wake(**_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0)
+    monkeypatch.setattr(
+        orchestration, "_maybe_wake_stale_resumable_managed_sandbox", _no_managed_wake
+    )
+    monkeypatch.setattr(orchestration, "_launch_runner_on_host", _launch)
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", _wait)
+    url = f"/v1/sessions/{session_id}/resources/environments/default/filesystem/new.txt"
+    body = {"content": "edited without a chat message", "encoding": "utf-8"}
+
+    method = "PUT" if operation == "save" else "GET"
+    request_kwargs = {"json": body} if operation == "save" else {"params": {"download": "true"}}
+    async with _runner_app_client(runner) as fake_runner:
+        set_runner_router(_SleepingRouter(fake_runner))  # type: ignore[arg-type]
+        if fail_first_wake:
+            failed = await client.request(method, url, **request_kwargs)
+            assert failed.status_code == 503
+            assert failed.json()["error"]["message"] == "wake timed out"
+            assert runner_calls == []
+
+        response = await client.request(method, url, **request_kwargs)
+    assert response.status_code == 200, response.text
+    if operation == "download":
+        assert response.content == payload
+        assert response.headers["content-disposition"] == 'attachment; filename="download.bin"'
+    assert runner_calls == [(method, url)]
+    assert attempts == (2 if fail_first_wake else 1)
+    assert store.appended_items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["save", "download"])
+async def test_filesystem_operation_authorizes_before_reconnecting(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """An invalid session must not trigger runner recovery."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.routes.sessions import routes_resources
+
+    wake = AsyncMock()
+    monkeypatch.setattr(routes_resources, "ensure_runner_connected", wake)
+    url = "/v1/sessions/missing/resources/environments/default/filesystem/new.txt"
+    response = (
+        await client.put(url, json={"content": "hello", "encoding": "utf-8"})
+        if operation == "save"
+        else await client.get(url, params={"download": "true"})
+    )
+    assert response.status_code == 404
+    wake.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2013,12 +5277,14 @@ async def test_filesystem_write_publishes_changed_files_invalidation(
     """Successful filesystem writes publish a session filesystem invalidation."""
     fake_runner = _FakeRunnerClient(payload=_fs_write_payload())
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
-    stream = session_stream.subscribe("conv_proxy", ready_event={"type": "test.ready"})
+    stream = session_stream.subscribe(
+        "79b22ebd2309e48fdeb450c65611d51b", ready_event={"type": "test.ready"}
+    )
     try:
         assert await anext(stream) == {"type": "test.ready"}
 
         resp = await client.put(
-            "/v1/sessions/conv_proxy/resources/environments/default/filesystem/new.txt",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/new.txt",
             json={"content": "hello", "encoding": "utf-8"},
         )
         event = await asyncio.wait_for(anext(stream), timeout=1)
@@ -2028,7 +5294,7 @@ async def test_filesystem_write_publishes_changed_files_invalidation(
     assert resp.status_code == 200
     assert event == {
         "type": "session.changed_files.invalidated",
-        "session_id": "conv_proxy",
+        "session_id": "79b22ebd2309e48fdeb450c65611d51b",
         "environment_id": "default",
     }
 
@@ -2042,13 +5308,16 @@ async def test_filesystem_edit_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.patch(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem/hello.txt",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/hello.txt",
         json={"old_text": "hello", "new_text": "goodbye"},
     )
     assert resp.status_code == 200
     assert resp.json()["replacements"] == 1
     assert fake_runner.calls == [
-        ("PATCH", "/v1/sessions/conv_proxy/resources/environments/default/filesystem/hello.txt"),
+        (
+            "PATCH",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/hello.txt",
+        ),
     ]
 
 
@@ -2061,7 +5330,7 @@ async def test_filesystem_delete_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.delete(
-        "/v1/sessions/conv_proxy/resources/environments/default/filesystem/old.txt",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/old.txt",
     )
     assert resp.status_code == 200
     assert resp.json()["deleted"] is True
@@ -2076,7 +5345,7 @@ async def test_filesystem_proxy_validates_session(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        "/v1/sessions/conv_missing/resources/environments/default/filesystem",
+        "/v1/sessions/5eca720dc2bc6cdc3a99028d7bd0f917/resources/environments/default/filesystem",
     )
     assert resp.status_code == 404
     assert not fake_runner.calls
@@ -2109,7 +5378,7 @@ async def test_shell_proxies_to_runner(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.post(
-        "/v1/sessions/conv_proxy/resources/environments/default/shell",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/shell",
         json={"command": "echo hello"},
     )
     assert resp.status_code == 200
@@ -2119,9 +5388,80 @@ async def test_shell_proxies_to_runner(
     assert body["exit_code"] == 0
     assert body["timed_out"] is False
     assert fake_runner.calls == [
-        ("POST", "/v1/sessions/conv_proxy/resources/environments/default/shell"),
+        (
+            "POST",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/shell",
+        ),
     ]
     assert published == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "response_body", "kind"),
+    [
+        (502, "", "empty"),
+        (503, "private-upstream-body", "invalid_json"),
+        (403, "private-upstream-body", "invalid_json"),
+        (200, "private-upstream-body", "invalid_json"),
+        (200, "[]", "non_object"),
+    ],
+    ids=["empty-gateway-error", "unavailable", "forbidden", "non-json-success", "array-success"],
+)
+@pytest.mark.parametrize(
+    ("method", "resource_path", "body"),
+    [
+        ("POST", "shell", {"command": "private-shell-command"}),
+        ("PUT", "filesystem/new.txt", {"content": "private-file-content"}),
+        ("PATCH", "filesystem/existing.txt", {"old_text": "old", "new_text": "new"}),
+        ("DELETE", "filesystem/old.txt", None),
+    ],
+)
+async def test_resource_mutation_invalid_response_preserves_status_without_replaying(
+    client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    response_body: str,
+    kind: str,
+    method: str,
+    resource_path: str,
+    body: dict[str, Any] | None,
+) -> None:
+    """Unreadable replies retain error status, safe evidence and mutation uncertainty."""
+    path = (
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/"
+        + resource_path
+    )
+    fake_runner = _FakeRunnerClient(
+        text_responses={
+            path: (
+                status,
+                response_body,
+                {"content-type": "private-content-type", "x-request-id": "private-request-id"},
+            )
+        }
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.ERROR):
+        response = await client.request(method, path, json=body)
+
+    assert response.status_code == (status if status >= 400 else 502)
+    assert "operation may have completed" in response.json()["detail"]
+    assert fake_runner.calls == [(method, path)]
+    records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_resource_response_invalid"
+    ]
+    assert len(records) == 1
+    attributes = records[0].attributes
+    assert attributes["http_status"] == status
+    assert attributes["method"] == method
+    assert attributes["response_kind"] == kind
+    assert attributes["response_bytes"] == len(response_body)
+    assert attributes["content_type"] == "other"
+    assert "private-" not in response.text + records[0].getMessage() + json.dumps(attributes)
 
 
 # ── Conversation deletion cleanup test ───────────────────────────
@@ -2135,18 +5475,18 @@ async def test_session_file_cleanup_on_delete(
 ) -> None:
     """Session file cleanup removes metadata and artifact bytes."""
     upload = await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("cleanup.txt", b"session data", "text/plain")},
     )
     file_id = upload.json()["id"]
     assert artifact_store.get(file_id) is not None
 
-    deleted_ids = file_store.delete_all_for_session("conv_proxy")
+    deleted_ids = file_store.delete_all_for_session("79b22ebd2309e48fdeb450c65611d51b")
     assert file_id in deleted_ids
     for fid in deleted_ids:
         artifact_store.delete(fid)
 
-    assert file_store.get(file_id, session_id="conv_proxy") is None
+    assert file_store.get(file_id, session_id="79b22ebd2309e48fdeb450c65611d51b") is None
     assert file_id not in artifact_store._blobs
 
 
@@ -2160,7 +5500,7 @@ async def test_file_upload_persists_resource_event(
 ) -> None:
     """Uploading a file persists a resource_event conversation item."""
     await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("persist.txt", b"data", "text/plain")},
     )
 
@@ -2178,14 +5518,14 @@ async def test_file_delete_persists_resource_event(
 ) -> None:
     """Deleting a file persists a resource_event conversation item."""
     upload = await file_client.post(
-        "/v1/sessions/conv_proxy/resources/files",
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("del.txt", b"gone", "text/plain")},
     )
     file_id = upload.json()["id"]
     file_conv_store.appended_items.clear()
 
     await file_client.delete(
-        f"/v1/sessions/conv_proxy/resources/files/{file_id}",
+        f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}",
     )
 
     events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
@@ -2215,6 +5555,9 @@ class _FakeStreamCtx:
     async def __aexit__(self, *exc: object) -> bool:
         """Exit the context without suppressing exceptions."""
         return False
+
+    def raise_for_status(self) -> None:
+        """The scripted stream represents a successful HTTP response."""
 
     async def aiter_text(self) -> AsyncIterator[str]:
         """Yield each configured SSE frame string in order."""
@@ -2278,6 +5621,9 @@ class _ScriptedStreamCtx:
         """Exit the context without suppressing exceptions."""
         return False
 
+    def raise_for_status(self) -> None:
+        """The scripted stream represents a successful HTTP response."""
+
     async def aiter_text(self) -> AsyncIterator[str]:
         """Yield frame steps in order, running callable steps in between."""
         for step in self._steps:
@@ -2336,7 +5682,7 @@ async def test_relay_persists_terminal_resource_created_from_runner() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     events = [i for i in store.appended_items if i.type == "resource_event"]
     # Exactly one durable item — the created event. Zero would mean the
@@ -2350,7 +5696,37 @@ async def test_relay_persists_terminal_resource_created_from_runner() -> None:
     assert events[0].data.resource is not None
     assert events[0].data.resource["id"] == "terminal_zsh_s1"
     # Resource events thread on the session id (matches the REST path).
-    assert events[0].response_id == "conv_proxy"
+    assert events[0].response_id == "79b22ebd2309e48fdeb450c65611d51b"
+
+
+@pytest.mark.asyncio
+async def test_relay_does_not_persist_transient_terminal_resource_created() -> None:
+    """Retry recovery publishes terminal readiness without changing history."""
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    store = _ConversationStore()
+    client = _FakeStreamingRunnerClient(
+        [
+            _sse_frame(
+                {
+                    "type": "session.resource.created",
+                    "persist_resource_event": False,
+                    "resource": {
+                        "id": "terminal_claude_main",
+                        "type": "terminal",
+                        "name": "claude:main",
+                        "metadata": {"terminal_name": "claude", "session_key": "main"},
+                    },
+                }
+            ),
+            "data: [DONE]\n\n",
+        ]
+    )
+
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
+
+    events = [item for item in store.appended_items if item.type == "resource_event"]
+    assert events == []
 
 
 @pytest.mark.asyncio
@@ -2371,14 +5747,14 @@ async def test_relay_persists_terminal_resource_deleted_from_runner() -> None:
                     "type": "session.resource.deleted",
                     "resource_id": "terminal_zsh_s1",
                     "resource_type": "terminal",
-                    "session_id": "conv_proxy",
+                    "session_id": "79b22ebd2309e48fdeb450c65611d51b",
                 }
             ),
             "data: [DONE]\n\n",
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     events = [i for i in store.appended_items if i.type == "resource_event"]
     assert len(events) == 1, f"expected 1 resource_event, got {store.appended_items}"
@@ -2411,14 +5787,18 @@ async def test_relay_persists_failed_status_error_labels_from_runner() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     assert (
-        store._conversations["conv_proxy"].labels["omnigent.last_task_error_code"]
+        store._conversations["79b22ebd2309e48fdeb450c65611d51b"].labels[
+            "omnigent.last_task_error_code"
+        ]
         == "required_terminal_exited"
     )
     assert (
-        store._conversations["conv_proxy"].labels["omnigent.last_task_error_message"]
+        store._conversations["79b22ebd2309e48fdeb450c65611d51b"].labels[
+            "omnigent.last_task_error_message"
+        ]
         == "Required terminal exited unexpectedly"
     )
 
@@ -2454,9 +5834,11 @@ async def test_relay_truncates_long_error_message_before_persisting() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
-    stored = store._conversations["conv_proxy"].labels["omnigent.last_task_error_message"]
+    stored = store._conversations["79b22ebd2309e48fdeb450c65611d51b"].labels[
+        "omnigent.last_task_error_message"
+    ]
     assert len(stored) <= _LABEL_VALUE_MAX_LEN
 
 
@@ -2506,7 +5888,7 @@ async def test_relay_persists_routing_decision_before_assistant_output() -> None
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     # Arrival order is preserved, and the router item lands BEFORE the
     # assistant message. If the order flipped (or the routing item were
@@ -2519,7 +5901,6 @@ async def test_relay_persists_routing_decision_before_assistant_output() -> None
     # Every render field round-tripped through RoutingDecisionData on
     # persist — a parse failure would have dropped the item entirely.
     assert routing.data.model == "databricks-claude-opus-4-8"
-    assert routing.data.tier == "expensive"
     assert routing.data.applied is True
     assert routing.data.rationale == "multi-file refactor needs deep reasoning"
 
@@ -2541,7 +5922,7 @@ async def test_relay_routing_decision_live_event_carries_persisted_id() -> None:
     routing_seen = asyncio.Event()
 
     async def _consume() -> None:
-        async for event in session_stream.subscribe("conv_proxy"):
+        async for event in session_stream.subscribe("79b22ebd2309e48fdeb450c65611d51b"):
             published.append(event)
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "routing_decision":
@@ -2568,7 +5949,7 @@ async def test_relay_routing_decision_live_event_carries_persisted_id() -> None:
                 "data: [DONE]\n\n",
             ]
         )
-        await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+        await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
         await asyncio.wait_for(routing_seen.wait(), timeout=1)
     finally:
         consumer.cancel()
@@ -2626,7 +6007,7 @@ async def test_relay_drops_malformed_routing_decision() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     routing = [i for i in store.appended_items if i.type == "routing_decision"]
     # Empty-model frame dropped — zero persisted. A persisted item would
@@ -2664,7 +6045,7 @@ async def test_relay_does_not_persist_session_level_response_error() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     errors = [i for i in store.appended_items if i.type == "error"]
     assert errors == []
@@ -2714,7 +6095,7 @@ async def test_relay_persists_in_turn_response_error_once_from_runner() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     errors = [i for i in store.appended_items if i.type == "error"]
     # One durable error proves the first in-turn frame was persisted;
@@ -2743,7 +6124,7 @@ async def test_relay_dedupes_duplicate_error_persistence_but_forwards_live_frame
     live_errors_seen = asyncio.Event()
 
     async def _consume() -> None:
-        async for event in session_stream.subscribe("conv_proxy"):
+        async for event in session_stream.subscribe("79b22ebd2309e48fdeb450c65611d51b"):
             published.append(event)
             if len([item for item in published if item.get("type") == "response.error"]) == 2:
                 live_errors_seen.set()
@@ -2784,7 +6165,7 @@ async def test_relay_dedupes_duplicate_error_persistence_but_forwards_live_frame
             ]
         )
 
-        await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+        await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
         await asyncio.wait_for(live_errors_seen.wait(), timeout=1)
     finally:
         consumer.cancel()
@@ -2803,7 +6184,31 @@ async def test_relay_dedupes_duplicate_error_persistence_but_forwards_live_frame
 
 
 @pytest.mark.asyncio
-async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error() -> None:
+@pytest.mark.parametrize(
+    "failure_context",
+    [
+        pytest.param(None, id="legacy"),
+        pytest.param("malformed", id="malformed-context"),
+        pytest.param(
+            {
+                "failure_id": "err_synthetic_startup",
+                "failure_source": "native_terminal_start",
+                "exception_type": "RuntimeError",
+                "exception_cause_type": "FileNotFoundError",
+                "native_launch_os_errno": 2,
+                "native_launch_os_errno_name": "ENOENT",
+                "native_launch_code_origin": "omnigent.runner.native.orchestration.launch:42",
+                "origin": "forged",
+                "exception_message": "private launch path",
+            },
+            id="structured-context",
+        ),
+    ],
+)
+async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error(
+    caplog: pytest.LogCaptureFixture,
+    failure_context: object,
+) -> None:
     """Definitive native terminal failure consumes the user message quickly.
 
     The Omnigent server first asks the runner to ensure the native terminal.
@@ -2814,17 +6219,20 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     store = _ConversationStore()
-    conv = store.get_conversation("conv_claude")
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
     assert conv is not None
     client = _FakeRunnerClient(
         responses={
-            "/v1/sessions/conv_claude/resources/terminals": (
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals": (
                 500,
                 {
                     "error": {
                         "code": "native_terminal_start_failed",
                         "message": "Native Claude requires the 'claude' CLI on PATH.",
-                    }
+                    },
+                    **(
+                        {"failure_context": failure_context} if failure_context is not None else {}
+                    ),
                 },
             )
         }
@@ -2835,7 +6243,7 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
     )
 
     result = await _dispatch_session_event_to_runner(
-        "conv_claude",
+        "64a784c3aa907d1774f44313546947c6",
         conv,
         body,
         store,  # type: ignore[arg-type]
@@ -2849,7 +6257,7 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
     assert result.pending_id is None
     assert result.item_id is not None
     assert [call[0] for call in client.post_json_calls] == [
-        "/v1/sessions/conv_claude/resources/terminals"
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"
     ]
     messages = [i for i in store.appended_items if i.type == "message"]
     errors = [i for i in store.appended_items if i.type == "error"]
@@ -2866,32 +6274,55 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
     assert len(errors) == 1
     assert errors[0].data.code == "native_terminal_start_failed"
     assert errors[0].data.message == "Native Claude requires the 'claude' CLI on PATH."
+    [record] = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "session_turn_failed"
+    ]
+    assert record.attributes["origin"] == "native_terminal_boot_failed"
+    if isinstance(failure_context, dict):
+        assert record.attributes["failure_id"] == failure_context["failure_id"]
+        assert record.attributes["exception_cause_type"] == "FileNotFoundError"
+        assert record.attributes["native_launch_os_errno"] == "2"
+        assert record.attributes["native_launch_os_errno_name"] == "ENOENT"
+        assert record.attributes["native_launch_code_origin"].endswith(".launch:42")
+        assert "private launch path" not in str(record.attributes)
+    else:
+        assert "failure_id" not in record.attributes
 
 
 @pytest.mark.asyncio
-async def test_kiro_native_dispatch_forwards_without_persisting() -> None:
+@pytest.mark.parametrize("agent_revision", [None, "bundle.zip:mcp:selection-v2"])
+async def test_kiro_native_dispatch_forwards_without_persisting(
+    caplog: pytest.LogCaptureFixture,
+    agent_revision: str | None,
+) -> None:
     """Kiro web-chat input is mirrored by Kiro's session forwarder."""
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     pending_inputs.reset_for_tests()
     store = _ConversationStore()
-    conv = store.get_conversation("conv_kiro")
+    conv = store.get_conversation("823dbd1aab969b5a813fac59bb977a77")
     assert conv is not None
     client = _FakeRunnerClient()
     body = SessionEventInput(
         type="message",
-        data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}],
+            "stable_id": "a" * 32,
+        },
     )
+    caplog.set_level("INFO")
 
     try:
         result = await _dispatch_session_event_to_runner(
-            "conv_kiro",
+            "823dbd1aab969b5a813fac59bb977a77",
             conv,
             body,
             store,  # type: ignore[arg-type]
             client,  # type: ignore[arg-type]
             agent_name="kiro-native-ui",
+            agent_revision=agent_revision,
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
@@ -2901,42 +6332,147 @@ async def test_kiro_native_dispatch_forwards_without_persisting() -> None:
         assert result.pending_id is not None
         assert result.pending_id.startswith("pending_")
         assert [call[0] for call in client.post_json_calls] == [
-            "/v1/sessions/conv_kiro/resources/terminals",
-            "/v1/sessions/conv_kiro/events",
+            "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/resources/terminals",
+            "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/events",
         ]
-        pending = pending_inputs.snapshot_for("conv_kiro")
+        pending = pending_inputs.snapshot_for("823dbd1aab969b5a813fac59bb977a77")
         assert len(pending) == 1
         assert pending[0]["content"] == [{"type": "input_text", "text": "hello"}]
         assert store.appended_items == []
         forwarded = client.post_json_calls[1][1]
-        assert forwarded["agent_id"] == "ag_kiro"
+        assert forwarded["agent_id"] == "2c515637c67d0717ad0bebc2747b71bc"
+        if agent_revision is None:
+            assert "agent_revision" not in forwarded
+        else:
+            assert forwarded["agent_revision"] == agent_revision
         assert forwarded["model"] == "kiro-native-ui"
+        assert forwarded["input_stable_id"] == "a" * 32
+        assert forwarded["pending_id"] == result.pending_id
+        assert len(forwarded["delivery_attempt_id"]) == 32
+        assert forwarded["input_enqueued_at_ms"] > 0
+        repeated = await _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            body,
+            store,
+            client,  # type: ignore[arg-type]
+            agent_name="kiro-native-ui",
+            agent_revision=agent_revision,
+            file_store=None,
+            artifact_store=None,
+            created_by="alice@example.com",
+        )
+        assert repeated.pending_id == result.pending_id
+        assert len([call for call in client.post_json_calls if call[0].endswith("/events")]) == 1
+        events = {getattr(r, "event_name", None): r for r in caplog.records}
+        for event_name in (
+            "native_input_enqueued",
+            "turn_dispatched",
+            "native_input_retry_deduplicated",
+        ):
+            attrs = events[event_name].attributes
+            assert attrs["input_stable_id"] == "a" * 32
+            assert attrs["pending_id"] == result.pending_id
+            assert attrs["delivery_attempt_id"] == forwarded["delivery_attempt_id"]
+            assert "hello" not in repr(attrs)
     finally:
         pending_inputs.reset_for_tests()
 
 
 @pytest.mark.asyncio
-async def test_kiro_native_dispatch_clears_pending_when_injection_fails() -> None:
+async def test_codex_side_dispatch_forwards_without_pending_input_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A side-chat command bypasses the parent's pending-input queue."""
+    from omnigent.native.input_diagnostics import INPUT_FIELDS, input_delivery_scope
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    conv = store.get_conversation("823dbd1aab969b5a813fac59bb977a77")
+    assert conv is not None
+    conv.labels["omnigent.wrapper"] = "codex-native-ui"
+    client = _FakeRunnerClient()
+    body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "/side explain this function"}],
+            "stable_id": "a" * 32,
+        },
+    )
+    caplog.set_level("INFO")
+
+    try:
+        with input_delivery_scope({"input_stable_id": "b" * 32}):
+            result = await _dispatch_session_event_to_runner(
+                conv.id,
+                conv,
+                body,
+                store,
+                client,  # type: ignore[arg-type]
+                agent_name="codex-native-ui",
+                file_store=None,
+                artifact_store=None,
+            )
+
+        assert result.item_id is None
+        assert result.pending_id is None
+        assert pending_inputs.snapshot_for(conv.id) == []
+        assert store.appended_items == []
+        [forwarded] = [
+            payload for path, payload in client.post_json_calls if path.endswith("/events")
+        ]
+        assert forwarded["content"] == body.data["content"]
+        assert not INPUT_FIELDS.intersection(forwarded)
+        assert not any(
+            str(getattr(record, "event_name", "")).startswith("native_input_")
+            for record in caplog.records
+        )
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_kiro_native_dispatch_clears_pending_when_injection_fails(
+    cancelled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     """A failed Kiro tmux injection must not leave a ghost pending input."""
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     pending_inputs.reset_for_tests()
     store = _ConversationStore()
-    conv = store.get_conversation("conv_kiro")
+    conv = store.get_conversation("823dbd1aab969b5a813fac59bb977a77")
     assert conv is not None
-    client = _FakeRunnerClient(
-        responses={"/v1/sessions/conv_kiro/events": (500, {"error": "tmux failed"})}
+
+    class _FailingForwardClient(_FakeRunnerClient):
+        def _make_response(self, method: str, url: str) -> httpx.Response:
+            if cancelled and url.endswith("/events"):
+                raise asyncio.CancelledError()
+            return super()._make_response(method, url)
+
+    client = _FailingForwardClient(
+        responses={
+            "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/events": (500, {"error": "tmux failed"})
+        }
     )
     body = SessionEventInput(
         type="message",
-        data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "private prompt"}],
+            "stable_id": "a" * 32,
+        },
     )
+    caplog.set_level("INFO")
 
     try:
-        with pytest.raises(HTTPException):
+        with pytest.raises(asyncio.CancelledError if cancelled else HTTPException):
             await _dispatch_session_event_to_runner(
-                "conv_kiro",
+                "823dbd1aab969b5a813fac59bb977a77",
                 conv,
                 body,
                 store,  # type: ignore[arg-type]
@@ -2948,11 +6484,23 @@ async def test_kiro_native_dispatch_clears_pending_when_injection_fails() -> Non
             )
 
         assert [call[0] for call in client.post_json_calls] == [
-            "/v1/sessions/conv_kiro/resources/terminals",
-            "/v1/sessions/conv_kiro/events",
+            "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/resources/terminals",
+            "/v1/sessions/823dbd1aab969b5a813fac59bb977a77/events",
         ]
         assert store.appended_items == []
-        assert pending_inputs.snapshot_for("conv_kiro") == []
+        assert pending_inputs.snapshot_for("823dbd1aab969b5a813fac59bb977a77") == []
+        [record] = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "native_input_forward_finished"
+        ]
+        forwarded = client.post_json_calls[1][1]
+        attrs = record.attributes
+        assert attrs["outcome"] == ("cancelled" if cancelled else "error")
+        assert attrs["input_stable_id"] == "a" * 32
+        for key in ("pending_id", "delivery_attempt_id", "input_enqueued_at_ms"):
+            assert attrs[key] == forwarded[key]
+        assert "private prompt" not in repr(attrs)
     finally:
         pending_inputs.reset_for_tests()
 
@@ -2965,15 +6513,15 @@ async def test_kiro_external_prompt_matches_pending_and_reports_skipped_input() 
 
     pending_inputs.reset_for_tests()
     store = _ConversationStore()
-    conv = store.get_conversation("conv_kiro")
+    conv = store.get_conversation("823dbd1aab969b5a813fac59bb977a77")
     assert conv is not None
     first = pending_inputs.record(
-        "conv_kiro",
+        "823dbd1aab969b5a813fac59bb977a77",
         [{"type": "input_text", "text": "!!!! XOXOX !!!!"}],
         created_by="alice@example.com",
     )
     second = pending_inputs.record(
-        "conv_kiro",
+        "823dbd1aab969b5a813fac59bb977a77",
         [{"type": "input_text", "text": "tell me a joke"}],
         created_by="alice@example.com",
     )
@@ -2991,14 +6539,14 @@ async def test_kiro_external_prompt_matches_pending_and_reports_skipped_input() 
 
     try:
         item_id = await _persist_external_conversation_item(
-            "conv_kiro",
+            "823dbd1aab969b5a813fac59bb977a77",
             conv,
             body,
             store,  # type: ignore[arg-type]
         )
 
         assert item_id == "item_2"
-        assert pending_inputs.snapshot_for("conv_kiro") == []
+        assert pending_inputs.snapshot_for("823dbd1aab969b5a813fac59bb977a77") == []
         assert [item.type for item in store.appended_items] == ["message", "error", "message"]
         skipped_user, skipped_error, matched_user = store.appended_items
         assert skipped_user.data.role == "user"
@@ -3014,7 +6562,1218 @@ async def test_kiro_external_prompt_matches_pending_and_reports_skipped_input() 
 
 
 @pytest.mark.asyncio
-async def test_native_dispatch_reports_malformed_runner_error_body() -> None:
+async def test_kiro_skipped_entries_persist_before_the_matched_item() -> None:
+    """Failed Kiro prompts must precede the accepted prompt in stored order."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "823dbd1aab969b5a813fac59bb977a77"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    for text in ("first failed", "second failed", "tell me a joke"):
+        pending_inputs.record(
+            sid, [{"type": "input_text", "text": text}], created_by="alice@example.com"
+        )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "tell me a joke"}],
+            },
+            "response_id": "kiro:prompt-joke",
+            "source_id": "kiro:prompt-joke:0",
+        },
+    )
+
+    try:
+        item_id = await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        # Stored order mirrors the live broadcast: both skipped web inputs
+        # (each a user message + error pair) precede the accepted prompt.
+        assert [i.type for i in store.appended_items] == [
+            "message",
+            "error",
+            "message",
+            "error",
+            "message",
+        ]
+        first_user, _err1, second_user, _err2, matched_user = store.appended_items
+        assert first_user.data.content == [{"type": "input_text", "text": "first failed"}]
+        assert second_user.data.content == [{"type": "input_text", "text": "second failed"}]
+        assert matched_user.data.content == [{"type": "input_text", "text": "tell me a joke"}]
+        assert item_id == matched_user.id
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_kiro_duplicate_repost_restores_skipped_entries_unpersisted() -> None:
+    """A duplicate re-post restores skipped drains instead of persisting them."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    class _DedupingStore(_ConversationStore):
+        """Store whose matched item is already persisted: every append dedupes."""
+
+        def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+            result = [
+                ConversationItem(
+                    id=item.stable_id or f"item_{i}",
+                    type=item.type,
+                    status="completed",
+                    response_id=item.response_id,
+                    created_at=1,
+                    data=item.data,
+                    deduplicated=True,
+                )
+                for i, item in enumerate(items)
+            ]
+            self.appended_items.extend(result)
+            return result
+
+    pending_inputs.reset_for_tests()
+    store = _DedupingStore()
+    sid = "823dbd1aab969b5a813fac59bb977a77"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    recorded = [
+        pending_inputs.record(
+            sid, [{"type": "input_text", "text": text}], created_by="alice@example.com"
+        )
+        for text in ("first failed", "second failed", "tell me a joke")
+    ]
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "tell me a joke"}],
+            },
+            "response_id": "kiro:prompt-joke",
+            "source_id": "kiro:prompt-joke:0",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        # The batch was submitted but all items came back deduplicated (retry
+        # of an already-committed message); skipped drains are restored.
+        assert all(item.deduplicated for item in store.appended_items)
+        snapshot = pending_inputs.snapshot_for(sid)
+        assert [entry["pending_id"] for entry in snapshot] == recorded
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_mirror_matches_pending_text_and_reports_lost_input() -> None:
+    """A web message Claude never recorded must not take the next message's drain.
+
+    A pasted message the TUI never recorded (a dying host, a hook that failed
+    closed) leaves its entry at the head of the queue. Draining by position
+    would hand that entry to the NEXT mirrored message and name it in
+    ``session.input.consumed``, so every client settles the wrong bubble and the
+    new message renders twice. The mirror's text selects its own entry; the
+    skipped one is persisted as an undelivered message with an error.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    pending_inputs.record(
+        sid, [{"type": "input_text", "text": "lost in the reconnect"}], created_by="a@example.com"
+    )
+    pending_inputs.record(
+        sid, [{"type": "input_text", "text": "still here?"}], created_by="a@example.com"
+    )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "still here?"}],
+            },
+            "response_id": "resp_still_here",
+            "source_id": "claude:still-here:0",
+        },
+    )
+
+    try:
+        item_id = await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        lost_user, lost_error, matched_user = store.appended_items
+        assert lost_user.data.content == [{"type": "input_text", "text": "lost in the reconnect"}]
+        assert lost_user.created_by == "a@example.com"
+        assert lost_error.data.code == "native_prompt_not_recorded"
+        assert lost_error.data.message.startswith("Claude never recorded this message")
+        assert matched_user.data.content == [{"type": "input_text", "text": "still here?"}]
+        assert matched_user.created_by == "a@example.com"
+        assert item_id == matched_user.id
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_mirror_without_text_match_drains_the_oldest_entry() -> None:
+    """A mirror whose text the transcript reformatted still drains by position.
+
+    Nothing is skipped and no undelivered pair is written: the oldest entry is
+    the message, exactly as before text matching existed.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    pending_id = pending_inputs.record(
+        sid,
+        [{"type": "input_text", "text": "> quoted line\n\nwhat about this?"}],
+        created_by="a@example.com",
+    )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "quoted line -- what about this?"}],
+            },
+            "response_id": "resp_reformatted",
+            "source_id": "claude:reformatted:0",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["message"]
+        assert store.appended_items[0].created_by is None
+        assert pending_inputs.snapshot_for(sid) == []
+        assert pending_id  # the drained entry was the reformatted message itself
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_mirror_without_text_match_never_takes_an_interrupted_entry() -> None:
+    """A message typed in the TUI after a cancelled web message is not the cancelled one.
+
+    With no text match the mirror falls back to the oldest entry. A cancelled
+    entry is never that guess: the TUI message would inherit its attachment,
+    author and client id, and the entry would be reported as settled.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    cancelled = pending_inputs.record(
+        sid,
+        [
+            {"type": "input_image", "file_id": "file_shot1", "filename": "shot.png"},
+            {"type": "input_text", "text": "the cancelled web message"},
+        ],
+        created_by="alice@example.com",
+        stable_id="ab" * 16,
+    )
+    pending_inputs.mark_interrupted(sid, [cancelled])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "typed in the terminal"}],
+            },
+            "response_id": "resp_typed",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+            created_by="bob@example.com",
+        )
+
+        assert [item.type for item in store.appended_items] == ["message"]
+        typed = store.appended_items[0]
+        assert typed.data.content == [{"type": "input_text", "text": "typed in the terminal"}]
+        assert typed.created_by == "bob@example.com"
+        assert store.persisted_by_stable_id == {}
+        # The cancelled entry is untouched: hidden, and left to a later match or the TTL.
+        assert pending_inputs.pending_ids(sid) == [cancelled]
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_mirror_matches_text_behind_attachment_markers() -> None:
+    """Attachment marker lines the executor prepends don't defeat the text match."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    pending_inputs.record(
+        sid, [{"type": "input_text", "text": "lost"}], created_by="a@example.com"
+    )
+    image = {"type": "input_image", "file_id": "file_x", "filename": "shot.png"}
+    pending_inputs.record(
+        sid, [image, {"type": "input_text", "text": "look at this"}], created_by="a@example.com"
+    )
+    mirrored_text = "[Attached: /tmp/omnigent/shot.png]\n\nlook at this"
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": mirrored_text}],
+            },
+            "response_id": "resp_attached",
+            "source_id": "claude:attached:0",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        lost_user, _lost_error, matched_user = store.appended_items
+        assert lost_user.data.content == [{"type": "input_text", "text": "lost"}]
+        assert lost_user.data.user_authored is True
+        assert image in matched_user.data.content
+        assert {"type": "input_text", "text": mirrored_text} in matched_user.data.content
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_retried_mirror_leaves_the_queue_alone() -> None:
+    """A forwarder retry of an already-persisted mirror must not drain anything.
+
+    The retried text can match a NEWER identical queued message; draining that
+    would skip everything queued in between and mark it undelivered although
+    it may still be on its way. The store already holds the item under its
+    source-derived id, so the retry returns that id and changes nothing.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": [{"type": "input_text", "text": "yes"}]},
+            "response_id": "resp_yes",
+            "source_id": "claude:yes:0",
+        },
+    )
+
+    try:
+        first_id = await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+        assert [item.type for item in store.appended_items] == ["message"]
+        # Meanwhile the person queues a message still on its way, then "yes" again.
+        in_flight = pending_inputs.record(sid, [{"type": "input_text", "text": "continue"}])
+        again = pending_inputs.record(sid, [{"type": "input_text", "text": "yes"}])
+
+        retried_id = await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert retried_id == first_id
+        assert [item.type for item in store.appended_items] == ["message"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            in_flight,
+            again,
+        ]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_state", ["plain", "uncertain", "interrupted"])
+async def test_claude_native_mirrored_slash_command_drains_its_queued_entry(
+    prior_state: str,
+) -> None:
+    """A web-typed command mirrored as a slash_command clears its own queued entry.
+
+    Without this the entry outlives the executed command and the next ordinary
+    message would skip it, persisting a false "not delivered" error for a
+    command Claude ran. Older entries are left in place.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
+    if prior_state == "uncertain":
+        pending_inputs.mark_uncertain(sid)
+    elif prior_state == "interrupted":
+        pending_inputs.mark_interrupted(sid, [older])
+    pending_inputs.record(sid, [{"type": "input_text", "text": "/model sonnet"}])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "slash_command",
+            "item_data": {
+                "agent": "claude-native-ui",
+                "kind": "command",
+                "name": "model",
+                "arguments": "sonnet",
+            },
+            "response_id": "resp_model",
+            "source_id": "claude:model:0",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert pending_inputs.pending_ids(sid) == [older]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == (
+            [] if prior_state == "interrupted" else [older]
+        )
+        delayed = pending_inputs.resolve_matching_text(sid, "still on its way")
+        assert delayed.matched is not None and delayed.matched.pending_id == older
+        assert delayed.matched.interrupted == (prior_state == "interrupted")
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_overlapping_retries_persist_nothing_extra() -> None:
+    """Two overlapping posts of one mirror persist it once and skip nothing.
+
+    The store probe alone cannot catch a retry that arrives while the first
+    append is still in flight. The per-conversation lock makes probe, drain and
+    append one critical section, so the retry observes the first commit and
+    returns its id even though messages were queued in between — none of which
+    may be marked undelivered.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _BlockingStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": [{"type": "input_text", "text": "yes"}]},
+            "response_id": "resp_yes",
+            "source_id": "claude:yes:0",
+        },
+    )
+
+    async def persist() -> str:
+        return await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+    try:
+        first = asyncio.create_task(persist())
+        await asyncio.to_thread(store.first_append_started.wait, 5)
+        # While the first append is in flight the person queues a message that
+        # is still on its way, then "yes" again — and the forwarder retries.
+        in_flight = pending_inputs.record(sid, [{"type": "input_text", "text": "continue"}])
+        again = pending_inputs.record(sid, [{"type": "input_text", "text": "yes"}])
+        second = asyncio.create_task(persist())
+        await asyncio.sleep(0.05)
+        assert not second.done(), "the retry must wait for the first attempt"
+        store.release_first_append.set()
+
+        first_id = await first
+        second_id = await second
+
+        assert second_id == first_id
+        assert store.append_count == 1
+        assert [item.type for item in store.appended_items] == ["message"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            in_flight,
+            again,
+        ]
+    finally:
+        store.release_first_append.set()
+        pending_inputs.reset_for_tests()
+
+
+class _BlockingStore(_ConversationStore):
+    """Store whose first append parks until the test releases it, then optionally raises."""
+
+    def __init__(self, *, fail_first_append: bool = False) -> None:
+        super().__init__()
+        self.fail_first_append = fail_first_append
+        self.first_append_started = threading.Event()
+        self.release_first_append = threading.Event()
+        self.append_count = 0
+
+    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+        self.append_count += 1
+        if self.append_count == 1:
+            self.first_append_started.set()
+            assert self.release_first_append.wait(timeout=5)
+            if self.fail_first_append:
+                raise RuntimeError("database unavailable")
+        return super().append(conversation_id, items)
+
+
+class _FailOnceStore(_ConversationStore):
+    """Store whose first append raises; later appends behave normally."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures_left = 1
+
+    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+        if self.failures_left:
+            self.failures_left -= 1
+            raise RuntimeError("database unavailable")
+        return super().append(conversation_id, items)
+
+
+@pytest.mark.asyncio
+async def test_claude_native_failed_append_restores_the_queue_for_the_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mirror whose append fails leaves the queue as it was, so the retry lands right.
+
+    Text matching removes the matched entry and the skipped older ones before
+    the append. If the append raises, they must go back in their original
+    order; otherwise the retry matches nothing, drains whatever is oldest, and
+    the lost message's undelivered pair is never written.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        session_stream,
+        "publish",
+        lambda conversation_id, event: published.append((conversation_id, event)),
+    )
+    pending_inputs.reset_for_tests()
+    store = _FailOnceStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    lost = pending_inputs.record(sid, [{"type": "input_text", "text": "lost in the reconnect"}])
+    matched = pending_inputs.record(sid, [{"type": "input_text", "text": "still here?"}])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "still here?"}],
+            },
+            "response_id": "resp_still_here",
+            "source_id": "claude:still-here:0",
+        },
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await _persist_external_conversation_item(
+                sid,
+                conv,
+                body,
+                store,  # type: ignore[arg-type]
+            )
+        assert store.appended_items == []
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            lost,
+            matched,
+        ]
+
+        # The forwarder retries the same mirror once the store is back.
+        item_id = await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        assert item_id == store.appended_items[-1].id
+        assert pending_inputs.snapshot_for(sid) == []
+        receipts = [
+            event["data"]["cleared_pending_id"]
+            for _conversation_id, event in published
+            if event.get("type") == "session.input.consumed"
+        ]
+        assert receipts == [lost, matched]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_kiro_prompt_with_literal_attachment_text_matches_its_entry() -> None:
+    """A marker-like phrase the person typed is not stripped, so Kiro's exact match holds."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "823dbd1aab969b5a813fac59bb977a77"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    text = "explain [Attached: example]"
+    pending_inputs.record(sid, [{"type": "input_text", "text": text}], created_by="a@example.com")
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            "response_id": "kiro:prompt-literal",
+            "source_id": "kiro:prompt-literal:0",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["message"]
+        assert store.appended_items[0].created_by == "a@example.com"
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expire_during_append", [False, True])
+@pytest.mark.parametrize("prior_state", ["plain", "uncertain", "interrupted"])
+async def test_claude_native_failed_slash_command_append_restores_its_entry(
+    prior_state: str,
+    expire_during_append: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slash-command mirror whose append fails puts its queued entry back, in order."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    now = [100.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    store = _BlockingStore(fail_first_append=True)
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
+    if prior_state == "uncertain":
+        pending_inputs.mark_uncertain(sid)
+    elif prior_state == "interrupted":
+        pending_inputs.mark_interrupted(sid, [older])
+    command = pending_inputs.record(sid, [{"type": "input_text", "text": "/model sonnet"}])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "slash_command",
+            "item_data": {
+                "agent": "claude-native-ui",
+                "kind": "command",
+                "name": "model",
+                "arguments": "sonnet",
+            },
+            "response_id": "resp_model",
+            "source_id": "claude:model:0",
+        },
+    )
+
+    try:
+        persist = asyncio.create_task(
+            _persist_external_conversation_item(
+                sid,
+                conv,
+                body,
+                store,  # type: ignore[arg-type]
+            )
+        )
+        try:
+            assert await asyncio.to_thread(store.first_append_started.wait, 2)
+            if expire_during_append:
+                now[0] += pending_inputs._TTL_S + 1
+                assert pending_inputs.snapshot_for(sid) == []
+        finally:
+            store.release_first_append.set()
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await persist
+        assert store.appended_items == []
+        assert pending_inputs.pending_ids(sid) == [older, command]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == (
+            [command] if prior_state == "interrupted" else [older, command]
+        )
+
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert pending_inputs.pending_ids(sid) == [older]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == (
+            [] if prior_state == "interrupted" else [older]
+        )
+        pending_inputs.record(sid, [{"type": "input_text", "text": "continue"}])
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "continue"}],
+                    },
+                    "response_id": "resp_continue",
+                    "source_id": "claude:continue:0",
+                },
+            ),
+            store,  # type: ignore[arg-type]
+        )
+        errors = [item.data.code for item in store.appended_items if item.type == "error"]
+        assert errors == (["native_prompt_not_recorded"] if prior_state == "plain" else [])
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_failed_append_keeps_held_entries_when_the_queue_refills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Entries a persist has drained survive a refill of the queue during a failed append.
+
+    Full queue: a lost message A at the head, B behind it, then filler. Mirror B
+    (A skipped, B matched). While the append is in flight three new messages
+    arrive, then the append fails. Only unheld entries count against the cap,
+    so the refill evicts the oldest filler once it overflows, never A or B; the
+    retry then persists A as undelivered, matches B, and the receipts name A
+    then B.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        session_stream,
+        "publish",
+        lambda conversation_id, event: published.append((conversation_id, event)),
+    )
+    pending_inputs.reset_for_tests()
+    store = _BlockingStore(fail_first_append=True)
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    lost = pending_inputs.record(sid, [{"type": "input_text", "text": "lost in the reconnect"}])
+    matched = pending_inputs.record(sid, [{"type": "input_text", "text": "still here?"}])
+    filler = [
+        pending_inputs.record(sid, [{"type": "input_text", "text": f"filler {i}"}])
+        for i in range(cap - 2)
+    ]
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "still here?"}],
+            },
+            "response_id": "resp_still_here",
+            "source_id": "claude:still-here:0",
+        },
+    )
+
+    async def persist() -> str:
+        return await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+    try:
+        first = asyncio.create_task(persist())
+        await asyncio.to_thread(store.first_append_started.wait, 5)
+        newer = [
+            pending_inputs.record(sid, [{"type": "input_text", "text": f"new {i}"}])
+            for i in range(3)
+        ]
+        store.release_first_append.set()
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await first
+
+        # The refill evicted the oldest filler entry, not the held ones.
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            lost,
+            matched,
+            *filler[1:],
+            *newer,
+        ]
+        assert store.appended_items == []
+
+        item_id = await persist()
+
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        assert item_id == store.appended_items[-1].id
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            *filler[1:],
+            *newer,
+        ]
+        receipts = [
+            event["data"]["cleared_pending_id"]
+            for _conversation_id, event in published
+            if event.get("type") == "session.input.consumed"
+        ]
+        assert receipts == [lost, matched]
+    finally:
+        store.release_first_append.set()
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_cancelled_mirror_still_settles_its_held_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request cancelled mid-append still releases its held entries and publishes.
+
+    The persist is shielded from the caller's cancellation: the append thread
+    runs to completion, the held entries are released (or unheld on failure),
+    and the receipts go out. Without that they would stay held until the TTL
+    and a retry, finding the item persisted, would return without ever
+    acknowledging them.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        session_stream,
+        "publish",
+        lambda conversation_id, event: published.append((conversation_id, event)),
+    )
+    pending_inputs.reset_for_tests()
+    store = _BlockingStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    lost = pending_inputs.record(sid, [{"type": "input_text", "text": "lost in the reconnect"}])
+    matched = pending_inputs.record(sid, [{"type": "input_text", "text": "still here?"}])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "still here?"}],
+            },
+            "response_id": "resp_still_here",
+            "source_id": "claude:still-here:0",
+        },
+    )
+
+    async def persist() -> str:
+        return await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+    try:
+        request = asyncio.create_task(persist())
+        assert await asyncio.to_thread(store.first_append_started.wait, budget(5))
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        # Still in flight: the entries stay held, so nothing else can drain them.
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            lost,
+            matched,
+        ]
+        assert pending_inputs.resolve_matching_text(sid, "still here?").matched is None
+
+        store.release_first_append.set()
+        # Settlement precedes title seeding and publication of the final receipt.
+        await poll_until_async(
+            lambda: any(
+                event.get("type") == "session.input.consumed"
+                and event["data"]["cleared_pending_id"] == matched
+                for _conversation_id, event in published
+            ),
+            timeout_s=budget(5),
+        )
+
+        assert pending_inputs.snapshot_for(sid) == []
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        receipts = [
+            event["data"]["cleared_pending_id"]
+            for _conversation_id, event in published
+            if event.get("type") == "session.input.consumed"
+        ]
+        assert receipts == [lost, matched]
+        # The forwarder's retry is a no-op.
+        assert await persist() == store.appended_items[-1].id
+        assert len(store.appended_items) == 3
+    finally:
+        store.release_first_append.set()
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_attachment_message_is_not_confused_with_a_typed_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An image message's mirror settles its own entry, not an older typed look-alike.
+
+    Queue a lost plain message ``[Attached: literal] same`` and then an image
+    with the text ``same``. The executor pastes the image behind a generated
+    marker line, so the mirror reads ``[Attached: <path>]\\n\\nsame``: it must
+    match the image message (persisting its image block and naming its entry
+    in the receipt) and surface the older lost message as undelivered.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        session_stream,
+        "publish",
+        lambda conversation_id, event: published.append((conversation_id, event)),
+    )
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    typed = pending_inputs.record(
+        sid, [{"type": "input_text", "text": "[Attached: literal] same"}]
+    )
+    image = {"type": "input_image", "file_id": "file_x", "filename": "shot.png"}
+    with_image = pending_inputs.record(sid, [image, {"type": "input_text", "text": "same"}])
+    mirrored_text = "[Attached: /tmp/omnigent/shot.png]\n\nsame"
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": mirrored_text}],
+            },
+            "response_id": "resp_same",
+            "source_id": "claude:same:0",
+        },
+    )
+
+    try:
+        item_id = await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        lost_user, _lost_error, matched_user = store.appended_items
+        assert lost_user.data.content == [
+            {"type": "input_text", "text": "[Attached: literal] same"}
+        ]
+        assert image in matched_user.data.content
+        assert item_id == matched_user.id
+        assert pending_inputs.snapshot_for(sid) == []
+        receipts = [
+            event["data"]["cleared_pending_id"]
+            for _conversation_id, event in published
+            if event.get("type") == "session.input.consumed"
+        ]
+        assert receipts == [typed, with_image]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_source_less_mirror_never_marks_older_entries_undelivered() -> None:
+    """A mirror with no source id cannot be told from a retry, so it surfaces nothing.
+
+    Forwarders that omit ``source_id`` retry a POST whose response was lost.
+    Such a retry may text-match a newer identical queued message; branding the
+    entries in between undelivered would be a false failure. Without a
+    retry-safe identity the older entries stay queued for their own mirrors.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+
+    def mirror(text: str, response_id: str) -> SessionEventInput:
+        return SessionEventInput(
+            type="external_conversation_item",
+            data={
+                "item_type": "message",
+                "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "response_id": response_id,
+            },
+        )
+
+    try:
+        # A's mirror lands, but its response is lost on the way back.
+        pending_inputs.record(sid, [{"type": "input_text", "text": "yes"}])
+        await _persist_external_conversation_item(sid, conv, mirror("yes", "resp_a"), store)  # type: ignore[arg-type]
+        in_flight = pending_inputs.record(sid, [{"type": "input_text", "text": "continue"}])
+        again = pending_inputs.record(sid, [{"type": "input_text", "text": "yes"}])
+
+        # The forwarder retries A; the text matches the newer "yes".
+        await _persist_external_conversation_item(sid, conv, mirror("yes", "resp_a"), store)  # type: ignore[arg-type]
+
+        assert [item.type for item in store.appended_items] == ["message", "message"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [in_flight]
+        assert again not in [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)]
+
+        # B's own mirror still finds its entry.
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            mirror("continue", "resp_b"),
+            store,  # type: ignore[arg-type]
+        )
+        assert [item.type for item in store.appended_items] == ["message", "message", "message"]
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_append_stays_bounded_after_a_rolled_back_overflow() -> None:
+    """A hold, refill, fail cycle cannot make the next append exceed its row bound.
+
+    Hold the whole cap for an append, record another cap's worth while it is
+    parked, fail the append (everything unheld: twice the cap queued), then
+    mirror the newest message. The drain surfaces at most a cap of skipped
+    entries, so the append writes at most ``2 * cap + 1`` rows and the rest
+    stays queued for later drains.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _BlockingStore(fail_first_append=True)
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    first_wave = [
+        pending_inputs.record(sid, [{"type": "input_text", "text": f"a{i}"}]) for i in range(cap)
+    ]
+
+    def mirror(text: str) -> SessionEventInput:
+        return SessionEventInput(
+            type="external_conversation_item",
+            data={
+                "item_type": "message",
+                "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "response_id": f"resp_{text}",
+                "source_id": f"claude:{text}:0",
+            },
+        )
+
+    try:
+        first = asyncio.create_task(
+            _persist_external_conversation_item(sid, conv, mirror(f"a{cap - 1}"), store)  # type: ignore[arg-type]
+        )
+        await asyncio.to_thread(store.first_append_started.wait, 5)
+        second_wave = [
+            pending_inputs.record(sid, [{"type": "input_text", "text": f"b{i}"}])
+            for i in range(cap)
+        ]
+        store.release_first_append.set()
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await first
+        assert len(pending_inputs.snapshot_for(sid)) == 2 * cap
+
+        await _persist_external_conversation_item(sid, conv, mirror(f"b{cap - 1}"), store)  # type: ignore[arg-type]
+
+        assert len(store.appended_items) == 2 * cap + 1
+        assert [item.type for item in store.appended_items[-3:]] == ["message", "error", "message"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == second_wave[
+            :-1
+        ]
+        assert first_wave[0] not in [
+            entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)
+        ]
+    finally:
+        store.release_first_append.set()
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_reformatted_mirror_never_brands_later_messages_undelivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A positional drain leaves no entry that a later match could call undelivered.
+
+    Lost A sits ahead of B. B's mirror comes back reformatted beyond what
+    matching normalizes, so it drains A by position and B's own entry stays
+    queued although B was delivered. When C's exact mirror jumps over B, B
+    must not be persisted a second time as undelivered; it is drained quietly.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        session_stream,
+        "publish",
+        lambda conversation_id, event: published.append((conversation_id, event)),
+    )
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+
+    def mirror(text: str, key: str) -> SessionEventInput:
+        return SessionEventInput(
+            type="external_conversation_item",
+            data={
+                "item_type": "message",
+                "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "response_id": f"resp_{key}",
+                "source_id": f"claude:{key}:0",
+            },
+        )
+
+    try:
+        lost = pending_inputs.record(
+            sid, [{"type": "input_text", "text": "lost in the reconnect"}]
+        )
+        pending_inputs.record(
+            sid, [{"type": "input_text", "text": "> quoted\n\nwhat about this?"}]
+        )
+        # B is delivered, but its mirror is reformatted: no match, so A drains by position.
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            mirror("quoted -- what about this?", "b"),
+            store,  # type: ignore[arg-type]
+        )
+        assert [item.type for item in store.appended_items] == ["message"]
+        assert len(pending_inputs.snapshot_for(sid)) == 1
+
+        third = pending_inputs.record(sid, [{"type": "input_text", "text": "and now?"}])
+        await _persist_external_conversation_item(sid, conv, mirror("and now?", "c"), store)  # type: ignore[arg-type]
+
+        assert [item.type for item in store.appended_items] == ["message", "message"]
+        assert pending_inputs.snapshot_for(sid) == []
+        receipts = [
+            event["data"]["cleared_pending_id"]
+            for _conversation_id, event in published
+            if event.get("type") == "session.input.consumed"
+        ]
+        assert receipts == [lost, third]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_context", [False, True])
+async def test_native_dispatch_reports_malformed_runner_error_body(
+    caplog: pytest.LogCaptureFixture, with_context: bool
+) -> None:
     """Opaque framework 500 bodies become explicit ensure errors.
 
     If the runner/tunnel returns a plain ``Internal Server Error`` body
@@ -3026,13 +7785,27 @@ async def test_native_dispatch_reports_malformed_runner_error_body() -> None:
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     store = _ConversationStore()
-    conv = store.get_conversation("conv_claude")
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
     assert conv is not None
+    response_text = "Internal Server Error"
+    if with_context:
+        response_text = json.dumps(
+            {
+                "error": "runner_request_failed",
+                "failure_context": {
+                    "failure_id": "err_opaque_startup",
+                    "failure_source": "runner_request",
+                    "exception_type": "RuntimeError",
+                    "native_launch_code_origin": "omnigent.runner.native.orchestration.launch:42",
+                    "origin": "forged",
+                },
+            }
+        )
     client = _FakeRunnerClient(
         text_responses={
-            "/v1/sessions/conv_claude/resources/terminals": (
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals": (
                 500,
-                "Internal Server Error",
+                response_text,
                 {"content-type": "text/plain"},
             )
         }
@@ -3043,7 +7816,7 @@ async def test_native_dispatch_reports_malformed_runner_error_body() -> None:
     )
 
     result = await _dispatch_session_event_to_runner(
-        "conv_claude",
+        "64a784c3aa907d1774f44313546947c6",
         conv,
         body,
         store,  # type: ignore[arg-type]
@@ -3065,6 +7838,15 @@ async def test_native_dispatch_reports_malformed_runner_error_body() -> None:
         errors[0].data.message
         == "Native Claude terminal ensure failed with malformed runner response (HTTP 500)."
     )
+    [record] = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "session_turn_failed"
+    ]
+    assert record.attributes["origin"] == "native_terminal_boot_failed"
+    if with_context:
+        assert record.attributes["failure_id"] == "err_opaque_startup"
+        assert record.attributes["native_launch_code_origin"].endswith(".launch:42")
+    else:
+        assert "failure_id" not in record.attributes
 
 
 @pytest.mark.asyncio
@@ -3079,14 +7861,14 @@ async def test_native_dispatch_transport_error_does_not_fallback_to_forwarding()
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     store = _ConversationStore()
-    conv = store.get_conversation("conv_claude")
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
     assert conv is not None
     client = _FakeRunnerClient(
         exc=httpx.ConnectError(
             "connection refused",
             request=httpx.Request(
                 "POST",
-                "/v1/sessions/conv_claude/resources/terminals",
+                "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals",
             ),
         )
     )
@@ -3096,7 +7878,7 @@ async def test_native_dispatch_transport_error_does_not_fallback_to_forwarding()
     )
 
     result = await _dispatch_session_event_to_runner(
-        "conv_claude",
+        "64a784c3aa907d1774f44313546947c6",
         conv,
         body,
         store,  # type: ignore[arg-type]
@@ -3109,7 +7891,7 @@ async def test_native_dispatch_transport_error_does_not_fallback_to_forwarding()
 
     assert result.pending_id is None
     assert [call[0] for call in client.post_json_calls] == [
-        "/v1/sessions/conv_claude/resources/terminals"
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"
     ]
     assert [i.type for i in store.appended_items] == ["message", "error"]
     errors = [i for i in store.appended_items if i.type == "error"]
@@ -3140,7 +7922,7 @@ async def test_native_dispatch_tunnel_close_is_definitive_ensure_error() -> None
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     store = _ConversationStore()
-    conv = store.get_conversation("conv_claude")
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
     assert conv is not None
     client = _FakeRunnerClient(exc=ConnectionError("tunnel closed before request completed"))
     body = SessionEventInput(
@@ -3149,7 +7931,7 @@ async def test_native_dispatch_tunnel_close_is_definitive_ensure_error() -> None
     )
 
     result = await _dispatch_session_event_to_runner(
-        "conv_claude",
+        "64a784c3aa907d1774f44313546947c6",
         conv,
         body,
         store,  # type: ignore[arg-type]
@@ -3174,6 +7956,601 @@ async def test_native_dispatch_tunnel_close_is_definitive_ensure_error() -> None
     )
 
 
+class _FailingEnsureRunnerClient(_FakeRunnerClient):
+    """Fake runner whose terminal-ensure POSTs fail with a scripted sequence, then succeed."""
+
+    def __init__(self, ensure_path: str, failures: list[Exception]) -> None:
+        super().__init__()
+        self._ensure_path = ensure_path
+        self._failures = list(failures)
+        self.drops = 0
+
+    def _make_response(self, method: str, url: str) -> httpx.Response:
+        if url == self._ensure_path and self._failures:
+            self.drops += 1
+            self.calls.append((method, url))
+            raise self._failures.pop(0)
+        return super()._make_response(method, url)
+
+
+def _ensure_request(path: str) -> httpx.Request:
+    return httpx.Request("POST", f"http://runner{path}")
+
+
+_TUNNEL_CLOSED = "tunnel closed before request completed"
+
+
+class _ReconnectWaitRouter:
+    """Fake router recording reconnect waits and answering them canned."""
+
+    def __init__(self, *, reconnects: bool) -> None:
+        self._reconnects = reconnects
+        self.waits: list[tuple[str, float]] = []
+
+    def require_runtime_support(self, conversation: Conversation) -> None:
+        """These reconnect fixtures have no registry MCPs."""
+
+    async def wait_for_runner(self, runner_id: str, *, timeout_s: float) -> bool:
+        self.waits.append((runner_id, timeout_s))
+        return self._reconnects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_kind", ["tunnel_closed", "runner_offline"])
+async def test_native_dispatch_tunnel_drop_retries_ensure_after_runner_reconnects(
+    drop_kind: str,
+) -> None:
+    """A tunnel drop mid-ensure waits for the runner and asks again.
+
+    The runner behind a dropped tunnel is usually alive but stalled; it
+    re-registers and the terminal it was creating is still there. Failing
+    the message on the drop threw the user's input away while the server
+    itself re-ran the ensure on reconnect moments later. Both shapes the
+    tunnel transport raises qualify: the bare ``ConnectionError`` of a drop
+    under an in-flight request and the ``httpx.ConnectError`` of a runner
+    already offline when the request is sent.
+    """
+    import dataclasses
+
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions import orchestration as orchestration_module
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
+    assert conv is not None
+    conv = dataclasses.replace(conv, runner_id="runner_one")
+    terminals_path = "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"
+    drop: Exception = (
+        ConnectionError(_TUNNEL_CLOSED)
+        if drop_kind == "tunnel_closed"
+        else httpx.ConnectError(
+            "runner 'runner_one' is offline", request=_ensure_request(terminals_path)
+        )
+    )
+    client = _FailingEnsureRunnerClient(terminals_path, [drop])
+    router = _ReconnectWaitRouter(reconnects=True)
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "retry"}]},
+    )
+
+    try:
+        result = await _dispatch_session_event_to_runner(
+            "64a784c3aa907d1774f44313546947c6",
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+            client,  # type: ignore[arg-type]
+            agent_name="claude-native-ui",
+            file_store=None,
+            artifact_store=None,
+            created_by=None,
+            runner_router=router,  # type: ignore[arg-type]
+        )
+
+        assert router.waits == [
+            ("runner_one", orchestration_module._NATIVE_TERMINAL_ENSURE_RECONNECT_GRACE_S)
+        ]
+        assert client.drops == 1
+        # Two ensure attempts, then the message forwards as usual.
+        assert [call for call in client.calls if call[0] == "POST"] == [
+            ("POST", terminals_path),
+            ("POST", terminals_path),
+            ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/events"),
+        ]
+        assert result.pending_id is not None
+        assert [i.type for i in store.appended_items if i.type == "error"] == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_native_dispatch_tunnel_drop_fails_when_runner_stays_gone() -> None:
+    """A runner that never re-registers within the grace fails the turn as before."""
+    import dataclasses
+
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    store = _ConversationStore()
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
+    assert conv is not None
+    conv = dataclasses.replace(conv, runner_id="runner_one")
+    terminals_path = "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"
+    client = _FailingEnsureRunnerClient(terminals_path, [ConnectionError(_TUNNEL_CLOSED)])
+    router = _ReconnectWaitRouter(reconnects=False)
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "retry"}]},
+    )
+
+    result = await _dispatch_session_event_to_runner(
+        "64a784c3aa907d1774f44313546947c6",
+        conv,
+        body,
+        store,  # type: ignore[arg-type]
+        client,  # type: ignore[arg-type]
+        agent_name="claude-native-ui",
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        runner_router=router,  # type: ignore[arg-type]
+    )
+
+    assert len(router.waits) == 1
+    # No second ensure attempt against a runner that never came back.
+    assert [call for call in client.calls if call[0] == "POST"] == [("POST", terminals_path)]
+    assert result.pending_id is None
+    errors = [i for i in store.appended_items if i.type == "error"]
+    assert len(errors) == 1
+    assert errors[0].data.code == "native_terminal_ensure_failed"
+    assert (
+        errors[0].data.message
+        == "Native Claude terminal ensure request failed. tunnel closed before request completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_dispatch_unrelated_transport_error_fails_without_waiting() -> None:
+    """A transport error that is not a tunnel drop keeps the immediate durable failure."""
+    import dataclasses
+
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    store = _ConversationStore()
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
+    assert conv is not None
+    conv = dataclasses.replace(conv, runner_id="runner_one")
+    terminals_path = "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"
+    client = _FailingEnsureRunnerClient(
+        terminals_path,
+        [httpx.ReadTimeout("read timed out", request=_ensure_request(terminals_path))],
+    )
+    router = _ReconnectWaitRouter(reconnects=True)
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "retry"}]},
+    )
+
+    result = await _dispatch_session_event_to_runner(
+        "64a784c3aa907d1774f44313546947c6",
+        conv,
+        body,
+        store,  # type: ignore[arg-type]
+        client,  # type: ignore[arg-type]
+        agent_name="claude-native-ui",
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        runner_router=router,  # type: ignore[arg-type]
+    )
+
+    assert router.waits == []
+    assert [call for call in client.calls if call[0] == "POST"] == [("POST", terminals_path)]
+    assert result.pending_id is None
+    errors = [i for i in store.appended_items if i.type == "error"]
+    assert len(errors) == 1
+    assert errors[0].data.code == "native_terminal_ensure_failed"
+    assert errors[0].data.message == "Native Claude terminal ensure request failed. read timed out"
+
+
+@pytest.mark.asyncio
+async def test_native_dispatch_tunnel_drop_retry_failure_is_durable_after_one_attempt() -> None:
+    """A retry that also fails stops there and reports the retry's error."""
+    import dataclasses
+
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    store = _ConversationStore()
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
+    assert conv is not None
+    conv = dataclasses.replace(conv, runner_id="runner_one")
+    terminals_path = "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"
+    client = _FailingEnsureRunnerClient(
+        terminals_path,
+        [
+            ConnectionError(_TUNNEL_CLOSED),
+            httpx.ConnectError(
+                "runner 'runner_one' is offline", request=_ensure_request(terminals_path)
+            ),
+        ],
+    )
+    router = _ReconnectWaitRouter(reconnects=True)
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "retry"}]},
+    )
+
+    result = await _dispatch_session_event_to_runner(
+        "64a784c3aa907d1774f44313546947c6",
+        conv,
+        body,
+        store,  # type: ignore[arg-type]
+        client,  # type: ignore[arg-type]
+        agent_name="claude-native-ui",
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        runner_router=router,  # type: ignore[arg-type]
+    )
+
+    # One wait, two ensure attempts, no third; the message is not forwarded.
+    assert len(router.waits) == 1
+    assert [call for call in client.calls if call[0] == "POST"] == [
+        ("POST", terminals_path),
+        ("POST", terminals_path),
+    ]
+    assert result.pending_id is None
+    errors = [i for i in store.appended_items if i.type == "error"]
+    assert len(errors) == 1
+    assert errors[0].data.code == "native_terminal_ensure_failed"
+    assert (
+        errors[0].data.message
+        == "Native Claude terminal ensure request failed. runner 'runner_one' is offline"
+    )
+
+
+_RUNNER_UNREACHABLE = "The runner is unreachable. Reconnect the host and retry your message."
+
+
+@pytest.fixture
+def published_stream_events(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Capture what the server publishes to a session's live stream."""
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.session_stream.publish",
+        lambda _session_id, event: published.append(event),
+    )
+    return published
+
+
+def _host_bound_native_conv(store: _ConversationStore) -> Conversation:
+    """The canned native session row, bound to a host and to a runner on it."""
+    import dataclasses
+
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
+    assert conv is not None
+    return dataclasses.replace(conv, runner_id="runner_one", host_id="host_x")
+
+
+def _tunnel_loss(kind: str, terminals_path: str) -> Exception:
+    """A tunnel-loss failure: a drop under the request, or a runner already offline."""
+    if kind == "tunnel_closed":
+        return ConnectionError(_TUNNEL_CLOSED)
+    return httpx.ConnectError(
+        "runner 'runner_one' is offline", request=_ensure_request(terminals_path)
+    )
+
+
+async def _send_native_message(
+    store: _ConversationStore,
+    conv: Conversation,
+    client: _FailingEnsureRunnerClient,
+    router: _ReconnectWaitRouter,
+) -> Any:
+    """Send a user message to the native session through the event dispatch."""
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "retry"}]},
+    )
+    return await _dispatch_session_event_to_runner(
+        conv.id,
+        conv,
+        body,
+        store,  # type: ignore[arg-type]
+        client,  # type: ignore[arg-type]
+        agent_name="claude-native-ui",
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        runner_router=router,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_kind", ["tunnel_closed", "runner_offline"])
+async def test_native_dispatch_host_bound_tunnel_drop_refuses_send_when_runner_stays_gone(
+    drop_kind: str,
+    published_stream_events: list[dict[str, Any]],
+) -> None:
+    """A host-bound send whose runner never re-registers is refused with the input kept.
+
+    The ensure never reached the runner, so nothing shows the terminal failed
+    to boot. Recording a failed turn would consume the message and leave the
+    session failed after the host returns.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions import orchestration as orchestration_module
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    terminals_path = f"/v1/sessions/{conv.id}/resources/terminals"
+    drop = _tunnel_loss(drop_kind, terminals_path)
+    client = _FailingEnsureRunnerClient(terminals_path, [drop])
+    router = _ReconnectWaitRouter(reconnects=False)
+
+    with pytest.raises(OmnigentError) as exc:
+        await _send_native_message(store, conv, client, router)
+
+    assert exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert exc.value.message == _RUNNER_UNREACHABLE
+    assert exc.value.__cause__ is drop
+    assert router.waits == [
+        ("runner_one", orchestration_module._NATIVE_TERMINAL_ENSURE_RECONNECT_GRACE_S)
+    ]
+    # No second ensure attempt and no message forward.
+    assert [call for call in client.calls if call[0] == "POST"] == [("POST", terminals_path)]
+    # Nothing consumed: no user or error item, no failed status, no optimistic bubble.
+    assert store.appended_items == []
+    assert published_stream_events == []
+    assert not pending_inputs.has_pending(conv.id)
+
+
+@pytest.mark.asyncio
+async def test_native_dispatch_host_bound_retry_failure_refuses_send_after_one_attempt(
+    published_stream_events: list[dict[str, Any]],
+) -> None:
+    """A repeat ensure that loses the tunnel again stops there and keeps the message."""
+    from omnigent.runtime import pending_inputs
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    terminals_path = f"/v1/sessions/{conv.id}/resources/terminals"
+    retry_drop = _tunnel_loss("runner_offline", terminals_path)
+    client = _FailingEnsureRunnerClient(
+        terminals_path, [_tunnel_loss("tunnel_closed", terminals_path), retry_drop]
+    )
+    router = _ReconnectWaitRouter(reconnects=True)
+
+    with pytest.raises(OmnigentError) as exc:
+        await _send_native_message(store, conv, client, router)
+
+    assert exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert exc.value.message == _RUNNER_UNREACHABLE
+    assert exc.value.__cause__ is retry_drop
+    # One wait, two ensure attempts, no third; the message is not forwarded.
+    assert len(router.waits) == 1
+    assert [call for call in client.calls if call[0] == "POST"] == [
+        ("POST", terminals_path),
+        ("POST", terminals_path),
+    ]
+    assert store.appended_items == []
+    assert published_stream_events == []
+    assert not pending_inputs.has_pending(conv.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_kind", ["tunnel_closed", "runner_offline"])
+async def test_native_dispatch_host_bound_tunnel_drop_forwards_after_runner_reconnects(
+    drop_kind: str,
+) -> None:
+    """A host-bound send still rides out a short drop: the repeat ensure succeeds."""
+    from omnigent.runtime import pending_inputs
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    terminals_path = f"/v1/sessions/{conv.id}/resources/terminals"
+    client = _FailingEnsureRunnerClient(terminals_path, [_tunnel_loss(drop_kind, terminals_path)])
+    router = _ReconnectWaitRouter(reconnects=True)
+
+    try:
+        result = await _send_native_message(store, conv, client, router)
+
+        assert len(router.waits) == 1
+        assert [call for call in client.calls if call[0] == "POST"] == [
+            ("POST", terminals_path),
+            ("POST", terminals_path),
+            ("POST", f"/v1/sessions/{conv.id}/events"),
+        ]
+        assert result.pending_id is not None
+        assert [i for i in store.appended_items if i.type == "error"] == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drops_first", [False, True], ids=["timeout_first", "timeout_on_repeat"])
+@pytest.mark.parametrize("initial_status", ["idle", "running"])
+async def test_native_dispatch_host_bound_readiness_timeout_keeps_input(
+    drops_first: bool,
+    initial_status: str,
+    published_stream_events: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A readiness timeout cannot consume input that has not reached the native agent."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
+
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    monkeypatch.setitem(sessions_module._session_status_cache, conv.id, initial_status)
+    terminals_path = f"/v1/sessions/{conv.id}/resources/terminals"
+    timeout = httpx.ReadTimeout("read timed out", request=_ensure_request(terminals_path))
+    failures: list[Exception] = [timeout]
+    if drops_first:
+        failures.insert(0, _tunnel_loss("tunnel_closed", terminals_path))
+    client = _FailingEnsureRunnerClient(terminals_path, failures)
+    router = _ReconnectWaitRouter(reconnects=True)
+
+    with pytest.raises(OmnigentError) as exc:
+        await _send_native_message(store, conv, client, router)
+
+    assert exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert exc.value.__cause__ is timeout
+    assert "before your message was sent" in exc.value.message
+    assert len(router.waits) == int(drops_first)
+    ensure_attempts = [("POST", terminals_path)] * len(failures)
+    assert [call for call in client.calls if call[0] == "POST"] == ensure_attempts
+    assert store.appended_items == []
+    assert published_stream_events == []
+    assert not pending_inputs.has_pending(conv.id)
+    assert sessions_module._session_status_cache[conv.id] == initial_status
+
+
+@pytest.mark.asyncio
+async def test_native_dispatch_host_bound_non_timeout_failure_stays_durable() -> None:
+    """A transport failure outside the readiness timeout keeps its existing failure."""
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    terminals_path = f"/v1/sessions/{conv.id}/resources/terminals"
+    client = _FailingEnsureRunnerClient(
+        terminals_path, [httpx.ReadError("read failed", request=_ensure_request(terminals_path))]
+    )
+    router = _ReconnectWaitRouter(reconnects=True)
+
+    result = await _send_native_message(store, conv, client, router)
+
+    assert router.waits == []
+    assert [call for call in client.calls if call[0] == "POST"] == [("POST", terminals_path)]
+    assert result.pending_id is None
+    assert [item.type for item in store.appended_items] == ["message", "error"]
+    assert store.appended_items[1].data.code == "native_terminal_ensure_failed"
+    assert store.appended_items[1].data.message == (
+        "Native Claude terminal ensure request failed. read failed"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["router", "runner_id"])
+async def test_ensure_native_terminal_ready_host_bound_refuses_unwaitable_tunnel_loss(
+    missing: str,
+) -> None:
+    """With no router or runner id to wait on, a host-bound tunnel loss is still refused."""
+    import dataclasses
+
+    from omnigent.server.routes.sessions import _ensure_native_terminal_ready
+
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    terminals_path = f"/v1/sessions/{conv.id}/resources/terminals"
+    client = _FailingEnsureRunnerClient(
+        terminals_path, [_tunnel_loss("tunnel_closed", terminals_path)]
+    )
+    router = _ReconnectWaitRouter(reconnects=True)
+    if missing == "runner_id":
+        conv = dataclasses.replace(conv, runner_id=None)
+
+    with pytest.raises(OmnigentError) as exc:
+        await _ensure_native_terminal_ready(
+            client,  # type: ignore[arg-type]
+            conv.id,
+            conv,
+            runner_router=None if missing == "router" else router,  # type: ignore[arg-type]
+        )
+
+    assert exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert router.waits == []
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_ensure_native_terminal_ready_retries_over_the_runners_new_tunnel() -> None:
+    """Over the real tunnel transport, a mid-request drop waits for re-registration and retries.
+
+    Uses the real ``TunnelRegistry``/``WSTunnelTransport``/``RunnerRouter``:
+    deregistering the runner aborts the in-flight ensure with the transport's
+    own ``ConnectionError``, and the probe must stay pending until the runner
+    registers a new tunnel, then repeat the request over it.
+    """
+    import dataclasses
+
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        ResponseBodyFrame,
+        ResponseEndFrame,
+        ResponseHeadFrame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from omnigent.server.routes.sessions import _ensure_native_terminal_ready
+
+    class _IdleWS:
+        async def send_text(self, data: str) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            return await asyncio.Future()
+
+    hello = HelloFrame(
+        runner_version="0.1.0", frame_protocol_version=1, harnesses=["claude-native"], envs=[]
+    )
+    registry = TunnelRegistry()
+    registry.register("runner_one", _IdleWS(), hello)
+    store = _ConversationStore()
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
+    assert conv is not None
+    conv = dataclasses.replace(conv, runner_id="runner_one")
+    router = RunnerRouter(registry=registry, conversation_store=store)  # type: ignore[arg-type]
+    client = httpx.AsyncClient(
+        transport=WSTunnelTransport(registry, "runner_one"), base_url="http://runner"
+    )
+
+    async def _in_flight_request_id() -> str:
+        for _ in range(400):
+            session = registry.get("runner_one")
+            if session is not None and session.in_flight:
+                return next(iter(session.in_flight))
+            await asyncio.sleep(0.005)
+        raise AssertionError("ensure request never reached the tunnel")
+
+    try:
+        task = asyncio.create_task(
+            _ensure_native_terminal_ready(client, conv.id, conv, runner_router=router)
+        )
+        await _in_flight_request_id()
+        # The runner's tunnel dies under the in-flight ensure.
+        registry.deregister("runner_one")
+        await asyncio.sleep(0.02)
+        assert not task.done(), "the drop must park the ensure, not fail it"
+
+        # The runner re-registers; the ensure repeats over the new tunnel.
+        registry.register("runner_one", _IdleWS(), hello)
+        req_id = await _in_flight_request_id()
+        registry.route_response_frame(
+            "runner_one",
+            ResponseHeadFrame(
+                id=req_id, status=200, headers=[["content-type", "application/json"]]
+            ),
+        )
+        registry.route_response_frame(
+            "runner_one", ResponseBodyFrame(id=req_id, body="{}", encoding="utf-8")
+        )
+        registry.route_response_frame("runner_one", ResponseEndFrame(id=req_id))
+
+        outcome = await asyncio.wait_for(task, timeout=5.0)
+        assert outcome.error is None
+    finally:
+        await client.aclose()
+        await router.aclose()
+
+
 @pytest.mark.asyncio
 async def test_native_dispatch_persists_error_for_each_user_retry() -> None:
     """A fresh user retry gets its own durable terminal error.
@@ -3186,11 +8563,11 @@ async def test_native_dispatch_persists_error_for_each_user_retry() -> None:
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     store = _ConversationStore()
-    conv = store.get_conversation("conv_claude")
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
     assert conv is not None
     client = _FakeRunnerClient(
         responses={
-            "/v1/sessions/conv_claude/resources/terminals": (
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals": (
                 500,
                 {
                     "error": {
@@ -3208,7 +8585,7 @@ async def test_native_dispatch_persists_error_for_each_user_retry() -> None:
             data={"role": "user", "content": [{"type": "input_text", "text": text}]},
         )
         result = await _dispatch_session_event_to_runner(
-            "conv_claude",
+            "64a784c3aa907d1774f44313546947c6",
             conv,
             body,
             store,  # type: ignore[arg-type]
@@ -3229,8 +8606,8 @@ async def test_native_dispatch_persists_error_for_each_user_retry() -> None:
     # more would mean one retry wrote duplicate banners.
     assert len(errors) == 2
     assert [call[0] for call in client.post_json_calls] == [
-        "/v1/sessions/conv_claude/resources/terminals",
-        "/v1/sessions/conv_claude/resources/terminals",
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals",
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals",
     ]
     assert all(
         e.data.message == "Native Claude requires the 'claude' CLI on PATH." for e in errors
@@ -3250,11 +8627,11 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
     from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
 
     store = _ConversationStore()
-    conv = store.get_conversation("conv_claude")
+    conv = store.get_conversation("64a784c3aa907d1774f44313546947c6")
     assert conv is not None
     client = _FakeRunnerClient(
         responses={
-            "/v1/sessions/conv_claude/resources/terminals": (
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals": (
                 500,
                 {
                     "error": {
@@ -3271,7 +8648,7 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
         data={"role": "user", "content": [{"type": "input_text", "text": "first retry"}]},
     )
     await _dispatch_session_event_to_runner(
-        "conv_claude",
+        "64a784c3aa907d1774f44313546947c6",
         conv,
         first,
         store,  # type: ignore[arg-type]
@@ -3282,7 +8659,7 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
         created_by=None,
     )
     store.append(
-        "conv_claude",
+        "64a784c3aa907d1774f44313546947c6",
         [
             NewConversationItem(
                 type="message",
@@ -3300,7 +8677,7 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
         data={"role": "user", "content": [{"type": "input_text", "text": "second retry"}]},
     )
     await _dispatch_session_event_to_runner(
-        "conv_claude",
+        "64a784c3aa907d1774f44313546947c6",
         conv,
         second,
         store,  # type: ignore[arg-type]
@@ -3338,10 +8715,67 @@ async def test_relay_skips_malformed_resource_created_from_runner() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     events = [i for i in store.appended_items if i.type == "resource_event"]
     assert events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.failed"])
+@pytest.mark.parametrize("reported_model", ["claude-opus-4-8", "<synthetic>"])
+async def test_relay_persists_harness_reported_model(
+    terminal_type: str,
+    reported_model: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK terminal usage records the concrete model on the session snapshot."""
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.session_stream.publish",
+        lambda _session_id, event: published.append(event),
+    )
+    store = _ConversationStore()
+    client = _FakeStreamingRunnerClient(
+        [
+            _sse_frame(
+                {
+                    "type": terminal_type,
+                    "response": {
+                        "id": "resp_model",
+                        "model": "repro_agent",
+                        "usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                            "model": reported_model,
+                        },
+                    },
+                }
+            ),
+            "data: [DONE]\n\n",
+        ]
+    )
+
+    await _relay_runner_stream(session_id, client, store)  # type: ignore[arg-type]
+
+    expected = None if reported_model == "<synthetic>" else reported_model
+    assert store.get_conversation(session_id).reported_model == expected  # type: ignore[union-attr]
+    model_events = [event for event in published if event.get("type") == "session.model"]
+    assert model_events == (
+        []
+        if expected is None
+        else [
+            {
+                "type": "session.model",
+                "conversation_id": session_id,
+                "model": "claude-opus-4-8",
+            }
+        ]
+    )
 
 
 @pytest.mark.asyncio
@@ -3357,13 +8791,13 @@ async def test_relay_skips_malformed_resource_created_from_runner() -> None:
             "type": "session.resource.deleted",
             "resource_id": "",
             "resource_type": "terminal",
-            "session_id": "conv_proxy",
+            "session_id": "79b22ebd2309e48fdeb450c65611d51b",
         },
         {
             "type": "session.resource.deleted",
             "resource_id": "terminal_zsh_s1",
             "resource_type": "",
-            "session_id": "conv_proxy",
+            "session_id": "79b22ebd2309e48fdeb450c65611d51b",
         },
     ],
 )
@@ -3382,7 +8816,7 @@ async def test_relay_skips_empty_resource_id_or_type_from_runner(
     store = _ConversationStore()
     client = _FakeStreamingRunnerClient([_sse_frame(frame_payload), "data: [DONE]\n\n"])
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     events = [i for i in store.appended_items if i.type == "resource_event"]
     assert events == []
@@ -3451,7 +8885,7 @@ async def test_relay_pairs_function_call_output_with_call_response_id() -> None:
         ]
     )
 
-    await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+    await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
     outputs = [i for i in store.appended_items if i.type == "function_call_output"]
     # Exactly one output — the single tool result in the stream. Zero
@@ -3493,7 +8927,7 @@ async def test_relay_publishes_inflight_frames_and_discards_on_exit() -> None:
     published: list[dict[str, Any]] = []
 
     async def _consume() -> None:
-        async for event in session_stream.subscribe("conv_proxy"):
+        async for event in session_stream.subscribe("79b22ebd2309e48fdeb450c65611d51b"):
             published.append(event)
 
     try:
@@ -3524,8 +8958,8 @@ async def test_relay_publishes_inflight_frames_and_discards_on_exit() -> None:
             ]
         )
 
-        await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
-        session_stream.close("conv_proxy")
+        await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
+        session_stream.close("79b22ebd2309e48fdeb450c65611d51b")
         await consumer
 
         # Producer: the relay published the lifecycle + text frames that
@@ -3541,7 +8975,7 @@ async def test_relay_publishes_inflight_frames_and_discards_on_exit() -> None:
         # Leak fix: the relay's teardown discarded the entry. A non-empty
         # result means the finally discard was dropped and a Stop / runner
         # death would strand stale text (replayed on the next reload).
-        assert inflight_text.snapshot_for("conv_proxy") == [], (
+        assert inflight_text.snapshot_for("79b22ebd2309e48fdeb450c65611d51b") == [], (
             "relay exit must discard the in-flight entry"
         )
     finally:
@@ -3566,7 +9000,7 @@ async def test_relay_fences_cancelled_turn_and_resumes_on_next_turn(
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes.sessions import _relay_runner_stream
 
-    sid = "conv_fenced"
+    sid = "693c79ed3286f353bfb89489e0f4f643"
     published: list[dict[str, Any]] = []
 
     def _capture(session_id: str, event: dict[str, Any]) -> None:
@@ -3621,6 +9055,900 @@ async def test_relay_fences_cancelled_turn_and_resumes_on_next_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first_append", [False, True])
+@pytest.mark.parametrize("with_client_id", [False, True])
+async def test_relay_settles_queued_native_message_on_failed_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fail_first_append: bool,
+    with_client_id: bool,
+) -> None:
+    """A failed native turn commits the queued web message ahead of its error item.
+
+    Native sessions do not persist a web message at POST time; the transcript
+    forwarder mirrors it back and drains its queued entry. When the runner
+    reports the turn failed, the harness never received the message, so the
+    relay commits the queued entry as the user message (sender intact),
+    publishes the consumed event that swaps the optimistic bubble, and leaves
+    nothing queued for a later mirrored message to drain by mistake.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.orchestration import (
+        _settle_undelivered_native_input,
+    )
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    store = _FailOnceStore() if fail_first_append else _ConversationStore()
+    content = [{"type": "input_text", "text": "set up the worktree"}]
+    stable_id = "7f3a9c1e5b2d4f6a8c0e1d2b3a4f5c6d" if with_client_id else None
+    pending_id = pending_inputs.record(
+        sid,
+        content,
+        created_by="alice@example.com",
+        stable_id=stable_id,
+    )
+    original = pending_inputs.delivery_attributes_for(sid, pending_id)
+    identity = {
+        key: value
+        for key, value in original.items()
+        if key in {"input_stable_id", "pending_id", "delivery_attempt_id"}
+    }
+    caplog.set_level(logging.INFO)
+    # A second message the runner is still holding for the next turn.
+    queued_next = pending_inputs.record(
+        sid,
+        [{"type": "input_text", "text": "then run the tests"}],
+        created_by="alice@example.com",
+        stable_id="8a4b0d2f6c3e5a7b9d1f2e3c4b5a6d7e",
+    )
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def _capture(session_id: str, event: dict[str, Any]) -> None:
+        published.append(event)
+        real_publish(session_id, event)
+
+    monkeypatch.setattr("omnigent.server.routes.sessions.session_stream.publish", _capture)
+    client = _ScriptedStreamingRunnerClient(
+        [
+            _sse_frame(
+                {"type": "response.in_progress", "response": {"id": "resp_fail", "model": "codex"}}
+            ),
+            _sse_frame(
+                {
+                    "type": "response.failed",
+                    # The runner names the message this turn carried.
+                    **identity,
+                    "response": {
+                        "id": "resp_fail",
+                        "model": "codex",
+                        "error": {
+                            "code": "databricks_sign_in_pending",
+                            "message": "Codex is waiting for a sign-in in the terminal.",
+                            # The harness says the message never reached it.
+                            "undelivered": True,
+                        },
+                    },
+                }
+            ),
+            _sse_frame(
+                {
+                    "type": "session.status",
+                    "status": "failed",
+                    "response_id": "resp_fail",
+                    "error": {
+                        "code": "databricks_sign_in_pending",
+                        "message": "Codex is waiting for a sign-in in the terminal.",
+                    },
+                }
+            ),
+            "data: [DONE]\n\n",
+        ]
+    )
+
+    try:
+        if fail_first_append:
+            await _settle_undelivered_native_input(
+                store,  # type: ignore[arg-type]
+                sid,
+                "resp_fail",
+                stable_id,
+                pending_id=pending_id,
+                delivery_attempt_id=str(original["delivery_attempt_id"]),
+            )
+            assert store.appended_items == []
+            assert [e["pending_id"] for e in pending_inputs.snapshot_for(sid)] == [
+                pending_id,
+                queued_next,
+            ]
+            restored = pending_inputs.delivery_attributes_for(sid, pending_id)
+            assert restored["delivery_attempt_id"] == original["delivery_attempt_id"]
+            assert restored["input_enqueued_at_ms"] == original["input_enqueued_at_ms"]
+            assert not any(
+                getattr(record, "event_name", None) == "native_input_settled"
+                for record in caplog.records
+            )
+            assert not any(e.get("type") == "session.input.consumed" for e in published)
+        await _relay_runner_stream(sid, client, store)  # type: ignore[arg-type]
+
+        if not with_client_id:
+            await _settle_undelivered_native_input(
+                store,  # type: ignore[arg-type]
+                sid,
+                "resp_fail",
+                None,
+                pending_id=pending_id,
+                delivery_attempt_id=str(original["delivery_attempt_id"]),
+            )
+
+        types = [i.type for i in store.appended_items]
+        assert types == ["message", "error"], types
+        # The runner's failed edge names its turn; the relay keeps that id so the
+        # web folds the edge into the response's own error card.
+        failed_edges = [
+            e
+            for e in published
+            if e.get("type") == "session.status" and e.get("status") == "failed"
+        ]
+        assert [e.get("response_id") for e in failed_edges] == ["resp_fail"]
+        message, error = store.appended_items
+        assert message.data.user_authored is True
+        assert message.data.role == "user"
+        assert "".join(b["text"] for b in message.data.content) == "set up the worktree"
+        assert message.created_by == "alice@example.com"
+        # Both items share the failed turn's id so they group in one bubble.
+        assert message.response_id == "resp_fail"
+        assert error.response_id == "resp_fail"
+        assert error.data.code == "databricks_sign_in_pending"
+        # Only the failed turn's own message settled; the next one stays queued.
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(sid)] == [queued_next]
+        consumed = [e for e in published if e.get("type") == "session.input.consumed"]
+        assert len(consumed) == 1
+        assert consumed[0]["data"]["cleared_pending_id"] == pending_id
+        assert consumed[0]["data"]["created_by"] == "alice@example.com"
+        [record] = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "native_input_settled"
+        ]
+        attrs = record.attributes
+        assert attrs["outcome"] == "reported_undelivered"
+        assert attrs["pending_id"] == pending_id
+        assert attrs.get("input_stable_id") == stable_id
+        assert attrs["delivery_attempt_id"] == original["delivery_attempt_id"]
+        assert attrs["input_enqueued_at_ms"] == original["input_enqueued_at_ms"]
+        assert attrs["item_id"] == consumed[0]["data"]["item_id"]
+        assert attrs["response_id"] == message.response_id == "resp_fail"
+        assert attrs["match_method"] == (
+            "input_stable_id" if with_client_id else "pending_id_and_delivery_attempt_id"
+        )
+        assert attrs["cause_class"] == "rejected_before_handoff"
+        assert attrs["reason_code"] == "databricks_sign_in_pending"
+        assert attrs["lifecycle_response_id"] == "resp_fail"
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_copy_expired", [True, False])
+@pytest.mark.parametrize("parked_response_id", [None, "resp_" + "c" * 32])
+async def test_relay_records_queued_native_messages_reported_after_a_long_prompt_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    parked_response_id: str | None,
+    server_copy_expired: bool,
+) -> None:
+    """Messages the runner reports as not sent after a long prompt wait stay visible.
+
+    Two web messages are queued behind an unanswered native prompt. When the
+    runner's human-wait hold runs out, it reports each message as an
+    input-only failure under its own response id, carrying its content, while
+    the turn is still parked. Each must become the user message plus its
+    not-sent error under that id and be published live. That holds both when
+    the server's queued copies outlived their TTL and when they are still
+    there. The parked turn, with or without a tracked response, keeps its
+    status and response id.
+    """
+    from omnigent.runner.app import _prompt_wait_expired_failure
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock["t"])
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    texts = ["first follow-up", "second follow-up"]
+    bodies = []
+    for text, stable_id in zip(
+        texts,
+        ["7f3a9c1e5b2d4f6a8c0e1d2b3a4f5c6d", "8a4b0d2f6c3e5a7b9d1f2e3c4b5a6d7e"],
+        strict=True,
+    ):
+        content = [{"type": "input_text", "text": text}]
+        pending_id = pending_inputs.record(
+            session_id, content, created_by="alice@example.com", stable_id=stable_id
+        )
+        identity = pending_inputs.delivery_attributes_for(session_id, pending_id)
+        bodies.append({"type": "message", "content": content, **identity})
+    if server_copy_expired:
+        clock["t"] += pending_inputs._TTL_S + 1
+        assert pending_inputs.snapshot_for(session_id) == []
+    failures = [_prompt_wait_expired_failure(body) for body in bodies]
+    failure_ids = [failure["response"]["id"] for failure in failures]  # type: ignore[index]
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _session_id, event: published.append(event)
+    )
+    store = _ConversationStore()
+    # No saved startup inputs: the server's only copies were the expired ones.
+    store.list_pending_inputs = lambda _conversation_id: []  # type: ignore[attr-defined]
+    parked_turn = (
+        [
+            _sse_frame(
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": parked_response_id, "model": "claude"},
+                }
+            )
+        ]
+        if parked_response_id is not None
+        else []
+    )
+    parked_turn_ends = (
+        [
+            _sse_frame({"type": "response.output_text.delta", "delta": "all done"}),
+            _sse_frame(
+                {
+                    "type": "response.completed",
+                    "response": {"id": parked_response_id, "status": "completed"},
+                }
+            ),
+        ]
+        if parked_response_id is not None
+        else []
+    )
+    client = _ScriptedStreamingRunnerClient(
+        [
+            *parked_turn,
+            _sse_frame(
+                {"type": "session.status", "status": "running", "blocked_on": "permission prompt"}
+            ),
+            *[_sse_frame(failure) for failure in failures],
+            *parked_turn_ends,
+            "data: [DONE]\n\n",
+        ]
+    )
+
+    try:
+        await _relay_runner_stream(session_id, client, store)  # type: ignore[arg-type]
+
+        recorded = [
+            (item.type, item.response_id)
+            for item in store.appended_items
+            if item.response_id in failure_ids
+        ]
+        assert recorded == [
+            ("message", failure_ids[0]),
+            ("error", failure_ids[0]),
+            ("message", failure_ids[1]),
+            ("error", failure_ids[1]),
+        ]
+        messages = [
+            item
+            for item in store.appended_items
+            if item.type == "message" and item.response_id in failure_ids
+        ]
+        assert ["".join(b["text"] for b in m.data.content) for m in messages] == texts
+        assert all(m.data.role == "user" and m.data.user_authored for m in messages)
+        assert [m.created_by for m in messages] == [
+            None if server_copy_expired else "alice@example.com"
+        ] * 2
+        assert pending_inputs.snapshot_for(session_id) == []
+        errors = [
+            item
+            for item in store.appended_items
+            if item.type == "error" and item.response_id in failure_ids
+        ]
+        assert [e.data.code for e in errors] == ["native_prompt_wait_expired"] * 2
+        # Live clients get both pairs as conversation items, like a skipped native
+        # input, never as a response terminal they would apply to the active turn.
+        consumed = [event for event in published if event.get("type") == "session.input.consumed"]
+        assert [event["data"]["cleared_pending_id"] for event in consumed] == [
+            body["pending_id"] for body in bodies
+        ]
+        assert [
+            "".join(block["text"] for block in event["data"]["data"]["content"])
+            for event in consumed
+        ] == texts
+        live_errors = [
+            event["item"]
+            for event in published
+            if event.get("type") == "response.output_item.done"
+            and event["item"].get("type") == "error"
+        ]
+        assert [(item["response_id"], item["code"]) for item in live_errors] == [
+            (failure_id, "native_prompt_wait_expired") for failure_id in failure_ids
+        ]
+        # The parked turn is untouched: no response terminal or status edge from
+        # the failures, so no client closes its turn or flips to idle.
+        terminals = [
+            event
+            for event in published
+            if event.get("type")
+            in {
+                "response.completed",
+                "response.failed",
+                "response.cancelled",
+                "response.incomplete",
+            }
+        ]
+        assert [event["response"]["id"] for event in terminals] == (
+            [parked_response_id] if parked_response_id is not None else []
+        )
+        assert [
+            event.get("status") for event in published if event.get("type") == "session.status"
+        ] == ["running"]
+        if parked_response_id is None:
+            assert sessions_module._session_status_cache.get(session_id) == "running"
+        else:
+            # Its own reply still persists under its own response id.
+            assert [
+                item.response_id
+                for item in store.appended_items
+                if item.type == "message" and item.data.role == "assistant"
+            ] == [parked_response_id]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+def test_undelivered_input_content_is_bounded_and_well_formed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runner-sent content is used only as a list of blocks within the event size limit."""
+    from omnigent.server.routes._sessions import orchestration
+
+    block = {"type": "input_text", "text": "hi"}
+    encoded_bytes = len(json.dumps([block], separators=(",", ":")).encode())
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", encoded_bytes)
+    assert orchestration._undelivered_input_content({"input_content": [block]}) == [block]
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", encoded_bytes - 1)
+    assert orchestration._undelivered_input_content({"input_content": [block]}) is None
+    for malformed in (None, [], "hi", [block, "hi"], [{"type": "input_text", "text": object()}]):
+        assert orchestration._undelivered_input_content({"input_content": malformed}) is None
+    # Non-ASCII text counts as UTF-8 bytes, as the request limit does, not escaped.
+    wide = [{"type": "input_text", "text": "\u6f22\u5b57" * 4}]
+    wide_bytes = len(json.dumps(wide, separators=(",", ":"), ensure_ascii=False).encode())
+    assert wide_bytes < len(json.dumps(wide, separators=(",", ":")).encode())
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", wide_bytes)
+    assert orchestration._undelivered_input_content({"input_content": wide}) == wide
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", wide_bytes - 1)
+    assert orchestration._undelivered_input_content({"input_content": wide}) is None
+
+
+@pytest.mark.asyncio
+async def test_relay_records_each_contentless_input_only_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two input-only failures with no recoverable message each keep their own error.
+
+    Neither the server's queued copy nor the runner's content survives, so no
+    user message separates them; the errors are keyed by their own response
+    ids, not their text, so the second is still stored and shown.
+    """
+    from omnigent.runner.app import _prompt_wait_expired_failure
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    failures = []
+    for stable_id in ("7f3a9c1e5b2d4f6a8c0e1d2b3a4f5c6d", "8a4b0d2f6c3e5a7b9d1f2e3c4b5a6d7e"):
+        failure = _prompt_wait_expired_failure(
+            {"type": "message", "content": [], "input_stable_id": stable_id}
+        )
+        assert "input_content" not in failure
+        failures.append(failure)
+    failure_ids = [failure["response"]["id"] for failure in failures]  # type: ignore[index]
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _session_id, event: published.append(event)
+    )
+    store = _ConversationStore()
+    store.list_pending_inputs = lambda _conversation_id: []  # type: ignore[attr-defined]
+    client = _ScriptedStreamingRunnerClient(
+        [*[_sse_frame(failure) for failure in failures], "data: [DONE]\n\n"]
+    )
+    try:
+        await _relay_runner_stream(session_id, client, store)  # type: ignore[arg-type]
+
+        assert [(item.type, item.response_id) for item in store.appended_items] == [
+            ("error", failure_id) for failure_id in failure_ids
+        ]
+        assert [
+            event["item"]["response_id"]
+            for event in published
+            if event.get("type") == "response.output_item.done"
+        ] == failure_ids
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_turnless_setup_failure_settles_by_stable_id_without_a_second_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    stable_id = "7f3a9c1e5b2d4f6a8c0e1d2b3a4f5c6d"
+    pending_id = pending_inputs.record(
+        session_id,
+        [{"type": "input_text", "text": "set up the worktree"}],
+        created_by="alice@example.com",
+        stable_id=stable_id,
+    )
+    next_pending = pending_inputs.record(
+        session_id,
+        [{"type": "input_text", "text": "then run the tests"}],
+        stable_id="8a4b0d2f6c3e5a7b9d1f2e3c4b5a6d7e",
+    )
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _session_id, event: published.append(event)
+    )
+    store = _ConversationStore()
+    client = _ScriptedStreamingRunnerClient(
+        [
+            _sse_frame(
+                {
+                    "type": "response.failed",
+                    "input_stable_id": stable_id,
+                    "response": {
+                        "status": "failed",
+                        "error": {
+                            "code": "runner_error",
+                            "message": "turn setup failed",
+                            "undelivered": True,
+                        },
+                    },
+                    "error": {
+                        "code": "runner_error",
+                        "message": "turn setup failed",
+                        "undelivered": True,
+                    },
+                }
+            ),
+            _sse_frame(
+                {
+                    "type": "session.status",
+                    "status": "failed",
+                    "error": {"code": "runner_error", "message": "turn setup failed"},
+                }
+            ),
+            "data: [DONE]\n\n",
+        ]
+    )
+
+    try:
+        await _relay_runner_stream(session_id, client, store)  # type: ignore[arg-type]
+
+        assert [item.type for item in store.appended_items] == ["message"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)] == [
+            next_pending
+        ]
+        consumed = [event for event in published if event.get("type") == "session.input.consumed"]
+        assert [event["data"]["cleared_pending_id"] for event in consumed] == [pending_id]
+        assert not [event for event in published if event.get("type") == "response.failed"]
+        failed = [
+            event
+            for event in published
+            if event.get("type") == "session.status" and event.get("status") == "failed"
+        ]
+        assert [(event["error"]["code"], event.get("response_id")) for event in failed] == [
+            ("runner_error", None)
+        ]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("undelivered", [True, False])
+@pytest.mark.parametrize(
+    "identity_kind",
+    ["stable", "server", "missing_attempt", "wrong_attempt", "conflicting", "malformed"],
+)
+async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
+    undelivered: bool,
+    identity_kind: str,
+) -> None:
+    """Preserve one real error without a second missing-transcript error on the next turn."""
+    from omnigent.inner.executor import ExecutorError, MockExecutor
+    from omnigent.runtime import pending_inputs
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.routes.sessions import (
+        _persist_external_conversation_item,
+        _relay_runner_stream,
+    )
+    from omnigent.server.schemas import CreateResponseRequest
+
+    pending_inputs.reset_for_tests()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    store = _ConversationStore()
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    first_stable_id = "7f3a9c1e5b2d4f6a8c0e1d2b3a4f5c6d" if identity_kind == "stable" else None
+    first_content = [{"type": "input_text", "text": "set up the worktree"}]
+    next_content = [{"type": "input_text", "text": "then run the tests"}]
+    first_pending = pending_inputs.record(
+        sid, first_content, created_by="alice@example.com", stable_id=first_stable_id
+    )
+    next_pending = pending_inputs.record(sid, next_content, created_by="alice@example.com")
+    identity = {
+        key: value
+        for key, value in pending_inputs.delivery_attributes_for(sid, first_pending).items()
+        if key in {"input_stable_id", "pending_id", "delivery_attempt_id"}
+    }
+    if identity_kind == "stable":
+        identity = {"input_stable_id": first_stable_id}
+    elif identity_kind == "missing_attempt":
+        identity.pop("delivery_attempt_id")
+    elif identity_kind == "wrong_attempt":
+        identity["delivery_attempt_id"] = "f" * 32
+    elif identity_kind == "conflicting":
+        identity["pending_id"] = next_pending
+    elif identity_kind == "malformed":
+        identity["input_stable_id"] = "invalid identity"
+    # Script only the executor boundary; the real adapter must transport its evidence.
+    executor = MockExecutor()
+    executor.enqueue_events(
+        [ExecutorError(message="Terminal is not ready", undelivered=undelivered)]
+    )
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    ctx = TurnContext(
+        response_id="resp_not_ready", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            await adapter.run_turn(
+                CreateResponseRequest(model="test-agent", input=first_content), ctx
+            )
+        error = adapter._build_error_detail(raised.value).model_dump(exclude_none=True)
+        client = _ScriptedStreamingRunnerClient(
+            [
+                _sse_frame(
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": "resp_not_ready", "model": "claude"},
+                    }
+                ),
+                _sse_frame(
+                    {
+                        "type": "response.failed",
+                        **identity,
+                        "response": {
+                            "id": "resp_not_ready",
+                            "model": "claude",
+                            "error": error,
+                        },
+                    }
+                ),
+                "data: [DONE]\n\n",
+            ]
+        )
+        await _relay_runner_stream(sid, client, store)  # type: ignore[arg-type]
+        if not undelivered or identity_kind not in {"stable", "server"}:
+            assert [item.type for item in store.appended_items] == ["error"]
+            assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+                first_pending,
+                next_pending,
+            ]
+            return
+
+        assert [item.type for item in store.appended_items] == ["message", "error"]
+        first, failure = store.appended_items
+        assert first.data.content == first_content
+        assert first.created_by == "alice@example.com"
+        assert first.response_id == failure.response_id == "resp_not_ready"
+        assert failure.data.code == "RuntimeError"
+        assert failure.data.message == "inner executor error: Terminal is not ready"
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            next_pending
+        ]
+
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {"role": "user", "content": next_content},
+                    "response_id": "resp_next",
+                    "source_id": "claude:next-input:0",
+                },
+            ),
+            store,  # type: ignore[arg-type]
+        )
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        assert store.appended_items[-1].data.content == next_content
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        await adapter.on_shutdown()
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_auth_refusal_is_not_reclassified_as_missing_by_later_mirror(
+    tmp_path: Path,
+) -> None:
+    """A pre-delivery refusal must not be reported again as a missing message.
+
+    Claude refuses web ``/login`` before touching the terminal. If that failure
+    is not marked undelivered, the input stays pending. The next successful
+    message's transcript mirror skips it and persists a second error with code
+    ``native_prompt_not_recorded``.
+    """
+    from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
+    from omnigent.runtime import pending_inputs
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.routes.sessions import (
+        _persist_external_conversation_item,
+        _relay_runner_stream,
+    )
+    from omnigent.server.schemas import CreateResponseRequest
+
+    pending_inputs.reset_for_tests()
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    store = _ConversationStore()
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None
+    first_stable_id = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+    later_stable_id = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b"
+    auth_content = [{"type": "input_text", "text": "/login"}]
+    later_content = [{"type": "input_text", "text": "continue after login"}]
+    first_pending = pending_inputs.record(
+        session_id,
+        auth_content,
+        created_by="alice@example.com",
+        stable_id=first_stable_id,
+    )
+    adapter = ExecutorAdapter(executor_factory=lambda: ClaudeNativeExecutor(tmp_path))
+    context = TurnContext(
+        response_id="resp_login_refused",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            await adapter.run_turn(
+                CreateResponseRequest(model="claude", input=auth_content),
+                context,
+            )
+        refusal = adapter._build_error_detail(raised.value).model_dump(exclude_none=True)
+        failed_turn = _ScriptedStreamingRunnerClient(
+            [
+                _sse_frame(
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": "resp_login_refused", "model": "claude"},
+                    }
+                ),
+                _sse_frame(
+                    {
+                        "type": "response.failed",
+                        "input_stable_id": first_stable_id,
+                        "response": {
+                            "id": "resp_login_refused",
+                            "model": "claude",
+                            "error": refusal,
+                        },
+                    }
+                ),
+                "data: [DONE]\n\n",
+            ]
+        )
+        await _relay_runner_stream(session_id, failed_turn, store)  # type: ignore[arg-type]
+
+        later_pending = pending_inputs.record(
+            session_id,
+            later_content,
+            created_by="alice@example.com",
+            stable_id=later_stable_id,
+        )
+        await _persist_external_conversation_item(
+            session_id,
+            conversation,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {"role": "user", "content": later_content},
+                    "response_id": "native_later_turn",
+                    "source_id": "claude:later:0",
+                },
+            ),
+            store,  # type: ignore[arg-type]
+        )
+
+        missing_errors = [
+            (item.data.code, item.data.message)
+            for item in store.appended_items
+            if item.type == "error" and item.data.code == "native_prompt_not_recorded"
+        ]
+        assert missing_errors == [], (
+            "generated 'Web message missing from native transcript': the refused input "
+            f"{first_pending} stayed pending and was reported missing when the later mirror "
+            f"settled {later_pending}; persisted={missing_errors}"
+        )
+        assert refusal.get("undelivered") is True
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)] == []
+        assert later_pending not in pending_inputs.pending_ids(session_id)
+    finally:
+        await adapter.on_shutdown()
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_relay_leaves_the_queue_alone_when_the_harness_may_have_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A failure the harness does not mark undelivered settles nothing, even with the id.
+
+    Codex can accept a turn and fail before its mirror arrives. The stamped id
+    says which message the turn carried, not that it never got through; if the
+    relay settled it, the late mirror would drain the next queued entry and
+    give this message that entry's identity and attachments. So the message
+    stays queued for its own mirror, and the entry behind it is untouched.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    sid = "86c9a6e5cc129f3996166535768169e8"
+    store = _ConversationStore()
+    a_stable = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d"
+    a_pending = pending_inputs.record(
+        sid,
+        [{"type": "input_text", "text": "A"}],
+        created_by="alice@example.com",
+        stable_id=a_stable,
+    )
+    b_pending = pending_inputs.record(
+        sid,
+        [{"type": "input_text", "text": "B"}],
+        created_by="alice@example.com",
+        stable_id="5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+    )
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def _capture(session_id: str, event: dict[str, Any]) -> None:
+        published.append(event)
+        real_publish(session_id, event)
+
+    monkeypatch.setattr("omnigent.server.routes.sessions.session_stream.publish", _capture)
+    client = _ScriptedStreamingRunnerClient(
+        [
+            _sse_frame(
+                {"type": "response.in_progress", "response": {"id": "resp_a", "model": "codex"}}
+            ),
+            _sse_frame(
+                {
+                    "type": "response.failed",
+                    "input_stable_id": a_stable,
+                    "response": {
+                        "id": "resp_a",
+                        "model": "codex",
+                        "error": {
+                            "code": "codex_turn_error",
+                            "message": "Codex native executor error: connection reset.",
+                        },
+                    },
+                }
+            ),
+            "data: [DONE]\n\n",
+        ]
+    )
+    try:
+        await _relay_runner_stream(sid, client, store)  # type: ignore[arg-type]
+        assert [i.type for i in store.appended_items] == ["error"]
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(sid)] == [
+            a_pending,
+            b_pending,
+        ]
+        assert not any(e.get("type") == "session.input.consumed" for e in published)
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_relay_leaves_later_queued_messages_when_a_delivered_turn_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A turn that fails after its message was mirrored settles nothing.
+
+    Message A reached the harness and was mirrored back (its entry drained);
+    B and C are still queued because the runner holds them for later turns.
+    When A then fails mid-turn, settling by queue order would commit B under
+    A's response and let B's own mirror consume C. Settlement is by the id
+    the runner stamps on the failure, so B and C stay queued, in order.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    sid = "75b895d4bb018e2885055424657058d7"
+    store = _ConversationStore()
+    a_stable = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+    a_pending = pending_inputs.record(
+        sid,
+        [{"type": "input_text", "text": "A"}],
+        created_by="alice@example.com",
+        stable_id=a_stable,
+    )
+    b_pending = pending_inputs.record(
+        sid,
+        [{"type": "input_text", "text": "B"}],
+        created_by="alice@example.com",
+        stable_id="2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+    )
+    c_pending = pending_inputs.record(
+        sid,
+        [{"type": "input_text", "text": "C"}],
+        created_by="alice@example.com",
+        stable_id="3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+    )
+    # A's mirror already drained its entry before the turn failed.
+    assert pending_inputs.resolve(sid, a_pending) is not None
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def _capture(session_id: str, event: dict[str, Any]) -> None:
+        published.append(event)
+        real_publish(session_id, event)
+
+    monkeypatch.setattr("omnigent.server.routes.sessions.session_stream.publish", _capture)
+    client = _ScriptedStreamingRunnerClient(
+        [
+            _sse_frame(
+                {"type": "response.in_progress", "response": {"id": "resp_a", "model": "codex"}}
+            ),
+            _sse_frame(
+                {
+                    "type": "response.failed",
+                    "input_stable_id": a_stable,
+                    "response": {
+                        "id": "resp_a",
+                        "model": "codex",
+                        "error": {"code": "codex_turn_error", "message": "Codex crashed."},
+                    },
+                }
+            ),
+            "data: [DONE]\n\n",
+        ]
+    )
+    try:
+        await _relay_runner_stream(sid, client, store)  # type: ignore[arg-type]
+        assert [i.type for i in store.appended_items] == ["error"]
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(sid)] == [
+            b_pending,
+            c_pending,
+        ]
+        assert not any(e.get("type") == "session.input.consumed" for e in published)
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
 async def test_relay_flushes_partial_text_on_failed_turn_before_error_item() -> None:
     """A failed turn persists its streamed narration, ordered before the error.
 
@@ -3635,7 +9963,7 @@ async def test_relay_flushes_partial_text_on_failed_turn_before_error_item() -> 
     from omnigent.server.routes.sessions import _relay_runner_stream
 
     inflight_text.reset_for_tests()
-    sid = "conv_proxy"
+    sid = "79b22ebd2309e48fdeb450c65611d51b"
     store = _ConversationStore()
     # In-flight replay snapshots probed at deterministic points: after the
     # deltas (entry populated) and after the failed terminal (entry cleared).
@@ -3724,7 +10052,7 @@ async def test_relay_flushes_final_text_on_fenced_response_completed(
     from omnigent.server.routes.sessions import _relay_runner_stream
 
     inflight_text.reset_for_tests()
-    sid = "conv_fence_completed"
+    sid = "0324351dd7cff62baefd1172b4d99a31"
     store = _ConversationStore()
     published: list[dict[str, Any]] = []
     real_publish = session_stream.publish
@@ -3793,7 +10121,7 @@ async def test_relay_persists_pre_stop_narration_on_fenced_incomplete(
     from omnigent.server.routes.sessions import _relay_runner_stream
 
     inflight_text.reset_for_tests()
-    sid = "conv_fence_incomplete"
+    sid = "b47007d2de93605dd8229a49620b190a"
     store = _ConversationStore()
     published: list[dict[str, Any]] = []
     real_publish = session_stream.publish
@@ -3866,7 +10194,7 @@ async def test_relay_lets_elicitation_resolved_pass_the_fence(
 
     inflight_text.reset_for_tests()
     pending_elicitations.reset_for_tests()
-    sid = "conv_fence_elicit"
+    sid = "9a77e31b1f918849f16318b90d8759a3"
     store = _ConversationStore()
     published: list[dict[str, Any]] = []
     real_publish = session_stream.publish
@@ -3938,7 +10266,7 @@ async def test_relay_suppresses_fenced_deltas_until_running_when_no_terminal_arr
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes.sessions import _relay_runner_stream
 
-    sid = "conv_fence_no_terminal"
+    sid = "7e19212006f58af9e334464ad92d69d8"
     published: list[dict[str, Any]] = []
 
     def _capture(session_id: str, event: dict[str, Any]) -> None:
@@ -4053,7 +10381,7 @@ async def test_relay_interleaves_text_segments_with_tool_calls() -> None:
     )
 
     try:
-        await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+        await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
         # Persisted order interleaves narration with its tool calls — the
         # first text lands BEFORE call_1, not pooled after every tool.
@@ -4131,7 +10459,7 @@ async def test_relay_flush_drops_committed_text_from_inflight_replay(
         ]
     )
     try:
-        await _relay_runner_stream("conv_proxy", client, store)  # type: ignore[arg-type]
+        await _relay_runner_stream("79b22ebd2309e48fdeb450c65611d51b", client, store)  # type: ignore[arg-type]
 
         # The narration committed as its own message...
         msgs = [i for i in store.appended_items if i.type == "message"]
@@ -4141,7 +10469,7 @@ async def test_relay_flush_drops_committed_text_from_inflight_replay(
         # ...and the flush dropped it from the replay, so a reconnect here
         # gets nothing. If reset_text were removed, snapshot_for would
         # replay the committed text and double-render it.
-        assert inflight_text.snapshot_for("conv_proxy") == [], (
+        assert inflight_text.snapshot_for("79b22ebd2309e48fdeb450c65611d51b") == [], (
             "flushed (committed) text must not replay on mid-turn reconnect"
         )
     finally:
@@ -4236,7 +10564,7 @@ class _SubagentTerminalStore:
 def _make_subagent_conv(child_id: str, *, wrapper: str, kind: str = "sub_agent") -> Conversation:
     """Build a sub-agent conversation row for terminal-delivery relay tests.
 
-    :param child_id: Child session id, e.g. ``"conv_cc_child"``.
+    :param child_id: Child session id, e.g. ``"81c8ded726a170a0b623598bcc465efc"``.
     :param wrapper: ``omnigent.wrapper`` label, e.g.
         ``"claude-code-native-ui"`` or ``"codex-native-ui"``.
     :param kind: Conversation kind, ``"sub_agent"`` or ``"default"``.
@@ -4246,9 +10574,9 @@ def _make_subagent_conv(child_id: str, *, wrapper: str, kind: str = "sub_agent")
         id=child_id,
         created_at=1,
         updated_at=1,
-        root_conversation_id="conv_parent",
-        parent_conversation_id="conv_parent",
-        agent_id="ag_test",
+        root_conversation_id="ead6d59a6b650d19dbdf61ec32426f4e",
+        parent_conversation_id="ead6d59a6b650d19dbdf61ec32426f4e",
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
         kind=kind,
         labels={"omnigent.ui": "terminal", "omnigent.wrapper": wrapper},
     )
@@ -4283,7 +10611,7 @@ async def test_relay_never_delivers_terminal_on_pty_status(
     """
     from omnigent.server.routes.sessions import _relay_runner_stream
 
-    child_id = "conv_relay_nodeliver"
+    child_id = "d30d5c132923e646113e9a2bfb28f15a"
     store = _SubagentTerminalStore(
         _make_subagent_conv(child_id, wrapper=wrapper, kind=kind),
         assistant_text="work in progress",
@@ -4295,3 +10623,1902 @@ async def test_relay_never_delivers_terminal_on_pty_status(
     await _relay_runner_stream(child_id, client, store)  # type: ignore[arg-type]
 
     assert client.posts == []
+
+
+# ── Offline (agent asleep) environment synthesis ──────────────────────────────
+
+_OFFLINE_SESSION = "b17c0a4f9d2e4c6a8f1b3d5e7a9c0b2d"
+_OFFLINE_WORKSPACE = "/Users/dev/project"
+
+
+class _OfflineRunnerClient:
+    """Runner client whose tunnel is gone, as a sleeping agent's is."""
+
+    async def get(self, url: str, *, params: Any = None, timeout: float | None = None) -> Any:
+        del params, timeout
+        raise OmnigentError(f"runner is not connected ({url})", code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    async def post(self, url: str, **_kwargs: Any) -> Any:
+        raise OmnigentError(f"runner is not connected ({url})", code=ErrorCode.RUNNER_UNAVAILABLE)
+
+
+@pytest.fixture
+def offline_env_app(
+    runner_globals_reset: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> FastAPI:
+    """App whose session is host-bound but whose runner is offline."""
+    del runner_globals_reset
+    from types import SimpleNamespace
+
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.server.routes.sessions import routes_resources as _routes
+
+    conv = Conversation(
+        id=_OFFLINE_SESSION,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=_OFFLINE_SESSION,
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+        host_id="host_offline",
+        workspace=_OFFLINE_WORKSPACE,
+    )
+    # The seeded native-agent shape: no OS-level sandbox, so the reach the
+    # runner would report is "unconfined, anchored on the workspace".
+    monkeypatch.setattr(
+        _routes,
+        "_load_agent_spec_for_session",
+        lambda _conv, _agent_store: SimpleNamespace(
+            os_env=OSEnvSpec(
+                type="caller_process",
+                cwd=".",
+                sandbox=OSEnvSandboxSpec(type="none"),
+            )
+        ),
+    )
+    set_runner_router(_FakeRunnerRouter(_OfflineRunnerClient()))  # type: ignore[arg-type]
+
+    application = FastAPI()
+
+    @application.exception_handler(OmnigentError)
+    async def _handle(request: Request, exc: OmnigentError) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    application.include_router(
+        create_sessions_router(
+            SimpleNamespace(get_conversation=lambda _sid: conv),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]  — stub agent store
+            host_registry=SimpleNamespace(get=lambda _host_id: object()),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    return application
+
+
+@pytest.fixture
+async def offline_env_client(offline_env_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=offline_env_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as c:
+        yield c
+
+
+@pytest.mark.asyncio
+async def test_workspace_scope_keeps_host_fallback_confined(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.workspace_fs import WorkspaceReader, WorkspaceReaderError
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "sample.txt").write_text("workspace content")
+    (tmp_path / "other.txt").write_text("outside content")
+    (workspace / "linked.txt").symlink_to(tmp_path / "other.txt")
+    reader = WorkspaceReader(workspace)
+
+    async def read_from_host(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs["workspace"] == _OFFLINE_WORKSPACE
+        assert kwargs["op"] == "list_or_read"
+        try:
+            return reader.list_or_read(**kwargs["params"])
+        except WorkspaceReaderError as exc:
+            raise _host_filesystem.HostFsError(exc.status, exc.code, exc.message) from exc
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read_from_host)
+    prefix = f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/filesystem"
+    response = await offline_env_client.get(f"{prefix}/sample.txt?scope=workspace")
+    assert response.status_code == 200, response.text
+    assert response.json()["content"] == "workspace content"
+    assert response.headers["X-Omnigent-File-Scope"] == "workspace"
+
+    denied = await offline_env_client.get(f"{prefix}/linked.txt?scope=workspace")
+    assert denied.status_code == 400, denied.text
+    assert "X-Omnigent-File-Scope" not in denied.headers
+
+
+@pytest.mark.asyncio
+async def test_offline_environment_advertises_the_same_reach_as_the_runner(
+    offline_env_client: httpx.AsyncClient,
+) -> None:
+    """A sleeping agent's environment still reports what browsing can reach.
+
+    The file panel gates its navigation affordance on ``metadata.reachable``.
+    When the runner sleeps the server synthesizes this resource itself, and
+    omitting the field there made the panel silently decide "nowhere else to
+    go" and drop the control -- even though the host-served path authorizes
+    and serves absolute browsing exactly as the live runner does.
+
+    Asserted as the full payload, not just presence: a synthesis that
+    advertised a *different* reach from the runner's would be its own bug.
+    """
+    resp = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default"
+    )
+
+    assert resp.status_code == 200, resp.text
+    metadata = resp.json()["metadata"]
+    assert metadata["root"] == _OFFLINE_WORKSPACE
+    assert metadata["reachable"] == {
+        "unconfined": True,
+        "roots": [{"path": _OFFLINE_WORKSPACE, "access": "write", "origin": "cwd"}],
+    }
+
+
+@pytest.mark.parametrize("sandbox_type", [None, "linux_bwrap", "darwin_seatbelt", "none"])
+@pytest.mark.asyncio
+async def test_offline_environment_reach_does_not_require_server_sandbox(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_type: str | None,
+) -> None:
+    """Remote file metadata uses declared grants without a server-side sandbox."""
+    from types import SimpleNamespace
+
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.server.routes.sessions import routes_resources
+
+    spec = OSEnvSpec(
+        type="caller_process",
+        cwd=".",
+        sandbox=OSEnvSandboxSpec(
+            type=sandbox_type,
+            read_paths=["../reference"],
+            write_paths=["../scratch"],
+            write_files=["../notes.txt"],
+        )
+        if sandbox_type is not None
+        else None,
+    )
+    monkeypatch.setattr(
+        routes_resources,
+        "_load_agent_spec_for_session",
+        lambda _conv, _store: SimpleNamespace(os_env=spec),
+    )
+    monkeypatch.setattr("shutil.which", lambda _command: None)
+
+    response = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default"
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["metadata"]["reachable"] == {
+        "unconfined": sandbox_type == "none",
+        "roots": [{"path": _OFFLINE_WORKSPACE, "access": "write", "origin": "cwd"}]
+        + (
+            [
+                {"path": "/Users/dev/scratch", "access": "write", "origin": "write_paths"},
+                {"path": "/Users/dev/notes.txt", "access": "write", "origin": "write_files"},
+                {"path": "/Users/dev/reference", "access": "read", "origin": "read_paths"},
+            ]
+            if sandbox_type is not None
+            else []
+        ),
+    }
+
+
+@pytest.mark.parametrize("sandbox_type", [None, "linux_bwrap"])
+@pytest.mark.asyncio
+async def test_offline_confined_browsing_preserves_declared_grants(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_type: str | None,
+) -> None:
+    """Missing server sandbox tools cannot expand the remote browsing grants."""
+    from types import SimpleNamespace
+
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(
+        routes_resources,
+        "_load_agent_spec_for_session",
+        lambda _conv, _store: SimpleNamespace(
+            os_env=OSEnvSpec(
+                type="caller_process",
+                cwd=".",
+                sandbox=OSEnvSandboxSpec(type=sandbox_type, read_paths=["../reference"])
+                if sandbox_type is not None
+                else None,
+            )
+        ),
+    )
+    monkeypatch.setattr("shutil.which", lambda _command: None)
+    requests: list[str] = []
+
+    async def read_from_host(**kwargs: Any) -> dict[str, Any]:
+        requests.append(kwargs["workspace"])
+        return {"object": "list", "data": []}
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read_from_host)
+    prefix = f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/filesystem"
+    allowed_path = "/Users/dev/reference" if sandbox_type is not None else _OFFLINE_WORKSPACE
+    allowed = await offline_env_client.get(f"{prefix}{allowed_path}?base=host")
+    denied = await offline_env_client.get(f"{prefix}/Users/dev/unrelated?base=host")
+
+    assert allowed.status_code == 200, allowed.text
+    assert denied.status_code == 403, denied.text
+    assert requests == [allowed_path]
+
+
+@pytest.mark.asyncio
+async def test_github_info_falls_back_to_host_when_runner_offline(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub info is served over the host tunnel when the runner is offline."""
+    from omnigent.server.routes import _host_filesystem
+
+    captured: dict[str, Any] = {}
+
+    async def _fake_read(
+        *,
+        host_registry: Any,
+        host_conn: Any,
+        op: str,
+        workspace: str,
+        session_id: str,
+        params: Any,
+    ) -> dict[str, Any]:
+        del host_registry, host_conn, session_id, params
+        captured["op"] = op
+        captured["workspace"] = workspace
+        return {
+            "object": "session.github.info",
+            "available": True,
+            "gh_available": True,
+            "authenticated": True,
+            "branch": "feature",
+            "base_ref": "main",
+            "repo": {"name_with_owner": "acme/app"},
+            "pr": None,
+        }
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", _fake_read)
+
+    resp = await offline_env_client.get(f"/v1/sessions/{_OFFLINE_SESSION}/resources/github")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["branch"] == "feature"
+    assert captured["op"] == "github_info"
+    assert captured["workspace"] == _OFFLINE_WORKSPACE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_path", "status"),
+    [
+        (None, 200),
+        ("old/%2F #?.py", 200),
+        ("folder/../old.py", 400),
+        ("folder//old.py", 400),
+        ("", 400),
+        ("/old.py", 400),
+    ],
+)
+async def test_github_diff_falls_back_to_host_when_runner_offline(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_path: str | None,
+    status: int,
+) -> None:
+    """The GitHub diff (gzip route) also falls back to the host tunnel offline.
+
+    Proves the file-read router's GitHub diff route is wired to the fallback,
+    and that the ``base`` + ``path`` reach the host op.
+    """
+    from omnigent.server.routes import _host_filesystem
+
+    captured: dict[str, Any] = {}
+
+    async def _fake_read(
+        *,
+        host_registry: Any,
+        host_conn: Any,
+        op: str,
+        workspace: str,
+        session_id: str,
+        params: Any,
+    ) -> dict[str, Any]:
+        del host_registry, host_conn, session_id, workspace
+        captured["op"] = op
+        captured["params"] = params
+        return {
+            "object": "session.github.file_diff",
+            "path": "app.py",
+            "before": "base",
+            "after": "changed",
+        }
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", _fake_read)
+
+    params = {"base": "main"}
+    if previous_path is not None:
+        params["previous_path"] = previous_path
+    resp = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github/diff/app.py", params=params
+    )
+
+    assert resp.status_code == status, resp.text
+    if status == 400:
+        assert captured == {}
+        return
+    assert resp.json()["after"] == "changed"
+    assert captured["op"] == "github_diff"
+    assert captured["params"] == {"path": "app.py", **params}
+
+
+@pytest.mark.asyncio
+async def test_github_set_preference_falls_back_to_host_when_runner_offline(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The preference WRITE is served over the host tunnel when the runner is offline.
+
+    Proves the POST endpoint's runner-offline branch routes to the host write op
+    with the selection params, and returns the refreshed info.
+    """
+    from omnigent.server.routes import _host_filesystem
+
+    captured: dict[str, Any] = {}
+
+    async def _fake_write(
+        *,
+        host_registry: Any,
+        host_conn: Any,
+        op: str,
+        workspace: str,
+        session_id: str,
+        params: Any,
+    ) -> dict[str, Any]:
+        del host_registry, host_conn, session_id
+        captured["op"] = op
+        captured["workspace"] = workspace
+        captured["params"] = params
+        return {"object": "session.github.info", "available": True, "selected_account": "octocat"}
+
+    monkeypatch.setattr(_host_filesystem, "write_workspace_from_host", _fake_write)
+
+    resp = await offline_env_client.post(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github/preferences",
+        json={"account": "octocat"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["selected_account"] == "octocat"
+    assert captured["op"] == "github_set_preference"
+    assert captured["workspace"] == _OFFLINE_WORKSPACE
+    assert captured["params"] == {"account": "octocat", "remote": None}
+
+
+# ── Workspace-file gzip (GZipFileContentRoute) ───────────────────
+#
+# These exercise the real routes through the real router, because the whole
+# point of the route class is that eligibility follows the route table. A
+# synthesized endpoint would not prove the production routes are wrapped.
+
+
+def _fs_text_read_payload(lines: int = 2000) -> dict[str, object]:
+    """Canned runner response for a text file read.
+
+    Mirrors the runner's ``file_content`` shape and key order, including a
+    ``content_type`` that is deliberately *not* a text type: ``.ts`` resolves
+    to ``video/mp2t`` via ``mimetypes``, so a MIME-based eligibility check
+    would wrongly skip real TypeScript source. Compression must be decided
+    from ``encoding`` instead.
+
+    :param lines: How many lines of source to synthesize, e.g. ``2000``.
+    :returns: The payload dict.
+    """
+    content = "    const someVariableName = computeSomething(alpha, beta);\n" * lines
+    return {
+        "object": "session.environment.filesystem.file_content",
+        "path": "src/main.ts",
+        "content_type": "video/mp2t",
+        "bytes": len(content.encode()),
+        "truncated": False,
+        "encoding": "utf-8",
+        "content": content,
+    }
+
+
+def _fs_binary_read_payload(size: int = 256 * 1024) -> dict[str, object]:
+    """Canned runner response for a binary (base64) file read.
+
+    :param size: Decoded payload size in bytes, e.g. ``262144``.
+    :returns: The payload dict, with ``content`` as base64.
+    """
+    import base64
+
+    # Incompressible bytes: gzip would return ~1.0x for real CPU.
+    raw = bytes((i * 7 + 11) % 256 for i in range(size))
+    return {
+        "object": "session.environment.filesystem.file_content",
+        "path": "docs/logo.png",
+        "content_type": "image/png",
+        "bytes": size,
+        "truncated": False,
+        "encoding": "base64",
+        "content": base64.b64encode(raw).decode(),
+    }
+
+
+_FS_BASE = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+
+
+@pytest.mark.asyncio
+async def test_file_read_is_gzipped(client: httpx.AsyncClient) -> None:
+    """A text file read is compressed, and the body survives the round-trip.
+
+    The read inlines the whole file in ``content``, so without compression the
+    response costs a full file transfer.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    payload = _fs_text_read_payload()
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_FS_BASE}/filesystem/src/main.ts",
+        headers={"Accept-Encoding": "gzip"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    # A shared cache must not serve these bytes to an identity client.
+    assert "accept-encoding" in resp.headers.get("vary", "").lower()
+    # httpx inflates transparently, so an intact body proves the encoding
+    # header and the bytes on the wire agree.
+    assert resp.json() == payload
+    # Compression actually happened, rather than the header being set on
+    # unchanged bytes.
+    assert int(resp.headers["content-length"]) < len(str(payload["content"]))
+
+
+@pytest.mark.asyncio
+async def test_binary_file_read_is_not_gzipped(client: httpx.AsyncClient) -> None:
+    """A base64 (binary) read skips compression.
+
+    Base64 of already-compressed media only carries base64's own redundancy, so
+    gzip returns ~1.3x for real event-loop time — 385 ms at the 10 MiB binary
+    cap. The decision comes from the payload's ``encoding``, because these
+    routes always answer ``application/json`` and the file's own MIME type is
+    merely a field inside that JSON.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    payload = _fs_binary_read_payload()
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_FS_BASE}/filesystem/docs/logo.png",
+        headers={"Accept-Encoding": "gzip"},
+    )
+
+    assert resp.status_code == 200
+    assert "content-encoding" not in resp.headers
+    assert resp.json() == payload
+
+
+@pytest.mark.asyncio
+async def test_deeply_nested_binary_read_is_not_gzipped(client: httpx.AsyncClient) -> None:
+    """A long ``path`` must not push the ``encoding`` field out of range.
+
+    Eligibility is read from the serialized body. ``path`` precedes ``encoding``
+    and is bounded only by ``PATH_MAX``, so a fixed-size prefix scan would miss
+    the field on a deeply nested file and send a multi-megabyte binary through
+    synchronous gzip — the exact case this guards.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    payload = _fs_binary_read_payload()
+    # ~680 chars, comfortably past any small window.
+    payload["path"] = "/".join(["nested_directory"] * 40)
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_FS_BASE}/filesystem/{payload['path']}",
+        headers={"Accept-Encoding": "gzip"},
+    )
+
+    assert resp.status_code == 200
+    assert "content-encoding" not in resp.headers
+    assert resp.json() == payload
+
+
+@pytest.mark.asyncio
+async def test_text_whose_content_fakes_the_encoding_marker_is_gzipped(
+    client: httpx.AsyncClient,
+) -> None:
+    """A text file containing ``"encoding":"base64"`` still compresses.
+
+    Eligibility matches the complete serialized key/value pair, which cannot
+    occur inside a JSON string — an embedded quote is backslash-escaped — so a
+    file's own bytes cannot fake a binary payload and suppress compression.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    payload = _fs_text_read_payload()
+    payload["content"] = 'config = {"encoding":"base64"}\n' * 200
+    payload["path"] = "settings.py"
+    payload["bytes"] = len(str(payload["content"]).encode())
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_FS_BASE}/filesystem/settings.py",
+        headers={"Accept-Encoding": "gzip"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.json() == payload
+
+
+@pytest.mark.asyncio
+async def test_directory_listing_is_gzipped(client: httpx.AsyncClient) -> None:
+    """A directory listing large enough to clear the minimum size compresses.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    listing = _fs_list_payload()
+    entries = listing["data"]
+    assert isinstance(entries, list)
+    # One entry is below minimum_size; a real directory of any depth is not.
+    listing["data"] = [dict(entries[0], id=f"f{i}.py", name=f"f{i}.py") for i in range(200)]
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=listing)))  # type: ignore[arg-type]
+
+    resp = await client.get(f"{_FS_BASE}/filesystem", headers={"Accept-Encoding": "gzip"})
+
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.json() == listing
+
+
+@pytest.mark.asyncio
+async def test_file_diff_is_gzipped(client: httpx.AsyncClient) -> None:
+    """The diff read carries two file bodies, so it compresses too.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    text = "    const value = compute(alpha, beta);\n" * 1000
+    payload: dict[str, object] = {
+        "object": "session.environment.filesystem.file_diff",
+        "path": "src/main.ts",
+        "before": text,
+        "after": text + "// changed\n",
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_FS_BASE}/diff/src/main.ts",
+        headers={"Accept-Encoding": "gzip"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.json() == payload
+
+
+@pytest.mark.asyncio
+async def test_file_read_honors_identity_request(client: httpx.AsyncClient) -> None:
+    """A client that declines gzip receives identity bytes.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    payload = _fs_text_read_payload()
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_FS_BASE}/filesystem/src/main.ts",
+        headers={"Accept-Encoding": "identity"},
+    )
+
+    assert resp.status_code == 200
+    assert "content-encoding" not in resp.headers
+    assert resp.json() == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token", "expect_gzip"),
+    [
+        ("gzip", True),
+        # Coding tokens are case-insensitive (RFC 9110 §12.5.3).
+        ("GZip", True),
+        ("GZIP", True),
+        ("gzip, deflate, br", True),
+        ("gzip;q=0.5", True),
+        ("*;q=0, gzip", True),
+        # q=0 means "do not use this coding" — a substring test would miss it.
+        ("gzip;q=0", False),
+        ("deflate, gzip;q=0", False),
+        ("deflate", False),
+        ("identity", False),
+    ],
+)
+async def test_file_read_negotiates_accept_encoding(
+    client: httpx.AsyncClient,
+    token: str,
+    expect_gzip: bool,
+) -> None:
+    """Compression follows ``Accept-Encoding``, including case and ``q`` values.
+
+    :param client: Test HTTP client.
+    :param token: The ``Accept-Encoding`` value to send.
+    :param expect_gzip: Whether gzip is expected for that value.
+    :returns: None.
+    """
+    payload = _fs_text_read_payload()
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_FS_BASE}/filesystem/src/main.ts",
+        headers={"Accept-Encoding": token},
+    )
+
+    assert resp.status_code == 200
+    assert (resp.headers.get("content-encoding") == "gzip") is expect_gzip
+    assert resp.json() == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("PUT", "filesystem/notes.txt"),
+        ("PATCH", "filesystem/notes.txt"),
+        ("DELETE", "filesystem/notes.txt"),
+    ],
+)
+async def test_filesystem_mutations_are_not_gzipped(
+    client: httpx.AsyncClient,
+    method: str,
+    path: str,
+) -> None:
+    """Mutating handlers on the read paths stay uncompressed.
+
+    They share a URL with the read but return a small ack, so there is nothing
+    to compress. This is the guarantee a path-matching middleware could not
+    make: a path alone says nothing about the method. Because the reads live on
+    their own router, Starlette rejects a mismatched method before the wrapper
+    is ever reached.
+
+    :param client: Test HTTP client.
+    :param method: HTTP method under test.
+    :param path: Environment-relative request path.
+    :returns: None.
+    """
+    payload: dict[str, object] = {
+        "object": "session.environment.filesystem.write_result",
+        "path": "notes.txt",
+        # Padded past minimum_size so only the method decides the outcome.
+        "detail": "x" * 4096,
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.request(
+        method,
+        f"{_FS_BASE}/{path}",
+        headers={"Accept-Encoding": "gzip"},
+        json={"content": "hi", "old_text": "a", "new_text": "b"},
+    )
+
+    assert resp.status_code == 200
+    assert "content-encoding" not in resp.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["changes", "search?q=main", "shell"])
+async def test_sibling_environment_routes_are_not_gzipped(
+    client: httpx.AsyncClient,
+    path: str,
+) -> None:
+    """Sibling environment routes return bounded metadata and stay uncompressed.
+
+    Keeps the change's blast radius to the endpoints that inline file contents.
+
+    :param client: Test HTTP client.
+    :param path: Environment-relative request path.
+    :returns: None.
+    """
+    payload: dict[str, object] = {
+        "object": "list",
+        "data": [{"path": f"f{i}.py", "status": "modified"} for i in range(200)],
+        "has_more": False,
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    url = f"{_FS_BASE}/{path}"
+    headers = {"Accept-Encoding": "gzip"}
+    if path == "shell":
+        resp = await client.post(url, headers=headers, json={"command": "ls"})
+    else:
+        resp = await client.get(url, headers=headers)
+
+    assert resp.status_code == 200
+    assert "content-encoding" not in resp.headers
+
+
+@pytest.mark.asyncio
+async def test_skip_gzip_responder_forwards_start_before_bodies() -> None:
+    """An opted-out response is forwarded as soon as each message is sent.
+
+    Holding the start message ties the opt-out to when a Starlette version
+    flushes it; 1.8.0 drops it, so the server answers 500.
+
+    :returns: None.
+    """
+    start: Message = {
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [(b"content-type", b"application/json")],
+    }
+    first_body: Message = {
+        "type": "http.response.body",
+        "body": b"x" * (GZIP_MINIMUM_SIZE * 2),
+        "more_body": True,
+    }
+    final_body: Message = {"type": "http.response.body", "body": b"", "more_body": False}
+    # Starlette's gzip path rewrites messages in place, so compare against copies.
+    expected = copy.deepcopy([start, first_body, final_body])
+    sent: list[Message] = []
+    sent_when_start_returned: list[Message] = []
+
+    async def handler(scope: Scope, receive: Receive, send: Send) -> None:
+        scope["state"][SKIP_GZIP_STATE_KEY] = True
+        await send(start)
+        sent_when_start_returned.extend(sent)
+        await send(first_body)
+        await send(final_body)
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def record(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {"type": "http", "headers": [(b"accept-encoding", b"gzip")], "state": {}}
+    responder = _StateAwareGZipResponder(
+        handler, GZIP_MINIMUM_SIZE, GZIP_COMPRESSLEVEL, scope["state"]
+    )
+    await responder(scope, receive, record)
+
+    assert sent == expected
+    assert sent_when_start_returned == expected[:1]
+
+
+@pytest.mark.parametrize(
+    "resource,op",
+    [
+        ("", "github_info"),
+        ("/changes", "github_changes"),
+        ("/commits", "github_commits"),
+        ("/commit-diff", "github_commit_diff"),
+        ("/diff", "github_pr_diff"),
+        ("/diff/new.py", "github_diff"),
+        ("/labels", "github_labels"),
+        ("/merge-options", "github_merge_options"),
+        ("/reviewers", "github_reviewers"),
+        ("/review-threads", "github_review_threads"),
+        ("/review-threads/thread-1/comments", "github_review_thread_comments"),
+    ],
+)
+async def test_selected_pr_reaches_offline_host(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    resource: str,
+    op: str,
+) -> None:
+    from omnigent.server.routes import _host_filesystem
+
+    captured: dict[str, Any] = {}
+
+    async def read(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"object": "session.github.info"}
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read)
+    url = "https://github.com/example/second/pull/42"
+    params = {"pr_url": url}
+    if resource.startswith("/review-threads"):
+        params.update(after="cursor", head_sha="a" * 40, base_sha="b" * 40)
+    if resource == "/commits":
+        params["head_sha"] = "a" * 40
+    if resource == "/commit-diff":
+        params["commit_sha"] = "c" * 40
+    response = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github{resource}", params=params
+    )
+    assert response.status_code == 200
+    assert captured["op"] == op
+    assert captured["session_id"] == _OFFLINE_SESSION
+    assert captured["params"]["pr_url"] == url
+    if resource == "/commits":
+        assert captured["params"]["head_sha"] == "a" * 40
+    if resource == "/commit-diff":
+        assert captured["params"]["commit_sha"] == "c" * 40
+    if resource.startswith("/review-threads"):
+        assert captured["params"]["after"] == "cursor"
+        if resource.endswith("/comments"):
+            assert captured["params"]["thread_id"] == "thread-1"
+        else:
+            assert captured["params"]["head_sha"] == "a" * 40
+            assert captured["params"]["base_sha"] == "b" * 40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "params", "op", "host_error", "status"),
+    [
+        (
+            "/commits",
+            {"head_sha": "a" * 40},
+            "github_commits",
+            "unknown fs op: 'github_commits'",
+            404,
+        ),
+        (
+            "/commit-diff",
+            {"commit_sha": "c" * 40},
+            "github_commit_diff",
+            "unknown fs op: 'github_commit_diff'",
+            404,
+        ),
+        (
+            "/compare-diff",
+            {"head_sha": "a" * 40, "from_sha": "c" * 40},
+            "github_compare_diff",
+            "unknown fs op: 'github_compare_diff'",
+            404,
+        ),
+        (
+            "/commits",
+            {"head_sha": "a" * 40},
+            "github_commits",
+            "Expected head_sha to be a full commit SHA",
+            400,
+        ),
+    ],
+)
+async def test_offline_host_predating_commit_ops_reports_not_found(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    resource: str,
+    params: dict[str, str],
+    op: str,
+    host_error: str,
+    status: int,
+) -> None:
+    """An older host's 400 for an op it lacks reads as a missing route."""
+    from omnigent.server.routes import _host_filesystem
+
+    async def read(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs["op"] == op
+        raise _host_filesystem.HostFsError(400, "invalid_request", host_error)
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read)
+    response = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github{resource}",
+        params={"pr_url": "https://github.com/example/second/pull/42", **params},
+    )
+    assert response.status_code == status, response.text
+
+
+async def test_pr_attachment_uses_bound_session_when_runner_offline(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import _host_filesystem
+
+    captured: dict[str, Any] = {}
+
+    async def write(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"object": "session.github.info", "prs": []}
+
+    monkeypatch.setattr(_host_filesystem, "write_workspace_from_host", write)
+    url = "https://github.com/example/second/pull/42"
+    response = await offline_env_client.post(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github/prs",
+        json={"url": url, "action": "attach", "session_id": "untrusted"},
+    )
+    assert response.status_code == 200, response.text
+    assert captured["op"] == "github_prs_update"
+    assert captured["params"] == {"url": url, "action": "attach", "session_id": _OFFLINE_SESSION}
+
+
+@pytest.mark.parametrize(
+    "resource,body,op,params",
+    [
+        ("/comments", {"body": "Hello"}, "github_comment_create", {"body": "Hello"}),
+        (
+            "/review-threads",
+            {"body": "Hello", "anchor": {"line": 2}},
+            "github_review_thread_create",
+            {"body": "Hello", "anchor": {"line": 2}},
+        ),
+        (
+            "/review-threads/thread-1/replies",
+            {"body": "Hello"},
+            "github_review_thread_reply",
+            {"body": "Hello", "thread_id": "thread-1"},
+        ),
+        ("/labels", {"remove": ["bug"]}, "github_labels_update", {"add": [], "remove": ["bug"]}),
+        (
+            "/reviewers",
+            {"remove": [{"login": "octocat", "kind": "user"}]},
+            "github_reviewers_update",
+            {"add": [], "remove": [{"login": "octocat", "kind": "user"}]},
+        ),
+        (
+            "/details",
+            {"title": "Renamed"},
+            "github_details_update",
+            {"title": "Renamed", "body": None},
+        ),
+        (
+            "/merge",
+            {"merge_method": "squash", "expected_head": "a" * 40},
+            "github_merge",
+            {"merge_method": "squash", "expected_head": "a" * 40},
+        ),
+        (
+            "/merge-as",
+            {"merge_method": "squash", "expected_head": "a" * 40, "account": "personal"},
+            "github_merge_as",
+            {"merge_method": "squash", "expected_head": "a" * 40, "account": "personal"},
+        ),
+        ("/disable-auto-merge", {"extra": True}, "github_disable_auto_merge", {}),
+    ],
+)
+async def test_pr_edit_reaches_offline_host(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    resource: str,
+    body: dict[str, Any],
+    op: str,
+    params: dict[str, Any],
+) -> None:
+    from omnigent.server.routes import _host_filesystem
+
+    captured: dict[str, Any] = {}
+    result = {"object": "session.github.result"}
+
+    async def write(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return result
+
+    monkeypatch.setattr(_host_filesystem, "write_workspace_from_host", write)
+    url = "https://github.com/example/second/pull/42"
+    response = await offline_env_client.post(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github{resource}",
+        json={"pr_url": url, **body},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == result
+    assert captured["op"] == op
+    assert captured["session_id"] == _OFFLINE_SESSION
+    assert captured["params"] == {"pr_url": url, **params}
+
+
+@pytest.mark.asyncio
+async def test_pr_attachment_reaches_offline_host_base64_encoded(
+    offline_env_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the runner offline the file crosses the host tunnel, within the frame limit."""
+    import base64
+
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.server.routes.sessions import routes_resources
+
+    captured: list[dict[str, Any]] = []
+    asset = {
+        "object": "session.github.pr_attachment",
+        "url": "https://github.com/user-attachments/assets/1",
+    }
+
+    async def write(**kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs)
+        return asset
+
+    monkeypatch.setattr(_host_filesystem, "write_workspace_from_host", write)
+    path = f"/v1/sessions/{_OFFLINE_SESSION}/resources/github/attachments"
+    url = "https://github.com/example/second/pull/42"
+    upload = {"file": ("shot.png", b"\x89PNG-bytes", "image/png")}
+
+    uploaded = await offline_env_client.post(path, data={"pr_url": url}, files=upload)
+
+    assert (uploaded.status_code, uploaded.json()) == (200, asset), uploaded.text
+    [call] = captured
+    assert call["op"] == "github_attachment_upload"
+    assert call["timeout"] == routes_resources._PR_ATTACHMENT_PROXY_TIMEOUT_S
+    params = call["params"]
+    assert (params["pr_url"], params["name"]) == (url, "shot.png")
+    assert base64.b64decode(params["content_base64"]) == b"\x89PNG-bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "host_tier", "status"),
+    [
+        ("archive.zip", "none", 409),
+        ("archive.zip", "attachments", 200),
+        ("trace.gz", "attachments", 409),
+        ("trace.gz", "current", 200),
+    ],
+    ids=[
+        "default-type-needs-attachments",
+        "default-type-on-attachments-host",
+        "recorded-type-needs-delivery",
+        "recorded-type-on-current-host",
+    ],
+)
+async def test_copy_requires_the_hosts_attachment_support(
+    file_client: httpx.AsyncClient,
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    filename: str,
+    host_tier: str,
+    status: int,
+) -> None:
+    """A copy into a capable harness still needs a host that can deliver the file."""
+    from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
+    from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
+
+    child = "405bfe154d5c0e795a2b87021bc897bf"
+    parent = "b460374fc8e697b296708f52dc9d8179"
+    file_conv_store._conversations[child].labels.update(
+        CLAUDE_NATIVE_CODING_AGENT.presentation_labels
+    )
+    file_app.state.host_registry.get("host_files").hello.capabilities = {
+        "none": [],
+        "attachments": [CAP_FILESYSTEM_ATTACHMENTS],
+        "current": HOST_CAPABILITIES,
+    }[host_tier]
+    if filename.endswith(".zip"):
+        file_id = _seed_parent_zip(file_store, artifact_store, filename)
+        source_metadata = None
+    else:
+        # Outside the default extensions, so only the record marks it for disk.
+        source_metadata = {"delivery": "filesystem"}
+        stored = file_store.create(
+            session_id=parent,
+            filename=filename,
+            bytes=2,
+            content_type="application/gzip",
+            source_metadata=source_metadata,
+        )
+        artifact_store.put(stored.id, b"\x1f\x8b")
+        file_id = stored.id
+
+    response = await file_client.post(
+        f"/v1/sessions/{child}/resources/files:copy",
+        json={"source_session_id": parent, "file_ids": [file_id]},
+    )
+
+    assert response.status_code == status, response.text
+    assert file_store.get(file_id, session_id=parent) is not None
+    if status == 200:
+        copied = file_store.get(response.json()["mapping"][file_id]["new_id"], session_id=child)
+        assert copied is not None
+        assert copied.source_metadata == source_metadata
+    else:
+        assert file_store.list(child).data == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained_history", [False, True])
+async def test_native_send_rechecks_runtime_after_upload(
+    file_client: httpx.AsyncClient,
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    retained_history: bool,
+) -> None:
+    """A downgrade/fork binding rejects incoming and retained files before dispatch."""
+    from omnigent.entities import MessageData
+
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    runner = _FakeRunnerClient(payload={})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    set_runner_client(runner)  # type: ignore[arg-type]
+    upload = await file_client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": ("archive.zip", b"data", "application/zip")},
+    )
+    assert upload.status_code == 201, upload.text
+    block = {"type": "input_file", "file_id": upload.json()["id"], "filename": "renamed.txt"}
+    content = [block]
+    if retained_history:
+        file_conv_store.appended_items.append(
+            ConversationItem(
+                id="f" * 32,
+                type="message",
+                status="completed",
+                response_id="e" * 32,
+                created_at=1,
+                data=MessageData(role="user", content=content),
+            )
+        )
+        content = [{"type": "input_text", "text": "Read the attached archive again"}]
+    file_app.state.host_registry.get("host_files").hello.capabilities = []
+    response = await file_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "message", "data": {"role": "user", "content": content}},
+    )
+    assert response.status_code == 409, response.text
+    assert "Update Omnigent" in response.text
+    assert runner.post_json_calls == []
+    assert len(file_conv_store.appended_items) == 1 + int(retained_history)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["trace.gz", "clip.mp4"])
+@pytest.mark.parametrize(
+    ("retained_history", "host_has_attachments", "status"),
+    [(False, True, 409), (True, True, 202), (True, False, 409)],
+)
+async def test_native_send_requires_delivery_support_for_new_types(
+    file_client: httpx.AsyncClient,
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    filename: str,
+    retained_history: bool,
+    host_has_attachments: bool,
+    status: int,
+) -> None:
+    """Only a file sent now needs the runtime to deliver types beyond the legacy extensions.
+
+    A recorded file in retained history still needs filesystem attachment support.
+    """
+    from omnigent.entities import MessageData
+    from omnigent.inner.native_attachments import (
+        CAP_FILESYSTEM_ATTACHMENTS,
+        FilesystemAttachmentPolicy,
+    )
+
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    runner = _FakeRunnerClient(payload={})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    set_runner_client(runner)  # type: ignore[arg-type]
+    if filename.endswith(".gz"):
+        file_app.state.filesystem_attachment_policy = lambda: FilesystemAttachmentPolicy(
+            all_types=True
+        )
+    upload = await file_client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": (filename, b"data", "application/octet-stream")},
+    )
+    assert upload.status_code == 201, upload.text
+    content = [{"type": "input_file", "file_id": upload.json()["id"]}]
+    if retained_history:
+        file_conv_store.appended_items.append(
+            ConversationItem(
+                id="f" * 32,
+                type="message",
+                status="completed",
+                response_id="e" * 32,
+                created_at=1,
+                data=MessageData(role="user", content=content),
+            )
+        )
+        content = [{"type": "input_text", "text": "Read the attached trace again"}]
+    file_app.state.host_registry.get("host_files").hello.capabilities = (
+        [CAP_FILESYSTEM_ATTACHMENTS] if host_has_attachments else []
+    )
+    response = await file_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "message", "data": {"role": "user", "content": content}},
+    )
+    assert response.status_code == status, response.text
+    if status == 202:
+        assert runner.post_json_calls
+    else:
+        assert runner.post_json_calls == []
+        if not retained_history:
+            assert "this file type" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("typed", "kind", "recorded_name", "arguments"),
+    [
+        # A skill typed /simplify is recorded under its plugin-qualified name.
+        ("/simplify the parser", "skill", "dev-productivity:simplify", "the parser"),
+        (
+            "/dev-productivity:simplify the parser",
+            "skill",
+            "dev-productivity:simplify",
+            "the parser",
+        ),
+        ("/compact", "command", "compact", ""),
+    ],
+    ids=["plugin-short-name", "plugin-qualified-name", "builtin"],
+)
+async def test_claude_native_slash_command_drains_its_queued_entry_under_either_name(
+    typed: str,
+    kind: str,
+    recorded_name: str,
+    arguments: str,
+) -> None:
+    """A web-typed command drains its entry whether Claude records it plugin-qualified or bare.
+
+    The older entry still waits for its own mirror.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
+    pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "slash_command",
+            "item_data": {
+                "agent": "claude-native-ui",
+                "kind": kind,
+                "name": recorded_name,
+                "arguments": arguments,
+            },
+            "response_id": "resp_command",
+            "source_id": "claude:command:0",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [older]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_top_level_local_command_echo_drains_its_queued_entry(
+    tmp_path: Path,
+) -> None:
+    """A ``/model`` Claude records as a top-level ``local_command`` settles its web entry.
+
+    Only the matching entry drains: an older message and a different queued
+    command keep waiting for their own mirrors.
+    """
+    from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "type": "system",
+                "subtype": "local_command",
+                "uuid": "model-echo",
+                "content": (
+                    "<command-name>/model</command-name>"
+                    "<command-message>model</command-message>"
+                    "<command-args>example-model</command-args>"
+                ),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _cursor, _response_id, items = read_transcript_items_since(
+        transcript_path, 0, agent_name="claude-native-ui"
+    )
+    assert len(items) == 1
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
+    pending_inputs.record(sid, [{"type": "input_text", "text": "/model example-model"}])
+    later = pending_inputs.record(sid, [{"type": "input_text", "text": "/effort high"}])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": items[0].item_type,
+            "item_data": items[0].data,
+            "response_id": items[0].response_id,
+            "source_id": items[0].source_id,
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [
+            older,
+            later,
+        ]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed", ["/simplify the lexer", "/review the parser"])
+async def test_claude_native_plugin_slash_command_leaves_a_different_queued_command(
+    typed: str,
+) -> None:
+    """Trying the bare name never settles an entry with other arguments or another command."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    other = pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "slash_command",
+            "item_data": {
+                "agent": "claude-native-ui",
+                "kind": "skill",
+                "name": "dev-productivity:simplify",
+                "arguments": "the parser",
+            },
+            "response_id": "resp_simplify",
+            "source_id": "claude:simplify:0",
+        },
+    )
+
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+        )
+
+        assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [other]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness_override", "text"),
+    [
+        (None, "/btw what is a monad"),
+        (None, "/btw"),
+        # A forced-auto pane has not routed yet, but its terminal is already Claude.
+        ("auto", "/btw what is a monad"),
+    ],
+    ids=["question", "bare", "forced-auto-pane"],
+)
+async def test_claude_native_btw_message_is_forwarded_without_a_queued_entry(
+    harness_override: str | None,
+    text: str,
+) -> None:
+    """A /btw never reaches the transcript, so it must not leave a skippable entry."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    conv.harness_override = harness_override
+    client = _FakeRunnerClient()
+    content = [{"type": "input_text", "text": text}]
+    body = SessionEventInput(type="message", data={"role": "user", "content": content})
+
+    try:
+        result = await _dispatch_session_event_to_runner(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+            client,  # type: ignore[arg-type]
+            agent_name="claude-native-ui",
+            file_store=None,
+            artifact_store=None,
+            created_by="alice@example.com",
+        )
+
+        assert result.pending_id is None
+        assert pending_inputs.snapshot_for(sid) == []
+        # The text still reaches Claude's terminal, which answers it in its own overlay.
+        url, forwarded = client.post_json_calls[-1]
+        assert url == f"/v1/sessions/{sid}/events"
+        assert forwarded["content"] == content
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wrapper", "agent_name", "text", "attachments"),
+    [
+        ("claude-code-native-ui", "claude-native-ui", "/btwx foo", []),
+        ("claude-code-native-ui", "claude-native-ui", "does /btw answer in an overlay?", []),
+        ("codex-native-ui", "codex-native-ui", "/btw what is a monad", []),
+        # An attachment is pasted ahead of the text, so Claude sees an ordinary prompt.
+        (
+            "claude-code-native-ui",
+            "claude-native-ui",
+            "/btw what is this?",
+            [{"type": "input_image", "file_id": "file_x", "filename": "a.png"}],
+        ),
+    ],
+    ids=["longer-command-name", "mentioned-mid-sentence", "codex-pane", "with-attachment"],
+)
+async def test_native_message_that_is_not_a_claude_btw_is_still_queued(
+    wrapper: str,
+    agent_name: str,
+    text: str,
+    attachments: list[dict[str, str]],
+) -> None:
+    """Only a text-only /btw on a Claude pane skips the queue; anything else keeps its entry."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _dispatch_session_event_to_runner
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = Conversation(
+        id=sid,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=sid,
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+        labels={"omnigent.ui": "terminal", "omnigent.wrapper": wrapper},
+    )
+    client = _FakeRunnerClient()
+    content = [*attachments, {"type": "input_text", "text": text}]
+    body = SessionEventInput(type="message", data={"role": "user", "content": content})
+
+    try:
+        result = await _dispatch_session_event_to_runner(
+            sid,
+            conv,
+            body,
+            store,  # type: ignore[arg-type]
+            client,  # type: ignore[arg-type]
+            agent_name=agent_name,
+            file_store=None,
+            artifact_store=None,
+            created_by="alice@example.com",
+        )
+
+        assert result.pending_id is not None
+        assert [entry["content"] for entry in pending_inputs.snapshot_for(sid)] == [content]
+        assert client.post_json_calls[-1][0] == f"/v1/sessions/{sid}/events"
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "",
+        "/filesystem",
+        "/filesystem/file.txt",
+        "/changes",
+        "/diff/file.txt",
+        "/search",
+        "/search/folder",
+    ],
+)
+@pytest.mark.parametrize("environment_id", ["default", "env?draft#one%two", ".", ".."])
+async def test_environment_id_is_one_runner_url_segment(
+    client: httpx.AsyncClient, suffix: str, environment_id: str
+) -> None:
+    from urllib.parse import quote
+
+    fake_runner = _FakeRunnerClient(payload={"data": []})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    encoded = quote(environment_id, safe="").replace(".", "%2E")
+    base = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/"
+    response = await client.get(base + encoded + suffix, params={"q": "file"})
+    if environment_id in {".", ".."}:
+        assert response.status_code == 400, response.text
+        assert fake_runner.calls == []
+    else:
+        assert response.status_code == 200, response.text
+        assert fake_runner.calls
+        forwarded = httpx.URL(fake_runner.calls[-1][1])
+        assert (
+            forwarded.raw_path.split(b"?", 1)[0]
+            == (base + quote(environment_id, safe="") + suffix).encode()
+        )
+        assert forwarded.fragment == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resource", ["comments", "review-threads", "review-threads/thread-1/replies"]
+)
+async def test_comment_transport_timeout_does_not_retry_on_host(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    resource: str,
+) -> None:
+    from omnigent.server.routes import _host_filesystem
+
+    runner = _FakeRunnerClient()
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    posts = []
+
+    async def timeout(path: str, **kwargs: Any) -> httpx.Response:
+        posts.append(path)
+        raise httpx.ReadTimeout("Response lost after dispatch")
+
+    async def unexpected_fallback(**kwargs: Any) -> None:
+        pytest.fail("An uncertain POST must not be repeated on the host")
+
+    monkeypatch.setattr(runner, "post", timeout)
+    monkeypatch.setattr(_host_filesystem, "write_workspace_from_host", unexpected_fallback)
+    path = f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/{resource}"
+    response = await client.post(
+        path, json={"pr_url": "https://github.com/acme/widgets/pull/17", "body": "Hello"}
+    )
+    assert response.status_code == 502
+    assert posts == [path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resource,expected",
+    [
+        ("comments", 502),
+        ("review-threads", 502),
+        ("review-threads/thread-1/replies", 502),
+        ("details", 503),
+    ],
+)
+async def test_host_write_timeout_preserves_comment_uncertainty(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    resource: str,
+    expected: int,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.routes import _host_filesystem
+
+    sent: list[str] = []
+    connection = SimpleNamespace(host_id="test-host", pending_fs_requests={})
+    registry = SimpleNamespace(send_text=lambda _connection, frame: sent.append(frame))
+    real_write = _host_filesystem.write_workspace_from_host
+
+    async def write_without_reply(**kwargs: Any) -> dict[str, Any]:
+        return await real_write(
+            **{
+                **kwargs,
+                "host_registry": registry,
+                "host_conn": connection,
+                "timeout": 0.001,
+            }
+        )
+
+    monkeypatch.setattr(_host_filesystem, "write_workspace_from_host", write_without_reply)
+    response = await offline_env_client.post(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github/{resource}",
+        json={"pr_url": "https://github.com/acme/widgets/pull/17", "body": "Hello"},
+    )
+    assert response.status_code == expected, response.text
+    assert len(sent) == 1
+    assert connection.pending_fs_requests == {}
+    if resource != "details":
+        assert (
+            response.json()["detail"]
+            == "Could not confirm comment posting. Check GitHub before retrying."
+        )
+    else:
+        assert response.json()["error"]["code"] == "runner_unavailable"
+
+
+# ── Terminal shell inspection ────────────────────────────────────
+
+_SHELL_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_SHELL_PATH = f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/terminal_bash_s1/shell"
+_TERMINAL_NOT_FOUND = {"error": {"code": "not_found", "message": "Terminal not found"}}
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_rebuilds_the_runners_answer_from_expected_fields(
+    client: httpx.AsyncClient,
+) -> None:
+    """Extra fields are dropped and the name is cleaned again before it reaches the client."""
+    fake_runner = _FakeRunnerClient(
+        payload={
+            "state": "busy",
+            "foreground": "\x1b[31m/usr/bin/vim",
+            "background_jobs": 2,
+            "pids": [123],
+            "rows": "900 1 900 900 S+ secret-tool",
+        }
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"state": "busy", "foreground": "vim", "background_jobs": 2}
+    assert fake_runner.calls == [("GET", _SHELL_PATH)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_id",
+    [
+        "terminal_bash_s1%3Fpid%3D1",
+        "bash_s1",
+        "terminal_",
+        "terminal_a%20b",
+        "terminal_%E2%80%AEx",
+        "terminal_" + "a" * 201,
+    ],
+    ids=["query", "no prefix", "empty name", "space", "bidi", "too long"],
+)
+async def test_terminal_shell_validates_the_terminal_id_before_calling_the_runner(
+    client: httpx.AsyncClient, terminal_id: str
+) -> None:
+    fake_runner = _FakeRunnerClient(payload={"state": "idle"})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/{terminal_id}/shell"
+    )
+
+    assert resp.status_code == 404
+    assert resp.json() == _TERMINAL_NOT_FOUND
+    assert not fake_runner.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "runner_body"),
+    [
+        (_SHELL_PATH, {"error": {"code": "not_found", "message": "Terminal 'x' of conv_y gone"}}),
+        (_SHELL_PATH, {"error": {"code": "not_found", "message": "Terminal not found"}}),
+        (
+            "/v1/sessions/5eca720dc2bc6cdc3a99028d7bd0f917/resources/terminals/terminal_bash_s1/shell",
+            None,
+        ),
+    ],
+    ids=["runner miss with detail", "runner miss", "unknown session"],
+)
+async def test_terminal_shell_answers_every_miss_with_the_same_404(
+    client: httpx.AsyncClient, path: str, runner_body: dict[str, Any] | None
+) -> None:
+    responses = {path: (404, runner_body)} if runner_body is not None else None
+    fake_runner = _FakeRunnerClient(responses=responses)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(path)
+
+    assert resp.status_code == 404
+    assert resp.json() == _TERMINAL_NOT_FOUND
+
+
+_INSPECT_FAILED = '{"detail":"Couldn\'t inspect the terminal."}'
+_CANT_INSPECT = (
+    '{"error":{"code":"runner_unavailable",'
+    '"message":"This session\'s runner can\'t inspect terminals."}}'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "status", "body"),
+    [
+        (
+            _FakeRunnerClient(status_code=500, payload={"error": {"message": "ps: 900 secret"}}),
+            502,
+            _INSPECT_FAILED,
+        ),
+        (
+            _FakeRunnerClient(responses={_SHELL_PATH: (404, {"detail": "Not Found"})}),
+            503,
+            _CANT_INSPECT,
+        ),
+        (
+            _FakeRunnerClient(exc=httpx.ConnectError("runner at 10.0.0.9 refused")),
+            502,
+            _INSPECT_FAILED,
+        ),
+    ],
+    ids=["runner error", "older runner", "unreachable"],
+)
+async def test_terminal_shell_turns_runner_failures_into_fixed_messages(
+    client: httpx.AsyncClient, runner: _FakeRunnerClient, status: int, body: str
+) -> None:
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert (resp.status_code, resp.text) == (status, body)
+
+
+class _SilentRunnerClient(_FakeRunnerClient):
+    """A runner whose GET never answers and ignores its timeout, as over the runner tunnel."""
+
+    async def get(
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        del params, timeout
+        self.calls.append(("GET", url))
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_answers_the_fixed_502_when_the_runner_never_answers(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 0.05)
+    runner = _SilentRunnerClient()
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+
+    resp = await asyncio.wait_for(client.get(_SHELL_PATH), timeout=5)
+
+    assert (resp.status_code, resp.text) == (502, _INSPECT_FAILED)
+    assert runner.calls == [("GET", _SHELL_PATH)]
+
+
+class _UnroutableRunnerRouter(_FakeRunnerRouter):
+    """A control route that fails before any runner is called, with ``error``."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(_FakeRunnerClient(exc=AssertionError("runner called")))
+        self.error = error
+
+    def client_for_session_control(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> _RoutedRunner:
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_resend(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    from omnigent.errors import WrongReplicaError
+
+    host_id = uuid.uuid4().hex
+    wrong_replica = WrongReplicaError("host is on another replica", host_id=host_id)
+    reached: list[WrongReplicaError] = []
+
+    async def _handle_wrong_replica(request: Request, exc: Exception) -> JSONResponse:
+        del request
+        assert isinstance(exc, WrongReplicaError)
+        reached.append(exc)
+        return JSONResponse(status_code=exc.http_status, content={"host_id": exc.host_id})
+
+    app.add_exception_handler(WrongReplicaError, _handle_wrong_replica)
+    set_runner_router(_UnroutableRunnerRouter(wrong_replica))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    # The very error, with its host, reaches the handler that tells the client where to resend.
+    assert reached == [wrong_replica]
+    assert resp.status_code == wrong_replica.http_status != 502
+    assert resp.json() == {"host_id": wrong_replica.host_id}
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
+    client: httpx.AsyncClient,
+) -> None:
+    offline = OmnigentError("runner 'laptop' is offline", code=ErrorCode.RUNNER_UNAVAILABLE)
+    set_runner_router(_UnroutableRunnerRouter(offline))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "error": {
+            "code": "runner_unavailable",
+            "message": "This session's runner isn't available right now.",
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_502(
+    client: httpx.AsyncClient,
+) -> None:
+    runner = _FakeRunnerClient(status_code=500, payload={"error": "ps failed at pid 900"})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert resp.status_code == 502
+    assert resp.json() == {"detail": "Couldn't inspect the terminal."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("level", "status"),
+    [(None, 404), (LEVEL_READ, 403), (LEVEL_EDIT, 200), (LEVEL_OWNER, 200)],
+    ids=["no access", "read only", "edit", "owner"],
+)
+async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
+    runner_globals_reset: None, level: int | None, status: int
+) -> None:
+    del runner_globals_reset
+    permissions = _StubPermissionStore()
+    if level is not None:
+        permissions.add_grant("alice@example.com", _SHELL_SESSION, level)
+    application = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    runner = _FakeRunnerClient(payload={"state": "idle"})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application), base_url="http://server"
+    ) as client:
+        resp = await client.get(_SHELL_PATH, headers={"X-Forwarded-Email": "alice@example.com"})
+
+    assert resp.status_code == status, resp.text
+    # A caller who can't close the terminal never reaches the runner.
+    assert bool(runner.calls) == (status == 200)

@@ -1,17 +1,4 @@
-"""
-Runner-owned skill discovery + resolution endpoints.
-
-Skills are resolved on the runner, not the Omnigent server, because the
-runner is where the harness executes and may read a skill's local
-resource files. These tests exercise the two runner endpoints the AP
-server delegates to:
-
-* ``GET /v1/sessions/{id}/skills`` — the merged (bundled + host) skill
-  list for the web composer's slash-command menu.
-* ``POST /v1/sessions/{id}/skills/resolve`` — a skill invocation's
-  hidden ``<skill>`` meta text, with the ``<path>`` resolved against the
-  runner's filesystem.
-"""
+"""Runner invocation resolves skills and resource paths in the execution environment."""
 
 from __future__ import annotations
 
@@ -25,7 +12,19 @@ import pytest
 
 from omnigent.runner import create_runner_app
 from omnigent.runner.app import ResolvedSpec
-from omnigent.spec.types import SkillSpec
+from omnigent.runner.journal_tools import invalidate_server_workflow_flag
+from omnigent.spec.types import AgentSpec, ExecutorSpec, SkillSpec, ToolGroupsConfig
+
+
+@pytest.fixture(autouse=True)
+def _isolate_claude_config_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear the ambient Claude config dir the runner resolution reads.
+
+    These tests pin ``Path.home()``; an ambient ``CLAUDE_CONFIG_DIR`` would
+    redirect the claude user scope away from that pinned home and flip the
+    expected menus on machines that set it.
+    """
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
 
 def _skill_md(name: str, description: str) -> str:
@@ -37,43 +36,6 @@ def _skill_md(name: str, description: str) -> str:
     :returns: SKILL.md file contents.
     """
     return f"---\nname: {name}\ndescription: {description}\n---\n\nbody for {name}\n"
-
-
-class _ExecutorStub:
-    """Minimal ``ExecutorSpec`` stand-in exposing ``harness_kind``."""
-
-    def __init__(self, harness: str) -> None:
-        """:param harness: The session's harness, e.g. ``"claude-sdk"``."""
-        self.harness_kind = harness
-
-
-class _SpecStub:
-    """
-    Minimal stand-in for an ``AgentSpec`` exposing only what skill
-    discovery reads: the bundled ``skills`` list, ``skills_filter``, and
-    ``executor.harness_kind`` (so the runner can dispatch to the right
-    per-harness skill source).
-
-    :param skills: Bundled skills the agent ships.
-    :param skills_filter: Host-skill filter (``"all"`` / ``"none"`` /
-        list of names).
-    :param harness: The session's harness; defaults to ``"claude-sdk"``.
-    """
-
-    def __init__(
-        self,
-        skills: list[SkillSpec],
-        skills_filter: str | list[str],
-        harness: str = "claude-sdk",
-    ) -> None:
-        """
-        :param skills: Bundled skills the agent ships.
-        :param skills_filter: Host-skill filter from the agent spec.
-        :param harness: Harness id driving per-harness skill discovery.
-        """
-        self.skills = skills
-        self.skills_filter = skills_filter
-        self.executor = _ExecutorStub(harness)
 
 
 class _ServerClient:
@@ -96,6 +58,7 @@ class _ServerClient:
         :param workspace: Session workspace path to report, or ``None``.
         """
         self._workspace = workspace
+        self.workflows_enabled = False
 
     class _Response:
         """Stub 200 snapshot response with an agent_id + workspace."""
@@ -111,13 +74,14 @@ class _ServerClient:
             """:returns: A minimal session snapshot."""
             return {"agent_id": "ag_x", "workspace": self._workspace}
 
-    async def get(self, url: str, **kwargs: Any) -> _Response:
+    async def get(self, url: str, **kwargs: Any) -> _Response | httpx.Response:
         """
         :param url: Request URL (ignored).
         :param kwargs: Extra kwargs (ignored).
         :returns: The stub snapshot response.
         """
-        del url, kwargs
+        if url == "/v1/info":
+            return httpx.Response(200, json={"features": {"workflows": self.workflows_enabled}})
         return self._Response(self._workspace)
 
 
@@ -129,23 +93,33 @@ def _make_app(
     workspace: Path | None = None,
     resolver_calls: list[str] | None = None,
     harness: str = "claude-sdk",
+    journal_enabled: bool = False,
+    server_client: _ServerClient | None = None,
 ):  # type: ignore[no-untyped-def]
     """
-    Build a runner app whose spec resolver returns a stub spec.
+    Build a runner app whose spec resolver returns a bundled spec.
 
     :param bundle_dir: Materialized bundle workdir (carried on the
         resolved spec entry; no longer the host-skill discovery root).
-    :param bundled: Bundled skills the stub spec exposes.
-    :param skills_filter: Host-skill filter for the stub spec.
+    :param bundled: Bundled skills the spec exposes.
+    :param skills_filter: Host-skill filter for the spec.
     :param workspace: Session workspace the fake server reports — the
         host-skill discovery root. ``None`` omits it.
     :param resolver_calls: Optional list appended to on each
         ``spec_resolver`` invocation, for asserting cache behavior.
-    :param harness: The stub spec's harness, driving per-harness skill
+    :param harness: The spec's harness, driving per-harness skill
         discovery. Defaults to ``"claude-sdk"`` (today's behavior).
     :returns: The configured FastAPI app.
     """
-    spec = _SpecStub(bundled, skills_filter, harness=harness)
+    # The fake server has no memory, so the runner's spec has the memory group off.
+    spec = AgentSpec(
+        spec_version=1,
+        name="skills-test",
+        skills=bundled,
+        skills_filter=skills_filter,
+        executor=ExecutorSpec(config={"harness": harness}),
+        tool_groups=ToolGroupsConfig(journal=journal_enabled, memory=False),
+    )
     entry = ResolvedSpec(spec=spec, workdir=bundle_dir)
 
     async def _spec_resolver(agent_id: str, session_id: str | None) -> Any:
@@ -156,7 +130,8 @@ def _make_app(
 
     return create_runner_app(
         spec_resolver=_spec_resolver,
-        server_client=_ServerClient(str(workspace) if workspace is not None else None),  # type: ignore[arg-type]
+        server_client=server_client
+        or _ServerClient(str(workspace) if workspace is not None else None),  # type: ignore[arg-type]
     )
 
 
@@ -173,13 +148,43 @@ async def _client(app: Any) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.mark.asyncio
-async def test_get_session_skills_returns_bundled_skills(tmp_path: Path) -> None:
-    """
-    ``GET /skills`` returns the bundled skills (name + description).
-    ``skills_filter="none"`` suppresses host discovery so the result is
-    exactly the bundled set — hermetic, independent of the dev's real
-    ``~/.claude/skills/``.
-    """
+@pytest.mark.parametrize("journal_enabled", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+async def test_workflow_slash_resolution_follows_the_server_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    journal_enabled: bool,
+    custom: bool,
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    server = _ServerClient(str(tmp_path))
+    bundled = (
+        [SkillSpec(name="workflow", description="My workflow", content="User instructions")]
+        if custom
+        else []
+    )
+    app = _make_app(
+        tmp_path, bundled, "none", server_client=server, journal_enabled=journal_enabled
+    )
+    async for client in _client(app):
+        for enabled in (False, True, False):
+            server.workflows_enabled = enabled
+            invalidate_server_workflow_flag(server)
+            for name in ("workflow", "save-workflow"):
+                response = await client.post(
+                    "/v1/sessions/conv_workflow/skills/resolve", json={"name": name}
+                )
+                own = custom and name == "workflow"
+                assert response.status_code == (
+                    200 if own or (enabled and journal_enabled) else 404
+                )
+                if own:
+                    assert "User instructions" in response.json()["meta_text"]
+
+
+@pytest.mark.asyncio
+async def test_invocation_available_skills_returns_bundled_skills(tmp_path: Path) -> None:
+    """Unknown invocations list the visible bundled skills available to resolve."""
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     bundled = [
@@ -189,18 +194,14 @@ async def test_get_session_skills_returns_bundled_skills(tmp_path: Path) -> None
     app = _make_app(bundle, bundled, "none")
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_s/skills")
+        resp = await c.post("/v1/sessions/conv_s/skills/resolve", json={"name": "missing-skill"})
 
-    assert resp.status_code == 200, resp.text
-    skills = resp.json()["skills"]
-    assert skills == [
-        {"name": "grill-me", "description": "Stress-test a plan."},
-        {"name": "code-review", "description": "Review changes."},
-    ]
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["available"] == ["code-review", "grill-me"]
 
 
 @pytest.mark.asyncio
-async def test_get_session_skills_unions_workspace_and_bundle_host_skills(
+async def test_invocation_available_skills_unions_workspace_and_bundle_host_skills(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -236,16 +237,17 @@ async def test_get_session_skills_unions_workspace_and_bundle_host_skills(
     app = _make_app(bundle, bundled, "all", workspace=workspace)
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_host/skills")
+        resp = await c.post(
+            "/v1/sessions/conv_host/skills/resolve", json={"name": "missing-skill"}
+        )
 
-    assert resp.status_code == 200, resp.text
-    names = [s["name"] for s in resp.json()["skills"]]
-    # Bundled first, then workspace root, then bundle workdir.
-    assert names == ["grill-me", "workspace-host", "bundle-host"]
+    assert resp.status_code == 404, resp.text
+    names = resp.json()["available"]
+    assert set(names) == {"grill-me", "workspace-host", "bundle-host"}
 
 
 @pytest.mark.asyncio
-async def test_get_session_skills_native_shape_finds_workspace_skill(
+async def test_invocation_available_skills_native_shape_finds_workspace_skill(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -271,26 +273,29 @@ async def test_get_session_skills_native_shape_finds_workspace_skill(
     app = _make_app(bundle, [], "all", workspace=workspace)
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_native/skills")
+        resp = await c.post(
+            "/v1/sessions/conv_native/skills/resolve", json={"name": "missing-skill"}
+        )
 
-    assert resp.status_code == 200, resp.text
-    assert [s["name"] for s in resp.json()["skills"]] == ["project-skill"]
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["available"] == ["project-skill"]
 
 
 @pytest.mark.asyncio
-async def test_get_session_skills_empty_without_spec_resolver(tmp_path: Path) -> None:
+async def test_invocation_available_skills_empty_without_spec_resolver(tmp_path: Path) -> None:
     """
-    With no spec resolver wired, ``GET /skills`` returns an empty list
-    (nothing to discover) rather than erroring.
+    With no spec resolver, an unknown invocation reports no available skills.
     """
     del tmp_path
     app = create_runner_app(server_client=_ServerClient())  # type: ignore[arg-type]
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_none/skills")
+        resp = await c.post(
+            "/v1/sessions/conv_none/skills/resolve", json={"name": "missing-skill"}
+        )
 
-    assert resp.status_code == 200, resp.text
-    assert resp.json() == {"skills": []}
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["available"] == []
 
 
 @pytest.mark.asyncio
@@ -314,6 +319,7 @@ async def test_resolve_session_skill_returns_runner_side_meta_text(tmp_path: Pat
     app = _make_app(bundle, bundled, "none")
 
     async for c in _client(app):
+        assert (await c.get("/v1/sessions/conv_r/skills")).status_code == 404
         resp = await c.post(
             "/v1/sessions/conv_r/skills/resolve",
             json={"name": "grill-me", "arguments": "review this rollout"},
@@ -326,6 +332,30 @@ async def test_resolve_session_skill_returns_runner_side_meta_text(tmp_path: Pat
     assert f"<path>{skill_dir / 'SKILL.md'}</path>" in meta
     assert "Ask sharp questions one at a time." in meta
     assert "<user_request>\nreview this rollout\n</user_request>" in meta
+
+
+@pytest.mark.asyncio
+async def test_resolve_accepts_frontmatter_name_from_older_server(tmp_path: Path) -> None:
+    """An older server sends a bundled skill's frontmatter name, not its directory."""
+    bundle = tmp_path / "bundle"
+    skill_dir = bundle / "skills" / "review"
+    skill_dir.mkdir(parents=True)
+    bundled = [
+        SkillSpec(
+            name="review",
+            description="Review changes.",
+            content="Look hard.",
+            skill_dir=skill_dir,
+            display_name="code-review",
+        ),
+    ]
+    app = _make_app(bundle, bundled, "none")
+
+    async for c in _client(app):
+        resp = await c.post("/v1/sessions/conv_r/skills/resolve", json={"name": "code-review"})
+
+    assert resp.status_code == 200, resp.text
+    assert "<name>review</name>" in resp.json()["meta_text"]
 
 
 @pytest.mark.asyncio
@@ -411,7 +441,7 @@ async def test_resolve_session_skill_non_string_arguments_returns_400(tmp_path: 
 @pytest.mark.asyncio
 async def test_session_skills_cached_per_session(tmp_path: Path) -> None:
     """
-    The merged skills are cached per session: a second ``GET /skills``
+    The merged skills are cached per session: a second ``POST /skills/resolve``
     reuses the cache and does not re-run spec resolution / the host-skill
     filesystem walk.
     """
@@ -422,8 +452,8 @@ async def test_session_skills_cached_per_session(tmp_path: Path) -> None:
     app = _make_app(bundle, bundled, "none", resolver_calls=resolver_calls)
 
     async for c in _client(app):
-        first = await c.get("/v1/sessions/conv_cache/skills")
-        second = await c.get("/v1/sessions/conv_cache/skills")
+        first = await c.post("/v1/sessions/conv_cache/skills/resolve", json={"name": "grill-me"})
+        second = await c.post("/v1/sessions/conv_cache/skills/resolve", json={"name": "grill-me"})
 
     assert first.status_code == 200
     assert second.status_code == 200
@@ -465,18 +495,22 @@ async def test_session_skills_cache_ttl_expiry_rediscovers(
     app = _make_app(bundle, [], "all", workspace=workspace)
 
     async for c in _client(app):
-        first = await c.get("/v1/sessions/conv_ttl/skills")
+        first = await c.post(
+            "/v1/sessions/conv_ttl/skills/resolve", json={"name": "missing-skill"}
+        )
         # Install a second host skill only AFTER the first response is served.
         second_skill = workspace / ".claude" / "skills" / "second"
         second_skill.mkdir(parents=True)
         (second_skill / "SKILL.md").write_text(_skill_md("second", "Installed mid-session."))
-        second = await c.get("/v1/sessions/conv_ttl/skills")
+        second = await c.post(
+            "/v1/sessions/conv_ttl/skills/resolve", json={"name": "missing-skill"}
+        )
 
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert {s["name"] for s in first.json()["skills"]} == {"first"}
+    assert first.status_code == 404
+    assert second.status_code == 404
+    assert set(first.json()["available"]) == {"first"}
     # TTL=0 ⇒ the second request re-walked and discovered the new skill.
-    assert {s["name"] for s in second.json()["skills"]} == {"first", "second"}
+    assert set(second.json()["available"]) == {"first", "second"}
 
 
 def _seed_claude_plugin(home: Path) -> None:
@@ -502,7 +536,7 @@ def _seed_claude_plugin(home: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_session_skills_includes_enabled_claude_plugin(
+async def test_invocation_available_skills_includes_enabled_claude_plugin(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -518,10 +552,10 @@ async def test_get_session_skills_includes_enabled_claude_plugin(
     app = _make_app(bundle, [], "all", workspace=workspace, harness="claude-native")
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_cc/skills")
+        resp = await c.post("/v1/sessions/conv_cc/skills/resolve", json={"name": "missing-skill"})
 
-    assert resp.status_code == 200, resp.text
-    assert "superpowers:using-superpowers" in [s["name"] for s in resp.json()["skills"]]
+    assert resp.status_code == 404, resp.text
+    assert "superpowers:using-superpowers" in resp.json()["available"]
 
 
 @pytest.mark.asyncio
@@ -541,10 +575,70 @@ async def test_codex_session_does_not_list_claude_plugin_skills(
     app = _make_app(bundle, [], "all", workspace=workspace, harness="codex-native")
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_codex/skills")
+        resp = await c.post(
+            "/v1/sessions/conv_codex/skills/resolve", json={"name": "missing-skill"}
+        )
 
-    assert resp.status_code == 200, resp.text
-    assert "superpowers:using-superpowers" not in [s["name"] for s in resp.json()["skills"]]
+    assert resp.status_code == 404, resp.text
+    assert "superpowers:using-superpowers" not in resp.json()["available"]
+
+
+@pytest.mark.asyncio
+async def test_wrapped_codex_resolves_workspace_and_repo_root_agents_skills(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wrapped Codex runs ``.agents`` skills from the workspace up to the repository root."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    bundled_dir = tmp_path / "bundle" / "skills" / "shared"
+    bundled_dir.mkdir(parents=True)
+    (bundled_dir / "SKILL.md").write_text(_skill_md("shared", "Bundled copy."))
+    bundled = [
+        SkillSpec(
+            name="shared",
+            description="Bundled copy.",
+            content="Bundled body.",
+            skill_dir=bundled_dir,
+        )
+    ]
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    workspace = repo / "app"
+    skill_paths = {}
+    for name, root in (("ws-skill", workspace), ("root-skill", repo), ("shared", workspace)):
+        skill_dir = root / ".agents" / "skills" / name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(_skill_md(name, f"{name} description."))
+        skill_paths[name] = skill_dir.resolve() / "SKILL.md"
+    app = _make_app(tmp_path / "bundle", bundled, "all", workspace=workspace, harness="codex")
+
+    async for c in _client(app):
+        responses = {
+            name: await c.post(
+                "/v1/sessions/conv_wrapped_codex/skills/resolve",
+                json={"name": name, "arguments": f"run {name}"},
+            )
+            for name in skill_paths
+        }
+
+    # The agent's bundled skill outranks a same-named workspace skill, as in the menu.
+    shared = responses.pop("shared")
+    assert shared.status_code == 200, shared.text
+    shared_meta = shared.json()["meta_text"]
+    assert f"<path>{bundled_dir / 'SKILL.md'}</path>" in shared_meta
+    assert "Bundled body." in shared_meta
+    assert "body for shared" not in shared_meta
+    for name, resp in responses.items():
+        assert resp.status_code == 200, resp.text
+        meta = resp.json()["meta_text"]
+        assert f"<name>{name}</name>" in meta
+        assert f"<path>{skill_paths[name]}</path>" in meta
+        assert f"body for {name}" in meta
+        assert f"<user_request>\nrun {name}\n</user_request>" in meta
 
 
 @pytest.mark.asyncio
@@ -552,7 +646,7 @@ async def test_resolve_finds_a_surfaced_plugin_skill(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Anything ``/skills`` lists, ``/skills/resolve`` resolves by name."""
+    """Plugin skills resolve by the names exposed in the host menu."""
     home = tmp_path / "home"
     _seed_claude_plugin(home)
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
@@ -574,7 +668,7 @@ async def test_resolve_finds_a_surfaced_plugin_skill(
 
 
 @pytest.mark.asyncio
-async def test_get_session_skills_excludes_user_invocable_false_bundled(
+async def test_invocation_available_skills_excludes_user_invocable_false_bundled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -591,10 +685,10 @@ async def test_get_session_skills_excludes_user_invocable_false_bundled(
     app = _make_app(bundle, bundled, "all", workspace=workspace, harness="claude-native")
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_ui/skills")
+        resp = await c.post("/v1/sessions/conv_ui/skills/resolve", json={"name": "missing-skill"})
 
-    assert resp.status_code == 200, resp.text
-    names = [s["name"] for s in resp.json()["skills"]]
+    assert resp.status_code == 404, resp.text
+    names = resp.json()["available"]
     assert "visible" in names
     assert "internal" not in names
 
@@ -625,11 +719,13 @@ async def test_non_invocable_bundled_skill_does_not_unshadow_host_skill(
     app = _make_app(bundle, bundled, "all", workspace=workspace, harness="claude-native")
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_shadow/skills")
+        resp = await c.post(
+            "/v1/sessions/conv_shadow/skills/resolve", json={"name": "missing-skill"}
+        )
 
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 404, resp.text
     # Neither the hidden bundled skill nor the host skill of the same name shows.
-    assert "shared" not in [s["name"] for s in resp.json()["skills"]]
+    assert "shared" not in resp.json()["available"]
 
 
 @pytest.mark.asyncio
@@ -662,9 +758,9 @@ async def test_codex_bundle_skill_not_duplicated_when_dir_differs_from_name(
     app = _make_app(bundle, bundled, "all", workspace=workspace, harness="codex-native")
 
     async for c in _client(app):
-        resp = await c.get("/v1/sessions/conv_dup/skills")
+        resp = await c.post("/v1/sessions/conv_dup/skills/resolve", json={"name": "missing-skill"})
 
-    assert resp.status_code == 200, resp.text
-    names = [s["name"] for s in resp.json()["skills"]]
+    assert resp.status_code == 404, resp.text
+    names = resp.json()["available"]
     # Exactly one entry for the skill (no phantom dir-named duplicate).
     assert names.count("triage") + names.count("sra--triage") == 1

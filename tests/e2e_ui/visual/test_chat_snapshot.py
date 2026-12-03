@@ -8,7 +8,7 @@ renderer, and update flow as the empty-landing snapshot -- see ``README.md``.
 Determinism strategy -- the chat page is a pure function of the committed bundle
 plus ``page.route`` stubs for every call the bind path makes (the exact load
 order is: open the per-session SSE stream, then fetch the slim session + the
-items page; see ``ap-web/src/store/chatStore.ts``):
+items page; see ``web/src/store/chatStore.ts``):
 
 * ``GET /v1/sessions/{id}/stream`` is answered with the server's ``[DONE]``
   sentinel -- a *clean* close the store does NOT reconnect on -- so no live event
@@ -20,15 +20,17 @@ items page; see ``ap-web/src/store/chatStore.ts``):
 * the slim session reports ``status: "idle"`` and ``/health`` reports the runner
   online, so neither the "Working…" shimmer nor an offline/connecting indicator
   appears.
-* the session *list* is stubbed empty (exactly like the landing): an empty sidebar
-  means an empty ``/v1/sessions/updates`` watch-set, so the real (empty) updates
-  socket pushes nothing and no relative "x min ago" row timestamp can drift the
-  capture. The captured value is the conversation surface, not the sidebar list.
+* the session *list* is stubbed empty (exactly like the landing), so the sidebar
+  lists only the open session, from its detail stub. The clock is pinned to a
+  fixed "now" two hours past that session's ``updated_at``, so its relative
+  time pill always reads "2h". The captured value is the conversation surface,
+  not the sidebar list.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 
 import pytest
 from playwright.sync_api import Page, expect
@@ -61,7 +63,7 @@ _AGENTS_BODY = {
             "name": _AGENT_NAME,
             "display_name": "Claude Code",
             "description": "Anthropic's coding agent",
-            "harness": None,
+            "harness": "claude",
             "skills": [],
         }
     ]
@@ -115,20 +117,43 @@ _ITEMS_BODY = {
     "last_id": "msg_user",
     "has_more": False,
 }
+# Claude-native launch catalog, mirroring the model-picker e2e. The
+# ``omnigent.wrapper`` label below is what makes the composer render the config
+# gear (modelPickerKind="claude") + its read-only model/effort label, so the
+# baseline actually captures that surface. ``llm_model`` binds Sonnet 5 as the
+# resolved model so the label reads a friendly name.
+_MODEL_OPTIONS = [
+    {"id": "opus", "model": "system.ai.claude-opus-4-10", "displayName": "Opus 4.10"},
+    {
+        "id": "sonnet",
+        "model": "system.ai.claude-sonnet-5",
+        "displayName": "Sonnet 5",
+        "isDefault": True,
+    },
+    {"id": "haiku", "model": "system.ai.claude-haiku-4-5", "displayName": "Haiku 4.5"},
+]
+# The session's timestamps, and a fixed "now" two hours later for its sidebar row.
+_UPDATED_AT_S = 1704067200
+_NOW = datetime.fromtimestamp(_UPDATED_AT_S + 2 * 3600, tz=UTC)
 _SESSION_BODY = {
     "id": _SESSION_ID,
     "agent_id": _AGENT_ID,
     "agent_name": _AGENT_NAME,
     "status": "idle",
-    "created_at": 1704067200,
-    "updated_at": 1704067200,
+    "created_at": _UPDATED_AT_S,
+    "updated_at": _UPDATED_AT_S,
+    # claude-native wrapper: drives the composer gear + model/effort label.
+    "labels": {"omnigent.wrapper": "claude-code-native-ui"},
+    "harness": "claude",
+    "llm_model": "system.ai.claude-sonnet-5",
+    "model_options": _MODEL_OPTIONS,
 }
 _AGENT_BODY = {
     "id": _AGENT_ID,
     "object": "agent",
     "name": _AGENT_NAME,
     "description": "Anthropic's coding agent",
-    "harness": None,
+    "harness": "claude",
     "mcp_servers": [],
     "policies": [],
     "terminals": [],
@@ -140,9 +165,15 @@ _HEALTH_BODY = {"sessions": {_SESSION_ID: {"runner_online": True, "host_online":
 _DONE_SSE = "data: [DONE]\n\n"
 
 _BUBBLE = '[data-testid="message-bubble"]'
+# Shiki loads lazily, so the fenced block paints raw first and re-renders with
+# per-token spans (colored via the `--sdm-c` custom property) once the import
+# resolves. Span *presence* races the paint — the spans mount a frame before
+# their colors are composited — so the capture waits on the computed colors.
+_TOKEN_SPANS = '[data-streamdown="code-block-body"] span[style*="--sdm-c"]'
 
 
 @pytest.mark.visual
+@pytest.mark.workspace_panel_product_default
 def test_chat_conversation_matches_baseline(
     snapshot_page: Page,
     live_server: str,
@@ -179,6 +210,7 @@ def test_chat_conversation_matches_baseline(
         lambda r: r.fulfill(status=200, content_type="text/event-stream", body=_DONE_SSE),
     )
 
+    page.clock.set_fixed_time(_NOW)
     page.goto(f"{live_server}/c/{_SESSION_ID}")
 
     # Bubbles paint only after the bind hydrates (the "Loading conversation…"
@@ -187,6 +219,46 @@ def test_chat_conversation_matches_baseline(
     expect(page.locator(f'{_BUBBLE}[data-role="assistant"]')).to_be_visible(timeout=30_000)
     # No live turn is in flight, so the working shimmer must be absent.
     expect(page.locator('[data-testid="working-indicator"]')).to_have_count(0)
+    # The claude-native wrapper labels drive the composer config gear + its
+    # read-only model/effort label; wait for both so the capture includes them
+    # (they hydrate from the same session snapshot the bubbles above wait on).
+    expect(page.locator('[data-testid="composer-config-gear"]')).to_be_visible(timeout=30_000)
+    expect(page.locator('[data-testid="composer-agent-config-value"]')).to_be_visible()
+
+    # Shiki loads lazily: the colored token spans mount a frame after the block
+    # first paints raw. Wait until the tokens resolve more than one distinct
+    # color (the raw fallback is uniform `inherit`), then flush two animation
+    # frames so those colors are composited before the screenshot — waiting on
+    # span presence alone races the paint and captured a raw frame.
+    page.wait_for_function(
+        """(selector) => {
+            const spans = Array.from(document.querySelectorAll(selector));
+            if (spans.length < 2) return false;
+            const colors = new Set(spans.map((el) => getComputedStyle(el).color));
+            return colors.size > 1;
+        }""",
+        arg=_TOKEN_SPANS,
+        timeout=30_000,
+    )
+    page.evaluate(
+        "() => new Promise((resolve) => "
+        "requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
+
+    # Hide the "Jump to top" pill for the capture. It's transient, time-dependent
+    # chrome: the initial layout settle (LatestTurnSpacer + StickToBottom pinning
+    # to the bottom) fires a scroll that reveals it for a ~2s window, so whether
+    # it's on screen at capture time is a race the baseline shouldn't encode.
+    # Force it out the same way settle kills the caret, so the resting state is
+    # deterministic regardless of when the scroll settles.
+    page.add_style_tag(
+        content='[aria-label="Jump to the first message"] { display: none !important; }'
+    )
+
+    # The open session's sidebar row comes from its own fetch; capture it settled.
+    sidebar = page.get_by_role("complementary", name="Conversations", exact=True)
+    expect(sidebar.locator(f'a[href$="/c/{_SESSION_ID}"]')).to_be_visible(timeout=30_000)
+    expect(sidebar.get_by_text("Loading…")).to_have_count(0)
 
     # Settle web fonts + kill the blinking caret (both time-dependent).
     settle_for_snapshot(page)

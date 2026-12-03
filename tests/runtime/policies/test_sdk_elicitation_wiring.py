@@ -169,6 +169,7 @@ def test_sse_parses_elicitation_request_event() -> None:
     assert event.phase == "tool_call"
     assert event.policy_name == "ask_search"
     assert event.content_preview == "q=classified"
+    assert event.target_session_id is None
 
 
 def test_sse_elicitation_request_tolerates_missing_extras() -> None:
@@ -259,6 +260,56 @@ def test_sse_parses_regular_function_call_as_toolcall() -> None:
 
 
 # ── _handle_elicitation_request: hook + POST wiring ────────
+
+
+@pytest.mark.asyncio
+async def test_target_session_id_routes_elicitation_verdict_to_child_session() -> None:
+    """
+    Mirrored child prompts carry ``params.target_session_id``. The
+    legacy responses stream must preserve that field into the hook
+    context and POST the verdict to the child session's resolve URL,
+    not the ancestor stream's own session id.
+    """
+    http = _FakeHttpClient()
+    seen: list[ElicitationRequestCtx] = []
+
+    async def _hook(ctx: ElicitationRequestCtx) -> bool:
+        seen.append(ctx)
+        return True
+
+    raw = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_child",
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": "approve child tool?",
+            "requestedSchema": {},
+            "phase": "tool_call",
+            "policy_name": "child_gate",
+            "content_preview": "child work",
+            "target_session_id": "conv_child",
+        },
+    }
+    event = _sse._parse_event("response.elicitation_request", raw)
+    assert isinstance(event, ElicitationRequest)
+    assert event.target_session_id == "conv_child"
+
+    await _responses._handle_elicitation_request(
+        http,  # type: ignore[arg-type]
+        "http://localhost:8000",
+        StreamHooks(on_elicitation_request=_hook),
+        event,
+        response_id="resp_parent",
+        session_id="conv_parent",
+    )
+
+    assert len(seen) == 1
+    assert seen[0].target_session_id == "conv_child"
+    assert http.post_calls[0]["url"] == (
+        "http://localhost:8000/v1/sessions/conv_child/elicitations/elicit_child/resolve"
+    )
+    assert http.post_calls[0]["json"] == {"action": "accept"}
 
 
 @pytest.mark.asyncio
@@ -638,6 +689,32 @@ async def test_repl_state_cancel_refuses_closed() -> None:
     assert await task is False
     # And cancel() clears state so no future is left pending.
     assert state.pending is False
+
+
+@pytest.mark.asyncio
+async def test_repl_hook_settles_only_its_own_elicitation_from_elsewhere() -> None:
+    """
+    The hook registers the ctx's elicitation id: a resolved event for another
+    elicitation leaves the gate pending; one for this id applies its verdict.
+    """
+    repl_mod = _load_repl_module()
+    state = repl_mod._ApprovalState()
+    prompt_fn = repl_mod._make_elicitation_prompt(_FakeHost(), _FakeFmt(), state)
+    ctx = _make_ctx(
+        elicitation_id="c4",
+        message="",
+        policy_name="p",
+        phase="request",
+        content_preview="",
+        response_id="r4",
+    )
+    task = asyncio.create_task(prompt_fn(ctx))
+    await asyncio.sleep(0)
+
+    assert state.resolve_elsewhere("c-earlier", "accept") is False
+    assert state.pending is True
+    assert state.resolve_elsewhere("c4", "decline") is True
+    assert await task is False
 
 
 def test_repl_state_replaces_stale_future() -> None:

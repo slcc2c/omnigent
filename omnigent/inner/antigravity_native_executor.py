@@ -5,7 +5,7 @@ terminal and mirrors its transcript into the Omnigent session via the RPC read
 driver (the read path). This executor is the **write path**: when a turn is
 submitted from the Omnigent web/mobile UI it delivers the user's message by
 TYPING IT INTO the agy TUI pane over tmux
-(:func:`omnigent.antigravity_native_bridge.inject_user_message_via_tui`), exactly
+(:func:`omnigent.harnesses.antigravity_native.bridge.inject_user_message_via_tui`), exactly
 like the **claude**/**codex** native bridges drive their vendor panes. agy then
 runs a real model turn and its reply flows back through the read driver.
 
@@ -22,11 +22,6 @@ footer-verified submit) handles the attended-TUI race. RPC remains the
 read/control transport only (``StreamAgentStateUpdates`` /
 ``GetAllCascadeTrajectories`` / ``CancelCascadeSteps`` /
 ``HandleCascadeUserInteraction``). The same path serves mid-turn steering.
-
-.. note:: The now-unused RPC-delivery helpers below
-   (``_resolve_ready_cascade_id`` / ``_resolve_plan_model`` / ``_wait_for_state``
-   and the model-resolution module functions) are retained pending a focused
-   follow-up cleanup; the live write path is :meth:`_deliver` → the TUI inject.
 
 Because agy owns its own model loop and emits output via the read path, this
 executor:
@@ -67,20 +62,15 @@ import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-import httpx
-
-from omnigent.antigravity_native_bridge import (
+from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
-    AntigravityNativeBridgeState,
     inject_user_message_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
 )
-from omnigent.antigravity_native_rpc import (
+from omnigent.harnesses.antigravity_native.rpc import (
     cancel_cascade_steps,
-    get_available_models,
-    get_trajectory_steps,
     resolve_language_server_port,
 )
 from omnigent.inner.executor import (
@@ -92,19 +82,12 @@ from omnigent.inner.executor import (
     Message,
     ToolSpec,
     TurnComplete,
+    describe_exception,
 )
 from omnigent.llms.errors import PermanentLLMError
-from omnigent.reasoning_effort import ANTIGRAVITY_EFFORTS, validate_effort_or_llm_error
+from omnigent.util.reasoning_effort import ANTIGRAVITY_EFFORTS, validate_effort_or_llm_error
 
 _logger = logging.getLogger(__name__)
-
-# How long run_turn waits for the bridge state to carry agy's REAL conversation
-# id on the first turn (the runner cold-starts agy + mints the conversation, then
-# the read path persists the real id over the launcher's ``agy_conv_*``
-# placeholder — see Task 11). Mirrors the codex executor's
-# one-second-poll-up-to-60s contract.
-_STATE_WAIT_ATTEMPTS = 60
-_STATE_WAIT_INTERVAL_S = 1.0
 
 # agy step type for a committed user turn; its ``userConfig`` carries the model
 # the user was on for that turn (the tier-1 model-echo source, design §10.4).
@@ -167,7 +150,7 @@ class AntigravityNativeExecutor(Executor):
         Resolves the cascade id from bridge state (the cascade id IS the
         conversation id), discovers agy's connect-RPC port, and asks agy to
         cancel the running cascade
-        (:func:`omnigent.antigravity_native_rpc.cancel_cascade_steps`).
+        (:func:`omnigent.harnesses.antigravity_native.rpc.cancel_cascade_steps`).
 
         .. note:: **Scope — RUNNING cascades only (live-verified, C3).**
            ``CancelCascadeSteps`` stops an in-flight (generating) cascade — the
@@ -176,7 +159,7 @@ class AntigravityNativeExecutor(Executor):
            (ask-question / command-permission): agy returns HTTP 200 but the
            WAITING step does not transition. A WAITING step is unblocked by
            delivering a DENY through the interaction bridge
-           (:mod:`omnigent.antigravity_native_interactions`), NOT here — this
+           (:mod:`omnigent.harnesses.antigravity_native.interactions`), NOT here — this
            method deliberately does not attempt to handle that case.
 
         :param session_key: Adapter session key. Unused; the native bridge is
@@ -223,7 +206,7 @@ class AntigravityNativeExecutor(Executor):
         Resolves agy's conversation/cascade id (waiting briefly for the runner to
         mint it on the first turn), discovers the connect-RPC port, resolves the
         per-turn model, and delivers the message via ``SendUserCascadeMessage``
-        (:func:`omnigent.antigravity_native_rpc.send_user_cascade_message`), which
+        (:func:`omnigent.harnesses.antigravity_native.rpc.send_user_cascade_message`), which
         agy records as a real ``USER_INPUT`` turn. The assistant reply is mirrored
         back by the RPC read driver, so this yields a single :class:`TurnComplete`
         with no text on success (never a fabricated reply). On any failure it
@@ -249,7 +232,7 @@ class AntigravityNativeExecutor(Executor):
             try:
                 validate_effort_or_llm_error(effort, "antigravity", ANTIGRAVITY_EFFORTS)
             except PermanentLLMError as exc:
-                yield ExecutorError(message=str(exc))
+                yield ExecutorError(message=describe_exception(exc))
                 return
         text = _latest_user_text(messages, self._bridge_dir)
         if not text:
@@ -268,7 +251,7 @@ class AntigravityNativeExecutor(Executor):
         Shared by :meth:`run_turn` (initiating message) and
         :meth:`enqueue_session_message` (mid-turn steering). The turn is injected
         into the agy TUI pane over tmux (bracketed paste + Enter — see
-        :func:`omnigent.antigravity_native_bridge.inject_user_message_via_tui`)
+        :func:`omnigent.harnesses.antigravity_native.bridge.inject_user_message_via_tui`)
         rather than delivered over headless ``SendUserCascadeMessage`` RPC.
 
         Typing into the TUI is what gives antigravity-native true parity with
@@ -288,7 +271,7 @@ class AntigravityNativeExecutor(Executor):
         Unlike the RPC path, this needs no cascade id, port, or per-turn model
         resolution up front: the TUI owns its cascade and its selected model, and
         agy mints the cascade on the first typed turn (which the read driver then
-        discovers/binds — see :mod:`omnigent.antigravity_native_reader`).
+        discovers/binds — see :mod:`omnigent.harnesses.antigravity_native.reader`).
 
         :param text: User message text to deliver.
         :returns: ``None`` on success, or a human-readable error string when the
@@ -319,109 +302,6 @@ class AntigravityNativeExecutor(Executor):
                 state.session_id,
             )
             return None
-
-    async def _resolve_ready_cascade_id(self, state: AntigravityNativeBridgeState) -> str | None:
-        """
-        Return agy's real conversation/cascade id, waiting on a fresh session.
-
-        On a settled session bridge state already carries agy's real id and this
-        returns it immediately. On a fresh session it still holds the launcher's
-        ``agy_conv_*`` placeholder until the runner cold-starts agy, mints the
-        conversation, and the read path persists the real id; this polls bridge
-        state (:meth:`_wait_for_state`) until that real id appears. The caller
-        holds :attr:`_send_lock`, so a later turn cannot race ahead of this wait.
-
-        :param state: The already-read bridge state for this turn.
-        :returns: agy's real (non-placeholder) conversation id, or ``None`` when a
-            fresh session's real id never appeared within the wait window.
-        """
-        if not is_placeholder_conversation_id(state.conversation_id):
-            return state.conversation_id
-        confirmed = await self._wait_for_state()
-        if confirmed is None or is_placeholder_conversation_id(confirmed.conversation_id):
-            return None
-        _logger.info(
-            "antigravity native first turn: conversation registered as %s",
-            confirmed.conversation_id,
-        )
-        return confirmed.conversation_id
-
-    async def _resolve_plan_model(self, port: int, cascade_id: str) -> str | None:
-        """
-        Resolve the per-turn agy ``planModel`` enum (two-tier; design §10.4).
-
-        ``SendUserCascadeMessage`` requires a ``planModel`` per turn and the enum
-        names are version-volatile, so the model is resolved at runtime:
-
-        1. **Echo agy's current model** — read the latest ``USER_INPUT`` step's
-           ``userInput.userConfig.plannerConfig.planModel`` (a string on the live
-           wire, with the older ``requestedModel.model`` shape as a fallback) from
-           :func:`omnigent.antigravity_native_rpc.get_trajectory_steps`. This
-           reflects the user's TUI ``/model`` choice without new plumbing.
-        2. **Recommended fallback** — when no prior model is observable (a first
-           turn), pick the ``recommended`` entry from
-           :func:`omnigent.antigravity_native_rpc.get_available_models`.
-
-        Both RPC reads are best-effort: a transport/parse failure on either is
-        logged and treated as "no model from this tier", so a flaky read of the
-        trajectory still falls through to the catalog rather than aborting.
-
-        :param port: Validated agy connect-RPC port.
-        :param cascade_id: agy cascade id (equal to the conversation id).
-        :returns: An agy model enum string, or ``None`` when neither tier yields
-            one (the caller surfaces a clear error — a turn cannot omit the
-            model).
-        """
-        # Both RPC reads raise httpx.HTTPError (transport / non-2xx) or ValueError
-        # (a non-JSON 200) per their contracts; either is best-effort here, so a
-        # tier-1 failure falls through to the catalog and a tier-2 failure returns
-        # None (the caller then surfaces a clear "no model" error).
-        try:
-            steps = await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
-        except (httpx.HTTPError, ValueError):
-            _logger.debug(
-                "antigravity native model echo: trajectory read failed for conversation=%s",
-                cascade_id,
-                exc_info=True,
-            )
-            steps = []
-        echoed = _latest_requested_model(steps)
-        if echoed is not None:
-            return echoed
-        try:
-            catalog = await asyncio.to_thread(get_available_models, port)
-        except (httpx.HTTPError, ValueError):
-            _logger.debug(
-                "antigravity native model fallback: catalog read failed for conversation=%s",
-                cascade_id,
-                exc_info=True,
-            )
-            return None
-        return _recommended_model(catalog)
-
-    async def _wait_for_state(self) -> AntigravityNativeBridgeState | None:
-        """
-        Read bridge state, polling until agy's REAL conversation id is known.
-
-        Called by :meth:`_resolve_ready_cascade_id` when the bridge state still
-        holds the launcher's ``agy_conv_*`` placeholder on a fresh session: the
-        runner cold-starts agy + mints the conversation (Task 11), then the read
-        path overwrites the placeholder with agy's real id. This polls until that
-        real id appears. Settled turns read the real id immediately (no
-        placeholder), so this is not on their path.
-
-        :returns: Bridge state carrying a real (non-placeholder) conversation id;
-            the last-read state (possibly a placeholder, or ``None``) when the
-            real id never appeared within the wait window.
-        """
-        state: AntigravityNativeBridgeState | None = None
-        for attempt in range(_STATE_WAIT_ATTEMPTS + 1):
-            state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
-            if state is not None and not is_placeholder_conversation_id(state.conversation_id):
-                return state
-            if attempt < _STATE_WAIT_ATTEMPTS:
-                await asyncio.sleep(_STATE_WAIT_INTERVAL_S)
-        return state
 
 
 def _bridge_dir_from_env() -> Path:
@@ -466,7 +346,7 @@ def _latest_requested_model(steps: list[dict[str, object]]) -> str | None:
     steps from newest to oldest for the most recent ``CORTEX_STEP_TYPE_USER_INPUT``
     step and returns its model enum. The live wire (agy 1.0.10) carries the enum
     as a STRING at ``userInput.userConfig.plannerConfig.planModel`` — the same
-    field :func:`omnigent.antigravity_native_rpc.send_user_cascade_message` sends
+    field :func:`omnigent.harnesses.antigravity_native.rpc.send_user_cascade_message` sends
     as ``cascadeConfig.plannerConfig.planModel``. A TUI-origin step using the
     older ``requestedModel.model`` (dict) shape is supported as a fallback.
     Newest-first because a later ``/model`` switch must win over an earlier turn's
@@ -474,7 +354,7 @@ def _latest_requested_model(steps: list[dict[str, object]]) -> str | None:
     falls back to the recommended catalog entry.
 
     :param steps: Trajectory steps as returned by
-        :func:`omnigent.antigravity_native_rpc.get_trajectory_steps`.
+        :func:`omnigent.harnesses.antigravity_native.rpc.get_trajectory_steps`.
     :returns: The agy model enum string from the latest USER_INPUT step, or
         ``None`` when no USER_INPUT step carries one (e.g. a first turn).
     """
@@ -502,7 +382,7 @@ def _recommended_model(catalog: dict[str, object]) -> str | None:
     a model.
 
     :param catalog: The parsed ``GetAvailableModels`` response as returned by
-        :func:`omnigent.antigravity_native_rpc.get_available_models`.
+        :func:`omnigent.harnesses.antigravity_native.rpc.get_available_models`.
     :returns: The agy model enum string of the recommended entry, or ``None``.
     """
     models = catalog.get("models")
@@ -574,7 +454,7 @@ def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
     if isinstance(content, str):
         return content.strip()
     if isinstance(content, list):
-        from omnigent.inner.native_attachments import materialize_attachment
+        from omnigent.inner.native_attachments import attachment_reference_line
 
         attachment_lines: list[str] = []
         text_parts: list[str] = []
@@ -587,9 +467,7 @@ def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
                 if isinstance(text, str) and text:
                     text_parts.append(text)
             elif block_type in ("input_image", "input_file"):
-                path = materialize_attachment(block, bridge_dir)
-                if path is not None:
-                    attachment_lines.append(f"[Attached: {path}]")
+                attachment_lines.append(attachment_reference_line(block, bridge_dir))
         return "\n".join(attachment_lines + text_parts).strip()
     if content is None:
         return ""

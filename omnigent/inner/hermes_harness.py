@@ -20,8 +20,9 @@ Env vars read at startup:
   ``None`` falls back to Hermes' own configured default.
 - ``HARNESS_HERMES_CWD``: working directory the subprocess runs in.
   ``None`` falls back to ``os.getcwd()``.
-- ``HARNESS_HERMES_PATH``: absolute path to the ``hermes`` CLI binary.
-  ``None`` searches ``PATH``.
+- ``OMNIGENT_HERMES_PATH``: absolute path to the ``hermes`` CLI binary.
+  ``None`` searches ``PATH``. (Legacy ``HARNESS_HERMES_PATH`` still honored,
+  deprecated.)
 - ``HARNESS_HERMES_OS_ENV``: JSON-encoded :class:`OSEnvSpec`
   (from :func:`dataclasses.asdict`). When unset, the wrap
   falls back to a default
@@ -32,9 +33,9 @@ Env vars read at startup:
   ``str | list[str]`` carrying ``spec.skills_filter``. When
   unset, falls back to ``"all"``.
 - ``HARNESS_HERMES_BUNDLE_DIR``: Absolute path to the agent
-  bundle's extracted root. When set, the executor sources
-  bundled skills from ``<bundle>/skills/<name>/``. Unset for
-  agents without a bundled-skill directory.
+  bundle's extracted root. Accepted but reserved: there is no
+  ``hermes chat`` flag for it yet, so the executor does not pass
+  it through. Unset for agents without a bundled-skill directory.
 - ``HARNESS_HERMES_AGENT_NAME``: Agent display name. Reserved for
   future use; currently unused by Hermes.
 """
@@ -48,9 +49,11 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.harness_startup_config import resolve_harness_path
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.hermes_executor import HermesExecutor
+from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
 _logger = logging.getLogger(__name__)
@@ -60,7 +63,10 @@ _logger = logging.getLogger(__name__)
 # so misconfigurations surface as a single grep target.
 _ENV_MODEL = "HARNESS_HERMES_MODEL"
 _ENV_CWD = "HARNESS_HERMES_CWD"
-_ENV_HERMES_PATH = "HARNESS_HERMES_PATH"
+_ENV_HERMES_PATH = "OMNIGENT_HERMES_PATH"
+# Deprecated alias — read via resolve_harness_path() which warns on use.
+# Remove this constant and the HARNESS_HERMES_PATH read in v0.8.0.
+_LEGACY_ENV_HERMES_PATH = "HARNESS_HERMES_PATH"
 _ENV_OS_ENV = "HARNESS_HERMES_OS_ENV"
 _ENV_SKILLS_FILTER = "HARNESS_HERMES_SKILLS_FILTER"
 _ENV_BUNDLE_DIR = "HARNESS_HERMES_BUNDLE_DIR"
@@ -68,51 +74,8 @@ _ENV_AGENT_NAME = "HARNESS_HERMES_AGENT_NAME"
 
 
 def _resolve_os_env() -> OSEnvSpec:
-    """
-    Resolve the inner-executor :class:`OSEnvSpec` from env config.
-
-    Reads :data:`_ENV_OS_ENV` and decodes the JSON-encoded dict
-    Omnigent serialized via :func:`dataclasses.asdict` on its
-    :class:`OSEnvSpec`. When the env var is missing or
-    malformed, falls back to ``caller_process + sandbox=none``
-    so AP-bridged tools stay enabled — matches the legacy
-    non-AP path's default for specs without an
-    ``os_env:`` block.
-
-    :returns: An :class:`OSEnvSpec` to hand to
-        :class:`HermesExecutor`.
-    """
-    raw = os.environ.get(_ENV_OS_ENV, "").strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _logger.warning(
-                "%s is not valid JSON (%s); falling back to default os_env",
-                _ENV_OS_ENV,
-                exc,
-            )
-            payload = None
-        if isinstance(payload, dict):
-            sandbox_payload = payload.get("sandbox")
-            sandbox = (
-                OSEnvSandboxSpec(**sandbox_payload) if isinstance(sandbox_payload, dict) else None
-            )
-            return OSEnvSpec(
-                type=str(payload.get("type", "caller_process")),
-                cwd=payload.get("cwd"),
-                sandbox=sandbox,
-                fork=bool(payload.get("fork", False)),
-            )
-    # Default: enable natives, no sandbox. Matches the simplest
-    # working config; operators who want real sandbox enforcement
-    # configure ``os_env.sandbox`` explicitly in the spec.
-    return OSEnvSpec(
-        type="caller_process",
-        cwd=None,
-        sandbox=OSEnvSandboxSpec(type="none"),
-        fork=False,
-    )
+    """Decode the supplied policy without downgrading malformed configuration."""
+    return resolve_harness_os_env(_ENV_OS_ENV)
 
 
 def _resolve_skills_filter() -> str | list[str]:
@@ -161,14 +124,14 @@ def _build_hermes_executor() -> Executor:
 
     :returns: A configured :class:`HermesExecutor` instance.
     :raises FileNotFoundError: If ``hermes`` is not on PATH and
-        ``HARNESS_HERMES_PATH`` isn't set.
+        ``OMNIGENT_HERMES_PATH`` (legacy ``HARNESS_HERMES_PATH``) isn't set.
     """
     bundle_dir_raw = os.environ.get(_ENV_BUNDLE_DIR, "").strip()
     bundle_dir = str(Path(bundle_dir_raw)) if bundle_dir_raw else None
     agent_name_raw = os.environ.get(_ENV_AGENT_NAME, "").strip()
     agent_name = agent_name_raw or None
     return HermesExecutor(
-        hermes_path=os.environ.get(_ENV_HERMES_PATH),
+        hermes_path=resolve_harness_path("hermes"),
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE"),
         os_env=_resolve_os_env(),
         model=os.environ.get(_ENV_MODEL),

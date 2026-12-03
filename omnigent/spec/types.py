@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 
@@ -76,12 +77,26 @@ class RetryPolicy:
         their own jitter at L0.
     :param timeout_per_request_s: Per-HTTP-request timeout. ``None``
         lets the SDK use its default. Used at L0 only — bounds an
-        individual attempt's wall-clock.
+        individual attempt according to the SDK's timeout semantics.
+        For Claude CLI, this bounds the wait for response headers;
+        streaming responses have separate idle timeouts.
     :param retryable_status_codes: HTTP status codes the in-process
         LLM path's ``classify_llm_error`` treats as retryable.
         Used only by the in-process LLM path and the tool-retry
         classifier — L0 SDKs ignore this and L2 receives
         already-classified errors.
+
+    .. note::
+        MCP tool-call reconnect-retries are at-least-once: a call
+        whose connection died — or whose response was lost to a
+        transient network failure after the server accepted the
+        request — is retried on a fresh connection even though the
+        server may have fully executed it. Non-idempotent MCP tools
+        (writes, payments, message sends) can therefore run more
+        than once under transient network failures; tools that need
+        exactly-once semantics must implement their own idempotency
+        (e.g. idempotency keys), or the server should be configured
+        with ``max_retries=0``.
     """
 
     max_retries: int = 7
@@ -304,17 +319,16 @@ class _ClaudeCliRetryAdapter:
         """
         Env vars to merge into ``ClaudeAgentOptions.env``.
 
-        The Claude CLI's retry budget isn't publicly documented as
-        env-tunable; we set Anthropic SDK conventions
-        speculatively.
+        Claude CLI caps retries at 15 outside its retry-watchdog mode.
+        Its request timeout is in milliseconds and ends at response headers.
 
         :returns: Dict mapping env var names to string values.
         """
         env: dict[str, str] = {
-            "ANTHROPIC_MAX_RETRIES": str(self.policy.max_retries),
+            "CLAUDE_CODE_MAX_RETRIES": str(self.policy.max_retries),
         }
         if self.policy.timeout_per_request_s is not None:
-            env["ANTHROPIC_REQUEST_TIMEOUT_SECONDS"] = str(int(self.policy.timeout_per_request_s))
+            env["API_TIMEOUT_MS"] = str(max(1, round(self.policy.timeout_per_request_s * 1000)))
         return env
 
 
@@ -403,6 +417,7 @@ class ApiKeyAuth:
     :param base_url: Optional OpenAI-compatible endpoint URL,
         e.g. ``"https://my-gateway.example.com/v1"``. When omitted,
         the default ``https://api.openai.com/v1`` is used.
+    :param source_env_names: Credential environment names retained before expansion.
     """
 
     # Required: the resolved API key value (env-var refs expanded at parse time).
@@ -410,6 +425,8 @@ class ApiKeyAuth:
     # Optional: custom endpoint; None means use the default OpenAI endpoint.
     base_url: str | None = None
     type: Literal["api_key"] = "api_key"
+    # Original credential env refs survive expansion for child-process scrubbing.
+    source_env_names: tuple[str, ...] = field(default=(), repr=False, compare=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -419,7 +436,7 @@ class DatabricksAuth:
     ``~/.databrickscfg``.
 
     Use this to route LLM calls through Databricks model serving
-    (Unity AI Gateway or another Databricks-hosted endpoint) using
+    (Unity Gateway or another Databricks-hosted endpoint) using
     a named credential profile.
 
     Example YAML::
@@ -517,6 +534,17 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
         the literal string ``"inherit"`` on inline-AgentTool
         sub-specs. Empty dict for other executor types.
 
+        Native-harness autonomy pass-through: for server-spawned
+        sub-agents the session-create path reads ``"yolo"`` (bool or a
+        ``"true"``/``"false"`` string matched case-insensitively, with
+        no whitespace tolerance on the enabling value; enables
+        codex/cursor/kimi bypass flags, opt-out for codex/cursor and
+        opt-in for kimi) and ``"permission_mode"`` (exact-match string;
+        ``bypassPermissions`` maps to the claude-native /
+        antigravity-native skip flags; a codex-native mode such as
+        ``approve-for-me`` maps to that mode's launch args) into the
+        session's ``terminal_launch_args``.
+
         🚨 **TECH DEBT — REMOVE WHEN OMNIGENT COMPAT ENDS.**
         This field exists *solely* to carry harness / profile /
         os_env data for the Omnigent integration (see
@@ -543,6 +571,17 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
         key. Used by harness spawn-env builders, context-window
         auto-detection, telemetry, and tool-provider inference.
         ``None`` only when no model is declared anywhere in the spec.
+    :param reasoning_effort: Default reasoning level for this agent,
+        e.g. ``"high"``. Populated by the parser from either the
+        ``executor.reasoning_effort`` YAML key or (for backward
+        compatibility) ``llm.reasoning_effort``. Applies when nothing more
+        specific asks for one: a per-dispatch
+        ``sys_session_send``/``sys_session_create`` argument wins over
+        it, and it in turn wins over whatever default the harness CLI
+        carries on the host. Validated against the harness's effort
+        family where it is applied, so a value the harness cannot
+        accept is reported rather than silently dropped. ``None`` =
+        no spec-level default.
     :param connection: Per-provider connection overrides (credentials,
         endpoint URLs), e.g.
         ``{"api_key": "sk-...", "base_url": "https://..."}``.
@@ -585,6 +624,10 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
     # Primary model identifier for all executor types. Populated by
     # the parser from executor.model or (backward compat) llm.model.
     model: str | None = None
+    # Spec-level default reasoning effort, applied when no per-dispatch
+    # value asks for one. Populated from executor.reasoning_effort or
+    # (backward compat) llm.reasoning_effort.
+    reasoning_effort: str | None = None
     # Per-provider connection overrides (api_key, base_url, etc.).
     # Populated from executor.connection or (backward compat) llm.connection.
     # None means rely on environment variable / profile defaults.
@@ -627,9 +670,8 @@ class CompactionConfig:
     truncation as emergency fallback.
 
     :param trigger_threshold: Fraction of the model's context window
-        at which proactive compaction fires (after the first overflow
-        has been observed and the window size is known), e.g. ``0.8``
-        means fire at 80% of the window.
+        at which proactive compaction fires, e.g. ``0.8`` means fire
+        at 80% of the window.
     :param recent_window: Number of recent LLM iterations to protect
         from compaction. Items within this window are never cleared or
         summarized — the agent always has verbatim access to its most
@@ -674,6 +716,19 @@ class LLMConfig:  # type: ignore[explicit-any]  # extra: dict[str, Any] field (s
         ``request_timeout`` to distinguish from the task-level
         ``executor.timeout``.
     :param retry: Retry policy for transient LLM failures.
+    :param fallback_models: Ordered backup models tried, in order,
+        when a call to ``model`` fails. Same provider-prefixed
+        format as ``model``, e.g.
+        ``["databricks/claude-3-5-haiku", "databricks/gpt-4o-mini"]``.
+        Consumed today by the policy LLM client
+        (:class:`~omnigent.policies.types.PolicyLLMClient`): a call
+        advances to the next model on any failure and only surfaces
+        an error once every candidate is exhausted. Empty (the
+        default) preserves single-model behaviour. The resolved
+        ``connection`` (or ``profile``) is shared across the primary
+        and every fallback, so prefer same-provider fallbacks; a
+        fallback on a different provider only works when credentials
+        come from environment defaults (no ``connection``/``profile``).
     """
 
     model: str
@@ -690,6 +745,9 @@ class LLMConfig:  # type: ignore[explicit-any]  # extra: dict[str, Any] field (s
     profile: str | None = None
     request_timeout: int = 300
     retry: RetryPolicy = field(default_factory=RetryPolicy)
+    # Ordered backup models tried when a call to ``model`` fails.
+    # Empty preserves single-model behaviour.
+    fallback_models: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -757,19 +815,25 @@ class SandboxConfig:
     :param docker_image: Deprecated alias for ``container_image``.
         If both are set, ``container_image`` takes precedence.
     :param container_runtime: The container CLI to use, either
-        ``"docker"`` (default) or ``"podman"``.
+        ``"docker"`` (default) or ``"podman"``.  Can also be set
+        via the ``OMNIGENT_CONTAINER_RUNTIME`` environment variable;
+        the constructor argument takes precedence.
     """
+
+    _ENV_VAR = "OMNIGENT_CONTAINER_RUNTIME"
+    ALLOWED_RUNTIMES = frozenset({"docker", "podman"})
+    _DEFAULT_RUNTIME: ClassVar[str] = "docker"
 
     container_image: str | None = None
     docker_image: str | None = None
-    container_runtime: Literal["docker", "podman"] = "docker"
-
-    _ALLOWED_RUNTIMES = frozenset({"docker", "podman"})
+    container_runtime: Literal["docker", "podman"] | None = None
 
     def __post_init__(self) -> None:
-        if self.container_runtime not in self._ALLOWED_RUNTIMES:
+        if self.container_runtime is None:
+            self.container_runtime = os.environ.get(self._ENV_VAR, self._DEFAULT_RUNTIME)  # type: ignore[assignment]
+        if self.container_runtime not in self.ALLOWED_RUNTIMES:
             raise ValueError(
-                f"container_runtime must be one of {sorted(self._ALLOWED_RUNTIMES)}, "
+                f"container_runtime must be one of {sorted(self.ALLOWED_RUNTIMES)}, "
                 f"got {self.container_runtime!r}"
             )
         # Resolve the deprecated docker_image alias: if only
@@ -787,8 +851,10 @@ class ToolsConfig:
     Declared tool references from config.yaml.
 
     :param agents: Names of sub-agents this agent can delegate to,
-        e.g. ``["summarizer", "code-reviewer"]``. Each name must
-        match a directory under ``agents/``.
+        e.g. ``["summarizer", "code-reviewer"]``. Each name must be
+        the declared ``name`` of a sub-agent under ``agents/``; the
+        directory it was parsed from may differ (see
+        :attr:`AgentSpec.source_rel_dir`).
     :param builtins: Built-in tools to enable, e.g.
         ``[BuiltinToolConfig(name="web_search")]``. Each
         entry carries the tool name and optional config fields
@@ -812,13 +878,67 @@ class ToolsConfig:
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
 
 
+# The tools behind ``ToolGroupsConfig.memory``. The runner routes calls with
+# these names to the memory server only for an agent whose memory group is on.
+MEMORY_TOOL_NAMES: frozenset[str] = frozenset(
+    {"memory_search", "memory_get", "memory_list", "memory_write", "memory_delete"}
+)
+
+
+@dataclass
+class ToolGroupsConfig:
+    """
+    Which framework-owned tool groups an agent advertises.
+
+    Every group except ``files`` defaults to ``True``: groups register on every
+    agent unless the spec opts out under a top-level ``tool_groups:`` block (a
+    mapping of group name to boolean). ``files`` is off until an agent opts in
+    with ``files: true``. Trimming a group the agent cannot use keeps the
+    advertised tool payload under a strict provider's byte limit and stops a
+    small model from picking an irrelevant tool.
+
+    :param browser: The ``browser_*`` embedded-browser tools (5).
+    :param scheduled_tasks: The ``sys_scheduled_task_*`` tools (4) and ``sys_reminder_set``.
+    :param comments: ``list_comments`` and ``update_comment``.
+    :param policies: ``sys_add_policy`` and ``sys_policy_registry``.
+    :param agent_discovery: The read-only ``sys_agent_*`` tools (3).
+    :param journal: The ``sys_journal_*`` tools (4): the session's plan, step
+        statuses and notes.
+    :param projects: ``sys_project_list``, ``sys_project_update`` and
+        ``sys_session_update``.
+    :param user_inbox: ``sys_user_inbox_post`` and ``sys_user_inbox_list``,
+        which write to and read the owner's Inbox. The runner also drops them
+        unless the server offers the Inbox to the session's owner.
+    :param memory: The ``memory_*`` long-term memory tools (5).
+    :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
+        which share workspace files through the session's file store. Off by
+        default.
+    """
+
+    browser: bool = True
+    scheduled_tasks: bool = True
+    comments: bool = True
+    policies: bool = True
+    agent_discovery: bool = True
+    journal: bool = True
+    projects: bool = True
+    user_inbox: bool = True
+    memory: bool = True
+    files: bool = False
+
+
 @dataclass
 class SkillSpec:
     """
-    A parsed skill from ``skills/<name>/SKILL.md``.
+    A parsed skill from ``skills/<dir>/SKILL.md``.
 
-    :param name: Lowercase kebab-case skill identifier, e.g.
-        ``"code-review"``. Must match ``[a-z0-9-]+``.
+    Like Claude Code, the directory name is the invocation identifier
+    and the frontmatter ``name`` is only a human-facing label.
+
+    :param name: Invocation identifier, taken from the skill's
+        directory name, e.g. ``"asd-ste100"`` (typed as
+        ``/asd-ste100``). Bundled skills must match ``[a-z0-9-]+``.
+        Providers may namespace it, e.g. ``"plugin:asd-ste100"``.
     :param description: Human-readable summary of what the skill
         does (max 1024 characters).
     :param content: The body of the SKILL.md file after the YAML
@@ -832,6 +952,10 @@ class SkillSpec:
         orchestration skills (frontmatter ``user-invocable: false``);
         such skills are excluded from the composer's ``/`` menu.
         Defaults to ``True`` (absent frontmatter field = invocable).
+    :param display_name: Human-facing label from the frontmatter
+        ``name``, e.g. ``"Simplified Technical English (ASD-STE100)"``.
+        May contain spaces. ``None`` when it equals :attr:`name` or the
+        source supplies no label (in-memory or CLI-listed skills).
     """
 
     name: str
@@ -839,6 +963,7 @@ class SkillSpec:
     content: str
     skill_dir: Path | None = None
     user_invocable: bool = True
+    display_name: str | None = None
 
 
 @dataclass
@@ -912,7 +1037,7 @@ class MCPServerConfig:
     """
 
     name: str
-    transport: Literal["http", "stdio"] = "http"
+    transport: Literal["http", "stdio", "registry"] = "http"
     # HTTP-only fields.
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict, repr=False)
@@ -989,9 +1114,9 @@ class SharePolicy(str, Enum):
     - :attr:`NONE`: sharing disabled — ``sys_session_share`` is not
       registered at all (default).
     - :attr:`NON_PUBLIC`: the agent may grant access to named users
-      (emails), but NOT to ``__public__`` — no anonymous-read exposure.
+      (emails), but NOT to ``__public__``.
     - :attr:`PUBLIC`: the agent may additionally grant ``__public__``
-      (anonymous read of the full transcript).
+      (link access subject to server authentication and its public permission ceiling).
     """
 
     NONE = "none"
@@ -1079,12 +1204,16 @@ class Phase(str, Enum):
     (``Phase("tool_call")``) and preserves the string form in
     logs / JSON serialization.
 
-    Session-level phases (fire once per turn):
+    Session-level phases:
 
     - ``REQUEST``: after a new user message arrives, before
       the LLM turn.
-    - ``RESPONSE``: after the LLM's final assistant message,
-      before persistence.
+    - ``RESPONSE``: before assistant text is persisted. The runner relay
+      evaluates each nonempty segment, including text before tool calls.
+      ``EvaluationContext.turn_final`` identifies the final segment of a
+      successful turn; response policies should skip only explicit
+      ``False`` for completion actions, preserving callers that supply
+      ``None``. Content checks should evaluate every segment.
 
     Tool phases (fire per tool invocation):
 
@@ -1231,21 +1360,14 @@ class LabelDef:
     :param initial: Seed value written at conversation start.
         ``None`` means the label is unset until a policy
         writes it for the first time, e.g. ``"0"``.
-    :param values: Ordered list of allowed values. Position
-        defines ranking when ``monotonic`` is set. ``None``
+    :param values: Ordered list of allowed values. ``None``
         means schemaless — writes are unconstrained, e.g.
         ``["0", "1"]`` or
         ``["public", "internal", "confidential"]``.
-    :param monotonic: Update constraint when ``values`` is
-        declared. ``"increasing"`` means new index must be
-        ``>=`` current; ``"decreasing"`` means ``<=``.
-        ``None`` means free transitions between declared
-        values.
     """
 
     initial: str | None = None
     values: list[str] | None = None
-    monotonic: Literal["increasing", "decreasing"] | None = None
 
 
 @dataclass(frozen=True)
@@ -1311,12 +1433,18 @@ class PolicySpec:
         ``GuardrailsSpec.ask_timeout``. Useful when some ASKs
         are cheap (yes/no) and some expensive (review a 50 KB
         document).
+    :param workspace_id: Databricks workspace id that owns a
+        DB-stored policy row (populated when the spec is built
+        from a stored policy). ``None`` for YAML / agent-spec
+        policies, which are not workspace-scoped rows. Surfaced
+        so a denial can be attributed to the owning workspace.
     """
 
     name: str
     on: list[PhaseSelector] | None
     condition: dict[str, str | list[str]] | None = None
     ask_timeout: int | None = None
+    workspace_id: int | None = None
 
 
 @dataclass
@@ -1326,11 +1454,6 @@ class FunctionPolicySpec(PolicySpec):
 
     :param function: Where the callable lives + optional
         factory kwargs.
-    :param action: Allowed actions the callable may return.
-        Returns outside this list → fail-closed DENY (or
-        substituted ALLOW when the list contains no DENY, per
-        the classifier-only carve-out in §13). ``None`` means
-        accept any action.
     :param set_labels: Whitelist of label keys the callable
         may write. Keys outside dropped silently. ``None``
         means no writes declared (any key the callable emits
@@ -1346,7 +1469,6 @@ class FunctionPolicySpec(PolicySpec):
     """
 
     function: FunctionRef | None = None
-    action: list[PolicyAction] | None = None
     set_labels: list[str] | None = None
     config: dict[str, str] | None = None
 
@@ -1397,13 +1519,19 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
         ``{"max_retries": 3, "style": "concise"}``.
     :param instructions: Agent system prompt, typically from
         ``AGENTS.md``. ``None`` if no instructions file is present.
-    :param skills: Parsed skills from ``skills/<name>/SKILL.md``.
+    :param skills: Parsed skills from ``skills/<dir>/SKILL.md``.
     :param mcp_servers: MCP server declarations from
         ``tools/mcp/<name>.yaml``.
     :param local_tools: Discovered local tool files from
         ``tools/python/`` and ``tools/typescript/``.
     :param sub_agents: Recursively parsed child agents from
-        ``agents/<name>/``.
+        ``agents/<dir>/``.
+    :param pass_history: Whether a parent session passes its current
+        history when launching this agent as a sub-agent tool.
+    :param pass_histories: Named parent histories passed when launching
+        this agent as a sub-agent tool.
+    :param max_sessions: Maximum concurrent sessions when this agent is
+        exposed as a sub-agent tool. ``None`` means unlimited.
     :param executor: Executor configuration (type, task timeout,
         max iterations). ``executor.type`` is the
         discriminator for the entire spec's validity.
@@ -1484,6 +1612,15 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
         ``sys_session_get_history`` / ``sys_session_get_info``)
         are always registered and are not affected by either
         opt-in.
+    :param tool_groups: Which framework-owned tool groups register for
+        this agent. YAML key is ``tool_groups:`` (top-level mapping of
+        group name to boolean). **Every group defaults to ``True``**, so
+        an absent block changes nothing; a spec sets a group to
+        ``false`` to drop tools it cannot use from the advertised
+        payload. See :class:`ToolGroupsConfig` for the groups.
+    :param memory_search_available: Whether the server's memory backend can
+        search, so ``memory_search`` is offered with the other memory tools.
+        Set by the runner from the bundle download, never from YAML.
     :param agent_session_sharing: Authority for the agent to share the
         session it is running in, via ``sys_session_share``. YAML key is
         ``agent_session_sharing:`` (top-level, like ``spawn:``). This
@@ -1492,7 +1629,7 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
         session through the server API or CLI. One of
         :class:`SharePolicy`: ``none`` (default — tool not registered),
         ``non-public`` (grant named users only), or ``public`` (also
-        allow ``__public__`` anonymous read). **Defaults to
+        allow ``__public__`` link access). **Defaults to
         ``SharePolicy.NONE``.**
     """
 
@@ -1531,12 +1668,34 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     mcp_servers: list[MCPServerConfig] = field(default_factory=list)
     local_tools: list[LocalToolInfo] = field(default_factory=list)
     sub_agents: list[AgentSpec] = field(default_factory=list)
+    pass_history: bool = False
+    pass_histories: list[str] | None = None
+    max_sessions: int | None = None
     executor: ExecutorSpec = field(default_factory=ExecutorSpec)
     compaction: CompactionConfig | None = None
     guardrails: GuardrailsSpec | None = None
     async_enabled: bool = True
     os_env: OSEnvSpec | None = None
+    # Operator-approved model-signing authority. Separate from sandbox
+    # egress_rules so generic network access cannot authorize credentials.
+    model_egress: list[str] | None = None
     terminals: dict[str, TerminalEnvSpec] | None = None
     timers: bool = False
     spawn: bool = False
+    tool_groups: ToolGroupsConfig = field(default_factory=ToolGroupsConfig)
+    # Not read from YAML: the runner clears it when the server's memory backend
+    # has no search, which drops ``memory_search`` from the memory tools.
+    memory_search_available: bool = True
     agent_session_sharing: SharePolicy = SharePolicy.NONE
+    source_rel_dir: str | None = field(default=None, compare=False)
+
+    @property
+    def loads_user_settings(self) -> bool:
+        """Whether a claude-sdk run loads the user's Claude settings and user-scope MCP servers.
+
+        ``skills_filter: "none"`` runs the CLI with ``setting_sources=[]``, so only
+        managed (enterprise) servers load; every other filter keeps the user source.
+
+        :returns: ``False`` only for ``skills_filter == "none"``.
+        """
+        return self.skills_filter != "none"

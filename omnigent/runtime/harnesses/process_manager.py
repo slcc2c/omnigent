@@ -28,38 +28,78 @@ import shutil
 import signal
 import socket
 import sys
-import tempfile
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
 from omnigent._platform import IS_WINDOWS
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.debug_logging import debug_event
+from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
-from omnigent.inner._subprocess_lifecycle import close_subprocess_transport
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
+from omnigent.inner.agent_env import strip_desktop_session_env
+from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from omnigent.runtime.harnesses._harness_zygote_client import (
+    HarnessZygoteClient,
+    ZygoteHarnessUnavailable,
+)
+from omnigent.runtime.harnesses.paths import (
+    HARNESS_TMP_PARENT_ENV_VAR,
+    harness_tmp_parent,
+)
+from omnigent.util.json_serialization import json_dumps_transport_safe
 
 _logger = logging.getLogger(__name__)
+_UNCONDITIONAL_RELEASE = object()
+
+
+class _HarnessHttpClient(httpx.AsyncClient):
+    """Keep retained surrogate text encodable at the harness HTTP boundary."""
+
+    def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
+        try:
+            return super().build_request(method, url, **kwargs)
+        except UnicodeEncodeError:
+            payload = kwargs.get("json")
+            if payload is None or any(
+                kwargs.get(name) is not None for name in ("content", "data", "files")
+            ):
+                raise
+            headers = httpx.Headers(kwargs.get("headers"))
+            if "Content-Type" not in self.headers:
+                headers.setdefault("Content-Type", "application/json")
+            kwargs["json"] = None
+            kwargs["content"] = json_dumps_transport_safe(payload).encode("utf-8")
+            kwargs["headers"] = headers
+            return super().build_request(method, url, **kwargs)
+
 
 # Per-AP-instance directory holding all per-conversation Unix
 # sockets (POSIX) and the AP_PID sentinel file. Each Omnigent instance gets a
 # uuid-named subdir so concurrent Omnigent processes (zero-downtime restarts,
 # multi-tenant single-machine deployments) don't step on each other.
 #
-# POSIX pins ``/tmp/omnigent`` deliberately: Unix socket paths have a tight
-# length limit, so a short, predictable parent matters (gettempdir() can be a
-# long ``/var/folders/...`` path on macOS). Windows uses TCP loopback for the
-# harness IPC (no socket-path length concern) and has no ``/tmp`` — a literal
-# ``/tmp/omnigent`` there resolves to ``\tmp\omnigent`` on the current drive —
-# so use the real temp dir.
-if IS_WINDOWS:
-    _TMP_PARENT = Path(tempfile.gettempdir()) / "omnigent"
-else:
-    _TMP_PARENT = Path("/tmp/omnigent")
-_TMP_PARENT_ENV_VAR = "OMNIGENT_HARNESS_TMP_PARENT"
+# POSIX pins ``/tmp/omnigent-<uid>`` deliberately: Unix socket paths have a
+# tight length limit, so a short, predictable parent matters (gettempdir()
+# can be a long ``/var/folders/...`` path on macOS) — and the uid suffix
+# keeps the parent per-Unix-user. A shared parent breaks multi-user hosts:
+# whichever user's runner starts first creates it ``0700`` and locks every
+# other user out, and even a ``1777`` parent leaves ``_sweep_orphans``
+# walking other users' ``0700`` instance dirs (and all sockets sharing one
+# world-writable directory). Windows uses TCP loopback for the harness IPC
+# (no socket-path length concern) and has no ``/tmp`` — a literal
+# ``/tmp/omnigent`` there resolves to ``\tmp\omnigent`` on the current
+# drive — so use the real (already per-user) temp dir.
+_TMP_PARENT_ENV_VAR = HARNESS_TMP_PARENT_ENV_VAR
 
 # S1 (security): env var carrying the per-spawn bearer token for the harness
 # control channel. The parent generates a fresh token per subprocess, ships it
@@ -70,10 +110,9 @@ _TMP_PARENT_ENV_VAR = "OMNIGENT_HARNESS_TMP_PARENT"
 # depth.
 _HARNESS_AUTH_TOKEN_ENV = "OMNIGENT_HARNESS_AUTH_TOKEN"
 
-# Sentinel file the Omnigent instance writes into its subdir on boot. The
-# orphan sweep uses it to tell whether a sibling subdir belongs to
-# a still-running Omnigent (leave alone) or a crashed one (kill its
-# children, remove the dir).
+# Sentinel each instance writes into its subdir on boot; the orphan sweep uses it
+# to tell a still-running sibling from a crashed one (kill children, remove dir).
+# Holds an owner claim; older builds wrote a bare PID.
 _AP_PID_FILE = "AP_PID"
 
 # Mode bits applied to the per-AP subdir and the per-conversation
@@ -92,12 +131,50 @@ _SOCKET_MODE = 0o600
 # Per §Deployment knobs vs spec self-containment, this is a
 # deployment-level capacity knob — operators may tune; specs MUST
 # NOT depend on a specific value.
-_DEFAULT_IDLE_TIMEOUT_S = 30 * 60  # 30 minutes
+_DEFAULT_IDLE_TIMEOUT_S = 60 * 60  # 1 hour
 
 # How often the idle reaper wakes up to check for stale entries.
 # Picking 1/30th of the timeout keeps reaping reasonably prompt
 # without hammering ``time.monotonic()`` more than necessary.
 _DEFAULT_REAPER_INTERVAL_S = 60
+
+# Env override for the harness idle-reap window, so operators can tune it
+# without code changes (mirrors the runner-level ``runner.idle_timeout_s``).
+# ``0`` disables harness reaping entirely.
+_HARNESS_IDLE_TIMEOUT_ENV = "OMNIGENT_HARNESS_IDLE_TIMEOUT_S"
+
+
+def _resolve_harness_idle_timeout_s() -> float:
+    """Resolve the harness idle-reap window in seconds.
+
+    Honors :envvar:`OMNIGENT_HARNESS_IDLE_TIMEOUT_S` (``0`` disables reaping);
+    otherwise the 1-hour default. An unparseable or negative value logs a
+    warning and falls back to the default rather than failing the runner at
+    boot — an env typo shouldn't take the runner down.
+    """
+    raw = os.environ.get(_HARNESS_IDLE_TIMEOUT_ENV)
+    if not raw:
+        return float(_DEFAULT_IDLE_TIMEOUT_S)
+    try:
+        value = float(raw)
+    except ValueError:
+        _logger.warning(
+            "%s=%r is not a number; using default %ss",
+            _HARNESS_IDLE_TIMEOUT_ENV,
+            raw,
+            _DEFAULT_IDLE_TIMEOUT_S,
+        )
+        return float(_DEFAULT_IDLE_TIMEOUT_S)
+    if value < 0:
+        _logger.warning(
+            "%s=%r is negative; using default %ss",
+            _HARNESS_IDLE_TIMEOUT_ENV,
+            raw,
+            _DEFAULT_IDLE_TIMEOUT_S,
+        )
+        return float(_DEFAULT_IDLE_TIMEOUT_S)
+    return value
+
 
 # Grace period between SIGTERM and SIGKILL when releasing a
 # subprocess. Long enough for a well-behaved harness to flush
@@ -140,6 +217,10 @@ _SPAWN_POLL_INTERVAL_S = 0.05
 _ORPHAN_SIGTERM_GRACE_S = 3.0
 
 
+class NoLiveHarnessError(RuntimeError):
+    """Raised when ``get_client`` is called with ``harness="any"`` and no subprocess is live."""
+
+
 def _default_tmp_parent() -> Path:
     """
     Resolve the deployment-level parent for harness Unix sockets.
@@ -148,15 +229,14 @@ def _default_tmp_parent() -> Path:
     the host's real ``/tmp`` is unavailable or unsuitable. Relative
     values are intentionally preserved: Unix socket paths have tight
     length limits, and a short path such as ``.tmp/oa`` is useful
-    for local worktrees whose absolute path is long.
+    for local worktrees whose absolute path is long. Prefer storage
+    cleared at boot: the orphan sweep never reclaims a dir whose
+    owner ran under an earlier boot.
 
-    :returns: Configured parent path, or the default
-        ``/tmp/omnigent``.
+    :returns: Configured parent path, or the per-uid default
+        ``/tmp/omnigent-<uid>`` on POSIX.
     """
-    configured = os.environ.get(_TMP_PARENT_ENV_VAR)
-    if configured:
-        return Path(configured).expanduser()
-    return _TMP_PARENT
+    return harness_tmp_parent()
 
 
 def _socket_path(instance_dir: Path, conversation_id: str) -> Path:
@@ -196,6 +276,15 @@ def _resolve_module_path(harness: str) -> str:
     module_path = _HARNESS_MODULES.get(harness)
     if module_path is not None:
         return module_path
+    # Generic-ACP ids (``acp:<slug>``) all resolve to the base ``acp`` module;
+    # the slug selecting the concrete agent is read from the spec at spawn.
+    if harness.startswith("acp:"):
+        acp_module = _HARNESS_MODULES.get("acp")
+        if acp_module is not None:
+            return acp_module
+    package = missing_install_packages().get(harness)
+    if package:
+        raise RuntimeError(f"unknown harness {harness!r}; install `{package}` to add this harness")
     if _HARNESS_MODULES:
         registered = sorted(_HARNESS_MODULES)
         raise RuntimeError(f"unknown harness {harness!r}; registered names: {registered}")
@@ -343,7 +432,10 @@ class _HarnessEndpoint:
         """The ``_runner`` CLI flags selecting this transport."""
         if self.socket_path is not None:
             return ["--socket", str(self.socket_path)]
-        return ["--bind", f"{self.host}:{self.port}"]
+        from omnigent.util.server_url import format_host_port
+
+        assert self.host is not None and self.port is not None
+        return ["--bind", format_host_port(self.host, self.port)]
 
     def make_transport(self) -> httpx.AsyncBaseTransport:
         """An httpx transport routed at this endpoint."""
@@ -356,7 +448,10 @@ class _HarnessEndpoint:
         """The httpx base URL. Under UDS the host is cosmetic; under TCP it routes."""
         if self.socket_path is not None:
             return "http://harness.local"
-        return f"http://{self.host}:{self.port}"
+        from omnigent.util.server_url import format_host_port
+
+        assert self.host is not None and self.port is not None
+        return f"http://{format_host_port(self.host, self.port)}"
 
     async def can_connect(self) -> bool:
         """Whether the runner is accepting connections at this endpoint yet."""
@@ -392,27 +487,34 @@ class _SubprocessEntry:
     :param last_used_at: Monotonic timestamp of the most recent
         ``get_client`` call for this conversation. Used by the
         idle reaper to detect abandoned entries.
-    :param model: The ``HARNESS_<H>_MODEL`` value this subprocess
+        :param model: The ``HARNESS_<H>_MODEL`` value this subprocess
         was spawned with (or ``None`` when the spawn env set no
-        model). The model is fixed at spawn time (it's a process
-        env var), so :meth:`HarnessProcessManager.get_client`
-        re-spawns when a later turn requests a different model —
-        e.g. after the user runs ``/model``.
+        model). Most harnesses fix the model at spawn, so
+        :meth:`HarnessProcessManager.get_client` re-spawns on a
+        later model change. Harnesses in
+        :data:`_LIVE_MODEL_CONFIG_HARNESSES` and explicitly curated ACP agents
+        apply it in-process.
+    :param acp_config: ACP startup options, excluding the live model selection.
+    :param os_env_config: Serialized OS policy installed when this worker started.
     """
 
     def __init__(
         self,
-        process: asyncio.subprocess.Process,
+        process: asyncio.subprocess.Process | Any,
         client: httpx.AsyncClient,
         endpoint: _HarnessEndpoint,
         harness: str,
         model: str | None = None,
+        acp_config: dict[str, str] | None = None,
+        os_env_config: str | None = None,
     ) -> None:
         self.process = process
         self.client = client
         self.endpoint = endpoint
         self.harness = harness
         self.model = model
+        self.acp_config = acp_config or {}
+        self.os_env_config = os_env_config
         self.last_used_at: float = 0.0
 
 
@@ -432,13 +534,36 @@ def _model_env_key(harness: str) -> str:
     return f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
 
 
+_LIVE_MODEL_CONFIG_HARNESSES = frozenset({"qwen"})
+
+
+def _acp_startup_config(env: dict[str, str] | None) -> dict[str, str]:
+    """Keep ACP command, policy, and defaults stable while switching models live."""
+    return {
+        key: value
+        for key, value in (env or {}).items()
+        if key.startswith("HARNESS_ACP_") and key != "HARNESS_ACP_MODEL"
+    }
+
+
+def _os_env_key(harness: str) -> str:
+    """Return the worker policy variable, including the shared ACP adapter prefix."""
+    harness = canonicalize_harness(harness) or harness
+    prefix = (
+        "ACP"
+        if harness in ACP_CLI_HARNESSES or harness.startswith("acp:")
+        else harness.upper().replace("-", "_")
+    )
+    return f"HARNESS_{prefix}_OS_ENV"
+
+
 def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
     """
     Build the environment for a spawned harness subprocess.
 
     Inherits the runner's ``os.environ`` (PATH / HOME / PYTHONPATH /
-    provider creds), layers the caller's per-spawn overrides on top, then
-    strips the runner-auth secrets: the harness runs the agent's
+    provider creds) without ambient desktop-session variables, then layers
+    explicit per-spawn grants on top and strips runner-auth secrets: the harness runs the agent's
     (potentially untrusted) payload and must never see the tunnel binding
     token. Always returns an explicit dict — ``env=None`` to
     ``create_subprocess_exec`` would inherit the full env and re-leak the
@@ -447,9 +572,11 @@ def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
     :param env: Per-spawn overrides merged over ``os.environ`` (caller
         keys win), e.g. ``{"HARNESS_CLAUDE_SDK_MODEL": "claude-opus-4-6"}``.
         ``None`` means no overrides.
-    :returns: The harness subprocess environment, runner-auth secrets removed.
+    :returns: The harness environment with explicit desktop grants and no runner-auth secrets.
     """
-    merged = {**os.environ, **env} if env else dict(os.environ)
+    merged = strip_desktop_session_env(os.environ)
+    if env:
+        merged.update(env)
     return strip_runner_auth_secrets(merged)
 
 
@@ -469,7 +596,7 @@ class HarnessProcessManager:
 
     :param idle_timeout_s: Seconds of inactivity after which a
         subprocess gets reaped. Deployment-level capacity knob;
-        defaults to 30 minutes. Specs MUST NOT depend on a
+        defaults to 1 hour. Specs MUST NOT depend on a
         specific value.
     :param reaper_interval_s: Seconds between idle-reaper passes.
         Defaults to 60.
@@ -484,37 +611,82 @@ class HarnessProcessManager:
     def __init__(
         self,
         *,
-        idle_timeout_s: float = _DEFAULT_IDLE_TIMEOUT_S,
+        idle_timeout_s: float | None = None,
         reaper_interval_s: float = _DEFAULT_REAPER_INTERVAL_S,
         tmp_parent: Path | None = None,
     ) -> None:
-        self._idle_timeout_s = idle_timeout_s
+        # ``None`` (the default at both construction sites) resolves from the
+        # OMNIGENT_HARNESS_IDLE_TIMEOUT_S env var, else the 1-hour default.
+        self._idle_timeout_s = (
+            idle_timeout_s if idle_timeout_s is not None else _resolve_harness_idle_timeout_s()
+        )
         self._reaper_interval_s = reaper_interval_s
         self._tmp_parent = tmp_parent if tmp_parent is not None else _default_tmp_parent()
         # Pre-allocate the instance dir path so it stays stable
         # across re-entrant ``start()`` calls (idempotent boot).
         self._instance_dir = self._tmp_parent / f"ap-{uuid.uuid4().hex}"
+        # Monotonic clock at ``start()``; the harness_started event reports each
+        # spawn's readiness latency relative to it (harness boot vs manager boot).
+        self._started_at: float | None = None
         self._entries: dict[str, _SubprocessEntry] = {}
-        # Per-conversation in-flight harness response_id, populated
-        # by callers when the harness emits ``response.created``
-        # and cleared on ``response.completed``/``response.failed``
-        # /``response.cancelled``. :meth:`forward_cancel` reads it to translate
-        # an AP-side cancel into the harness's own response_id —
-        # AP's ``task_id`` and the harness's ``resp_<uuid>`` are
-        # different identifiers; the harness scaffold's ``/cancel``
-        # route keys ``_in_flight`` by the harness id only.
+        # Per-conversation in-flight harness response_id. The runner's
+        # ``proxy_stream`` populates it via :meth:`mark_in_flight` when
+        # the harness emits ``response.created`` and clears it via
+        # :meth:`clear_in_flight` at stream end (``_on_proxy_stream_end``,
+        # reached on every terminal path). Two readers depend on it:
+        # :meth:`forward_cancel` translates an AP-side cancel into the
+        # harness's own response_id (AP's ``task_id`` and the harness's
+        # ``resp_<uuid>`` are different identifiers; the harness scaffold's
+        # ``/cancel`` route keys ``_in_flight`` by the harness id only),
+        # and the idle reaper skips any conversation present here so an
+        # actively-streaming turn is never reaped mid-flight.
         self._in_flight_response_ids: dict[str, str] = {}
         # Per-conversation spawn lock — see §Process management:
         # Spawn lock. The lock guards the lazy-init window in
         # ``get_client``; uncontested after the first spawn for a
         # given conv_id.
         self._spawn_locks: dict[str, asyncio.Lock] = {}
+        # Per-conversation release generation. ``get_client`` samples this
+        # before waiting on the spawn lock; ``release`` bumps it under that
+        # lock. Waiters queued behind a release see a mismatch and fail
+        # instead of respawning after teardown, while a fresh ``get_client``
+        # started after release samples the new generation and may respawn.
+        self._release_generations: dict[str, int] = {}
         # Top-level lock for ``_entries`` / ``_spawn_locks`` dict
         # mutations themselves (the entries within are guarded by
         # their per-conv locks).
         self._registry_lock = asyncio.Lock()
         self._reaper_task: asyncio.Task[None] | None = None
         self._started = False
+        # Set at the start of ``shutdown`` so an in-flight cold spawn
+        # cannot register a live process after teardown begins.
+        self._shutting_down = False
+        # Harness fork channel to the runner zygote, present only when this
+        # runner was itself zygote-forked (the inherited fd is in the env).
+        # When set, harness subprocesses are forked from the zygote — sharing
+        # its import graph copy-on-write — instead of exec'd fresh; disabled on
+        # first failure so we fall back to a direct exec for the process's life.
+        self._harness_zygote = HarnessZygoteClient.from_env()
+        self._harness_zygote_disabled = False
+        # Hook called when a mid-response entry is respawned (model/harness switch).
+        # Only fires when the replaced process had an in-flight response; invoked
+        # outside the spawn lock so the callback can re-enter get_client without deadlock.
+        self._on_harness_respawn: Callable[[str, str, str], Awaitable[None]] | None = None
+
+    def set_respawn_hook(self, hook: Callable[[str, str, str], Awaitable[None]] | None) -> None:
+        """Register the runner-side respawn→resync hook.
+
+        Called once by ``create_runner_app`` to wire
+        ``_resync_turn_state``. The hook fires from :meth:`get_client`
+        whenever an existing entry that HAD AN IN-FLIGHT RESPONSE is
+        respawned for a model or harness switch — see
+        :attr:`_on_harness_respawn`.
+
+        :param hook: Async ``(conversation_id, reason, replaced_response_id)
+            -> None`` callback, or ``None`` to clear (the default when no
+            runner is wired).
+        """
+        self._on_harness_respawn = hook
 
     @property
     def instance_dir(self) -> Path:
@@ -542,34 +714,33 @@ class HarnessProcessManager:
         """
         return _socket_path(self._instance_dir, conversation_id)
 
-    async def start(self) -> None:
+    async def start(self, *, sweep_orphans: bool = True) -> None:
         """
-        Initialize the per-instance dir, run the orphan sweep, and
-        start the idle-reaper background task.
+        Initialize the per-instance dir and start the idle reaper.
 
         Safe to call more than once; the second call is a no-op.
         Idempotent so AP's lifespan handler doesn't have to track
         whether boot already ran.
+
+        :param sweep_orphans: Whether this process owns machine-global stale
+            harness cleanup. Host-spawned runners disable it because the host
+            performs the sweep outside session startup.
         """
         if self._started:
             return
+        self._shutting_down = False
         self._tmp_parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
-        # Sweep BEFORE creating our own dir, so a crashed prior
-        # instance whose dir uuid happens to collide with ours
-        # (vanishingly unlikely but possible) gets cleaned first.
-        await self._sweep_orphans()
-        self._instance_dir.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
-        # Write the AP_PID sentinel so other instances' sweeps can
-        # tell our dir is live. Strict ``"x"`` because the dir is
-        # exclusively ours; a pre-existing sentinel would mean the
-        # uuid collided with a still-running instance — fail loud.
-        sentinel = self._instance_dir / _AP_PID_FILE
-        sentinel.write_text(str(os.getpid()), encoding="utf-8")
+        if sweep_orphans:
+            # Sweep BEFORE creating our own dir, so a crashed prior instance
+            # whose dir uuid happens to collide with ours gets cleaned first.
+            await sweep_orphaned_harness_processes(tmp_parent=self._tmp_parent)
+        self._ensure_instance_dir()
         self._reaper_task = asyncio.create_task(
             self._idle_reaper_loop(),
             name="harness-process-manager-idle-reaper",
         )
         self._started = True
+        self._started_at = time.monotonic()
         _logger.info(
             "HarnessProcessManager started; instance_dir=%s",
             self._instance_dir,
@@ -588,13 +759,14 @@ class HarnessProcessManager:
         runner subprocess of the right harness type, waits for the
         Unix socket to appear, and constructs an
         :class:`httpx.AsyncClient` over it. Subsequent calls
-        return the cached client (``env`` is ignored on cache
-        hits — config is fixed at first-spawn time).
+        return the cached client. Model changes restart harnesses without live
+        switching support; changes to OS policies or ACP startup options also restart them.
 
         Crash detection: if the previously-spawned subprocess has
-        exited (``returncode is not None``), the entry is dropped
-        and a fresh subprocess is spawned with the ``env``
-        provided on the call that triggered the respawn.
+        exited (``returncode is not None``), or its Unix socket has
+        disappeared, the entry is dropped and a fresh subprocess is
+        spawned with the ``env`` provided on the call that triggered
+        the respawn.
         Per-conversation lock ensures concurrent callers during
         the lazy-init window don't race two subprocesses onto the
         same socket — see §Process management: Spawn lock for the
@@ -611,7 +783,9 @@ class HarnessProcessManager:
             "HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE": "<your-profile>"}``.
             Caller-supplied keys win on conflicts. ``None`` inherits
             ``os.environ`` minus the runner-auth secrets stripped by
-            ``_build_harness_spawn_env``. Used by AP's
+            ``_build_harness_spawn_env``. For a retained worker, ``None``
+            preserves its OS policy; an explicit mapping (including ``{}``)
+            compares the merged policy and replaces the worker if changed. Used by AP's
             workflow dispatch to thread per-spec executor config
             into the subprocess without polluting AP's own
             ``os.environ`` (which would race across concurrent
@@ -620,15 +794,101 @@ class HarnessProcessManager:
             :class:`httpx.AsyncClient` bound to the
             per-conversation Unix socket.
         :raises RuntimeError: If ``start()`` was not called first
-            (process manager not initialized) or the spawn fails
-            to produce a usable socket within the readiness
+            (process manager not initialized), the manager is shutting
+            down, a ``release`` invalidated this waiter, or the spawn
+            fails to produce a usable socket within the readiness
             timeout.
         """
         if not self._started:
             raise RuntimeError("HarnessProcessManager.get_client called before start()")
+        # Sample before waiting so a ``release`` that runs while we are
+        # queued (behind the holder or behind that release) invalidates
+        # this call. A later ``get_client`` after release samples the
+        # bumped generation and is allowed to respawn.
+        async with self._registry_lock:
+            start_generation = self._release_generations.get(conversation_id, 0)
+        # Non-None only for a deliberate replacement of an in-flight entry
+        # (not crash respawns — those are already covered by the orphan watchdog).
+        respawn_reason: str | None = None
+        # The replaced entry's in-flight response id, captured at the respawn
+        # decision (before ``_close_entry``). ``None`` means the replaced process
+        # was NOT mid-response — a between-turns switch that strands no turn, so
+        # the hook must not fire. Carried into the hook so the runner can
+        # identity-match the turn it is about to cancel.
+        replaced_response_id: str | None = None
+
+        async def notify_replaced_turn() -> None:
+            # Notify only the displaced response after releasing the spawn lock;
+            # recovery may re-enter get_client to deliver its interrupt.
+            if (
+                respawn_reason is not None
+                and replaced_response_id is not None
+                and self._on_harness_respawn is not None
+            ):
+                # Recovery failures must preserve the original startup result
+                # and allow handing off a healthy replacement.
+                try:
+                    await self._on_harness_respawn(
+                        conversation_id, respawn_reason, replaced_response_id
+                    )
+                except Exception:  # best-effort recovery signal — never fail handoff
+                    _logger.error(
+                        "respawn resync hook failed for conversation %s (reason %s); "
+                        "harness acquisition proceeds, orphan backstop remains",
+                        conversation_id,
+                        respawn_reason,
+                        exc_info=True,
+                    )
+
         spawn_lock = await self._get_spawn_lock(conversation_id)
-        async with spawn_lock:
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(notify_replaced_turn)
+            await cleanup.enter_async_context(spawn_lock)
+            # ``release`` / ``shutdown`` take this same lock, so a teardown
+            # that started while we were waiting cannot race the spawn below.
+            if self._shutting_down:
+                raise RuntimeError("HarnessProcessManager.get_client called during shutdown")
+            async with self._registry_lock:
+                current_generation = self._release_generations.get(conversation_id, 0)
+            if current_generation != start_generation:
+                raise RuntimeError(
+                    f"harness for conversation {conversation_id!r} was released "
+                    "while get_client waited"
+                )
             entry = self._entries.get(conversation_id)
+            # "any" control callers may hold an established connection past the
+            # unlink; don't kill the turn they're interrupting. Concrete-harness
+            # (new-turn) callers reconnect via the pathname and own recovery.
+            if (
+                not IS_WINDOWS
+                and entry is not None
+                and harness != "any"
+                and entry.process.returncode is None
+                and entry.endpoint is not None
+                and entry.endpoint.socket_path is not None
+                and entry.endpoint.socket_path.parent == self._instance_dir
+                and not entry.endpoint.socket_path.exists()
+            ):
+                replaced_response_id = self._in_flight_response_ids.get(conversation_id)
+                _logger.warning(
+                    "harness %s for conversation %s lost its socket; respawning",
+                    entry.harness,
+                    conversation_id,
+                    extra={
+                        "session_id": conversation_id,
+                        "event_name": "harness_socket_missing",
+                        "attributes": {
+                            "harness": entry.harness,
+                            "pid": entry.process.pid,
+                            "socket_path": str(entry.endpoint.socket_path),
+                            "tracked_response_id": replaced_response_id,
+                        },
+                    },
+                )
+                await self._close_entry(entry)
+                self._in_flight_response_ids.pop(conversation_id, None)
+                entry = None
+                respawn_reason = "harness_respawn_socket_missing"
             if entry is not None and entry.process.returncode is not None:
                 # Prior subprocess died; drop the stale entry and
                 # respawn below. The dead client is closed on
@@ -639,15 +899,29 @@ class HarnessProcessManager:
                     entry.harness,
                     conversation_id,
                     entry.process.returncode,
+                    extra={
+                        "session_id": conversation_id,
+                        "event_name": "harness_exit_detected",
+                        "attributes": {
+                            "harness": entry.harness,
+                            "pid": entry.process.pid,
+                            "returncode": entry.process.returncode,
+                            "tracked_response_id": self._in_flight_response_ids.get(
+                                conversation_id
+                            ),
+                        },
+                    },
                 )
                 await self._close_entry(entry)
+                # The retired process cannot emit its terminal stream edge.
+                self._in_flight_response_ids.pop(conversation_id, None)
                 entry = None
+            policy_key = _os_env_key(harness)
             if entry is not None and harness != "any" and entry.harness != harness:
                 # The harness is fixed at spawn time (it selects which runner
                 # module the subprocess loads), but the socket is keyed by
-                # conversation only — so after an in-place agent switch
-                # (``POST /v1/sessions/{id}/switch-agent``) a later turn
-                # resolves a DIFFERENT harness and must respawn, otherwise the
+                # conversation only, so if the session's agent binding changes,
+                # a later turn resolves a DIFFERENT harness and must respawn, otherwise the
                 # cached subprocess keeps serving the old harness. Mirrors the
                 # model-change respawn below.
                 #
@@ -663,15 +937,36 @@ class HarnessProcessManager:
                     entry.harness,
                     harness,
                 )
-                await self._close_entry(entry)
-                entry = None
-            if entry is not None:
-                # The model is baked into the subprocess env at spawn time;
-                # a later turn requesting a different model (e.g. after the
-                # user runs ``/model``) must respawn, otherwise the cached
-                # process keeps serving the old model. Only respawn when a
-                # concrete different model is requested — a turn that sets no
-                # model env (``None``) keeps the running process.
+                respawn_reason = "harness_respawn_agent_switch"
+            elif (
+                entry is not None
+                and harness != "any"
+                and env is not None
+                and entry.os_env_config != env.get(policy_key, os.environ.get(policy_key))
+            ):
+                _logger.info(
+                    "OS environment policy changed for conversation %s; respawning",
+                    conversation_id,
+                )
+                respawn_reason = "harness_respawn_policy_change"
+            elif (
+                entry is not None
+                and harness == "acp"
+                and env is not None
+                and entry.acp_config != _acp_startup_config(env)
+            ):
+                _logger.info(
+                    "ACP startup config changed for conversation %s; respawning",
+                    conversation_id,
+                )
+                respawn_reason = "harness_respawn_agent_switch"
+            elif entry is not None and not (
+                harness in _LIVE_MODEL_CONFIG_HARNESSES
+                or (harness == "acp" and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
+            ):
+                # Most harnesses bake the model into the subprocess env. A
+                # later model change respawns them; curated ACP and harnesses
+                # in the live-config set instead apply it in-session.
                 requested_model = (env or {}).get(_model_env_key(harness))
                 if requested_model is not None and requested_model != entry.model:
                     _logger.info(
@@ -681,10 +976,30 @@ class HarnessProcessManager:
                         entry.model,
                         requested_model,
                     )
-                    await self._close_entry(entry)
-                    entry = None
+                    respawn_reason = "harness_respawn_model_switch"
+            if entry is not None and respawn_reason is not None:
+                replaced_response_id = self._in_flight_response_ids.get(conversation_id)
+                self._entries.pop(conversation_id, None)
+                self._in_flight_response_ids.pop(conversation_id, None)
+                await self._close_entry(entry)
+                entry = None
             if entry is None:
+                if harness == "any":
+                    raise NoLiveHarnessError(
+                        f"no live harness subprocess for conversation {conversation_id!r}"
+                    )
                 entry = await self._spawn_entry(conversation_id, harness, env)
+                # Shutdown may have begun while we awaited readiness; discard
+                # rather than registering a process that ``shutdown``'s entry
+                # walk would miss. Release bumps generation only while holding
+                # this spawn lock, so a concurrent release cannot invalidate
+                # mid-spawn — it runs after we drop the lock.
+                if self._shutting_down:
+                    await self._close_entry(entry)
+                    raise RuntimeError(
+                        "HarnessProcessManager shut down during spawn for "
+                        f"conversation {conversation_id!r}"
+                    )
                 self._entries[conversation_id] = entry
             # Use ``time.monotonic()`` directly rather than
             # ``asyncio.get_running_loop().time()`` so the value is
@@ -723,10 +1038,11 @@ class HarnessProcessManager:
         REPL.
 
         The harness-side ``response_id`` is looked up from
-        ``_in_flight_response_ids``, which callers populate on
-        ``response.created`` (currently no writers wired up — the
-        mapping is always empty in production, so this method is a
-        no-op until in-flight tracking is restored).
+        ``_in_flight_response_ids``, which the runner's ``proxy_stream``
+        populates on ``response.created`` (via :meth:`mark_in_flight`)
+        and clears at stream end (via :meth:`clear_in_flight`). If no
+        turn is currently live the mapping has no entry and this method
+        is a silent no-op.
 
         Best-effort: a missing harness (no entry registered for
         this conversation) OR a missing in-flight mapping (no turn
@@ -763,7 +1079,7 @@ class HarnessProcessManager:
                 entry.client.post(cancel_url, json={"type": "interrupt"}),
                 timeout=timeout_s,
             )
-        except (httpx.HTTPError, asyncio.TimeoutError):
+        except (TimeoutError, httpx.HTTPError):
             _logger.exception(
                 "harness cancel forward failed: conversation_id=%s harness_response_id=%s",
                 conversation_id,
@@ -791,6 +1107,18 @@ class HarnessProcessManager:
         """
         return conversation_id in self._entries
 
+    def registered_client(self, conversation_id: str) -> httpx.AsyncClient | None:
+        """Snapshot the registered client without spawning or refreshing its lease.
+
+        Pass the result as ``release(expected_client=...)`` to retire only
+        this registration, even if another process replaces it while waiting.
+
+        :param conversation_id: Session whose current registration is needed.
+        :returns: The registered client, or ``None`` when no process is registered.
+        """
+        entry = self._entries.get(conversation_id)
+        return entry.client if entry is not None else None
+
     def has_active_turn(self, conversation_id: str) -> bool:
         """
         Check whether the given conversation has an in-flight
@@ -803,12 +1131,76 @@ class HarnessProcessManager:
         """
         return conversation_id in self._in_flight_response_ids
 
-    async def release(self, conversation_id: str) -> None:
+    def note_activity(self, conversation_id: str) -> None:
+        """Refresh the idle lease for an existing harness subprocess.
+
+        Native terminal turns do not pass through ``proxy_stream``, so their
+        terminal activity calls this method instead. No-op when the
+        conversation has no registered subprocess.
+
+        :param conversation_id: AP-allocated conversation id,
+            e.g. ``"conv_abc123"``.
+        """
+        entry = self._entries.get(conversation_id)
+        if entry is not None:
+            entry.last_used_at = time.monotonic()
+
+    def mark_in_flight(self, conversation_id: str, response_id: str) -> None:
+        """
+        Record that *conversation_id* has a live harness turn.
+
+        Called by the runner's ``proxy_stream`` on ``response.created``.
+        Registering the response id keeps the idle reaper from killing
+        an actively-streaming turn (the reaper skips any conversation
+        present in ``_in_flight_response_ids``) and lets
+        :meth:`forward_cancel` translate an AP-side cancel into the
+        harness's own response id. Always paired with a later
+        :meth:`clear_in_flight`.
+
+        :param conversation_id: AP-allocated conversation id,
+            e.g. ``"conv_abc123"``.
+        :param response_id: The harness-side ``resp_<uuid>`` from the
+            ``response.created`` event.
+        """
+        self._in_flight_response_ids[conversation_id] = response_id
+
+    def clear_in_flight(self, conversation_id: str) -> None:
+        """
+        Clear the live-turn marker for *conversation_id*.
+
+        Called by the runner from ``_on_proxy_stream_end``, which is
+        reached on every terminal path (success, error, status-fail,
+        interrupt) — so a dropped or late terminal SSE event cannot
+        leave an entry permanently marked in-flight and therefore never
+        reaped. No-op if no marker is set.
+
+        :param conversation_id: AP-allocated conversation id,
+            e.g. ``"conv_abc123"``.
+        """
+        self._in_flight_response_ids.pop(conversation_id, None)
+
+    async def release(
+        self,
+        conversation_id: str,
+        *,
+        only_if_idle_cutoff: float | None = None,
+        expected_client: object = _UNCONDITIONAL_RELEASE,
+        can_release: Callable[[], bool] | None = None,
+    ) -> None:
         """
         Terminate and unregister the subprocess for a conversation.
 
         Called when the conversation reaches a terminal state. No-op
         if no subprocess is registered for the id.
+
+        ``only_if_idle_cutoff`` (the idle reaper's pass cutoff) makes the
+        release conditional: the entry is torn down only if it is still
+        idle — untouched since the cutoff and with no turn in flight.
+        The check happens under the registry lock, atomically with the
+        unregister, so a turn that starts while an earlier entry in the
+        same reaper pass tears down can never be killed mid-flight
+        (mirrors ``pane_reaper``'s busy re-check immediately before
+        teardown).
 
         Note: ``_spawn_locks[conversation_id]`` is intentionally NOT
         removed here. If we removed it, a concurrent caller already
@@ -822,16 +1214,58 @@ class HarnessProcessManager:
         that bound becomes a real problem, switch to a TTL-based
         lock cache.
 
+        Acquires the per-conversation spawn lock before touching
+        ``_entries`` so a ``release`` that arrives while ``get_client``
+        is still awaiting readiness cannot return early (no entry yet)
+        and then lose to a late registration. Bumps the per-conversation
+        release generation under that lock so waiters queued behind this
+        release fail instead of respawning after teardown; a fresh
+        ``get_client`` started after release samples the new generation
+        and may respawn. Lock order is spawn lock then ``_registry_lock``
+        — never the reverse while holding both — so this cannot deadlock
+        with ``_get_spawn_lock`` (registry only, briefly, before the
+        spawn lock is acquired).
+
         :param conversation_id: AP-allocated conversation id.
+        :param expected_client: When supplied, release only the registration
+            captured by :meth:`registered_client`, checked under the spawn lock.
+        :param can_release: Optional synchronous, side-effect-free ownership
+            check, evaluated under the spawn lock immediately before unregistering.
         """
-        async with self._registry_lock:
-            entry = self._entries.pop(conversation_id, None)
-            # NOTE: ``_spawn_locks[conversation_id]`` intentionally
-            # NOT popped — see this method's docstring for the
-            # per-conv lock-identity invariant rationale.
-        if entry is None:
-            return
-        await self._close_entry(entry)
+        spawn_lock = await self._get_spawn_lock(conversation_id)
+        async with spawn_lock:
+            async with self._registry_lock:
+                if can_release is not None and not can_release():
+                    return
+                if (
+                    expected_client is not _UNCONDITIONAL_RELEASE
+                    and self.registered_client(conversation_id) is not expected_client
+                ):
+                    return
+                if only_if_idle_cutoff is not None:
+                    current = self._entries.get(conversation_id)
+                    if (
+                        current is None
+                        or current.last_used_at > only_if_idle_cutoff
+                        or conversation_id in self._in_flight_response_ids
+                    ):
+                        _logger.info(
+                            "skipping idle reap for conversation %s: entry became "
+                            "active or was already released during the pass",
+                            conversation_id,
+                        )
+                        return
+                self._release_generations[conversation_id] = (
+                    self._release_generations.get(conversation_id, 0) + 1
+                )
+                entry = self._entries.pop(conversation_id, None)
+                self._in_flight_response_ids.pop(conversation_id, None)
+                # NOTE: ``_spawn_locks[conversation_id]`` intentionally
+                # NOT popped — see this method's docstring for the
+                # per-conv lock-identity invariant rationale.
+            if entry is None:
+                return
+            await self._close_entry(entry)
 
     async def shutdown(self) -> None:
         """
@@ -845,13 +1279,23 @@ class HarnessProcessManager:
         """
         if not self._started:
             return
+        # Flip before cancelling the reaper / releasing so an in-flight
+        # ``get_client`` that is past its spawn-lock wait still discards
+        # rather than registering after we finish draining.
+        self._shutting_down = True
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reaper_task
             self._reaper_task = None
-        # Snapshot then iterate — release mutates ``_entries``.
-        for conv_id in list(self._entries):
+        # Include spawn-lock keys so a cold spawn that has not yet
+        # registered in ``_entries`` is still linearized with ``release``
+        # (``release`` waits on the spawn lock, then tears down whatever
+        # got registered). Snapshot under the registry lock; ``release``
+        # mutates ``_entries``.
+        async with self._registry_lock:
+            conv_ids = list(set(self._entries) | set(self._spawn_locks))
+        for conv_id in conv_ids:
             await self.release(conv_id)
         # Best-effort cleanup of our instance dir. If a subprocess
         # we couldn't kill is still holding a socket file, the
@@ -873,6 +1317,13 @@ class HarnessProcessManager:
                 lock = asyncio.Lock()
                 self._spawn_locks[conversation_id] = lock
             return lock
+
+    def _ensure_instance_dir(self) -> None:
+        # Temporary-file cleanup may remove either directory after start().
+        # Recreated state needs the same private modes and live-owner claim.
+        self._tmp_parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+        self._instance_dir.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+        write_owner_claim(self._instance_dir, filename=_AP_PID_FILE)
 
     async def _spawn_entry(
         self,
@@ -900,6 +1351,15 @@ class HarnessProcessManager:
             ``_SPAWN_READY_TIMEOUT_S``.
         """
         module_path = _resolve_module_path(harness)
+        preparation = asyncio.create_task(asyncio.to_thread(self._ensure_instance_dir))
+        try:
+            await asyncio.shield(preparation)
+        except asyncio.CancelledError:
+            # Keep the spawn lock until disk writes finish so shutdown cannot
+            # remove the directory while the worker is still recreating it.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await await_cleanup_task(preparation)
+            raise
         endpoint = _HarnessEndpoint.create(self._instance_dir, conversation_id)
         # Defensive: a stale socket file from a previous spawn
         # (released but not cleaned up because of an OS quirk)
@@ -936,10 +1396,7 @@ class HarnessProcessManager:
         # ``--parent-pid`` enables the runner's parent-death
         # watchdog thread so orphaned runners self-terminate
         # when the spawning process exits.
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "omnigent.runtime.harnesses._runner",
+        runner_argv = [
             "--harness",
             harness,
             "--module",
@@ -949,44 +1406,129 @@ class HarnessProcessManager:
             conversation_id,
             "--parent-pid",
             str(parent_pid),
+        ]
+        spawn_started_at = time.monotonic()
+        process = await self._spawn_harness_process(runner_argv, effective_env)
+        try:
+            await _wait_for_bind(process, endpoint, harness, conversation_id)
+            # The harness process has bound its socket and is ready to serve —
+            # the observable "harness started" edge. Report the spawn->ready
+            # latency; on a cold runner the first spawn's manager-relative
+            # latency is the runner_start -> harness_started interval.
+            _now = time.monotonic()
+            _logger.info(
+                "harness started for conversation %s (harness=%s)",
+                conversation_id,
+                harness,
+                extra=debug_event(
+                    "harness_started",
+                    session_id=conversation_id,
+                    harness=harness,
+                    pid=process.pid,
+                    spawn_ms=int((_now - spawn_started_at) * 1000),
+                    since_manager_start_ms=(
+                        int((_now - self._started_at) * 1000)
+                        if self._started_at is not None
+                        else None
+                    ),
+                ),
+            )
+
+            # ``base_url`` is required for relative-URL routing; the
+            # actual host portion is irrelevant under uds transport,
+            # but httpx insists on a syntactically-valid URL. The
+            # default httpx read-timeout (5s) is too short for SSE
+            # streams that may pause for tens of seconds during
+            # tool dispatch round-trips (action_required → AP
+            # call_tool → PATCH → resume); use a generous fixed
+            # timeout that still surfaces a genuinely-stuck harness.
+            client = _HarnessHttpClient(
+                transport=endpoint.make_transport(),
+                base_url=endpoint.base_url,
+                # S1 (security): present the per-spawn bearer token (Windows only)
+                # so the harness scaffold accepts this client and rejects any
+                # unauthenticated local peer on the loopback-TCP channel. Empty on
+                # POSIX, where the uid-isolated UDS is the access boundary.
+                headers=({"Authorization": f"Bearer {auth_token}"} if auth_token else {}),
+                # See the comment above the constant for rationale.
+                # Connect/write/pool keep the 5s default so a vanished
+                # harness still surfaces quickly; read=None defers
+                # liveness to the heartbeat path.
+                timeout=httpx.Timeout(5.0, read=None),
+            )
+            return _SubprocessEntry(
+                process=process,
+                client=client,
+                endpoint=endpoint,
+                harness=harness,
+                # Record the model this subprocess was spawned with so a later
+                # turn requesting a different model (e.g. after ``/model``)
+                # triggers a respawn in ``get_client`` — the model is a fixed
+                # process env var, not re-read per turn.
+                model=(env or {}).get(_model_env_key(harness)),
+                acp_config=_acp_startup_config(env) if harness == "acp" else None,
+                os_env_config=effective_env.get(_os_env_key(harness)),
+            )
+        except BaseException:
+            # From spawn onward the process must have exactly one owner:
+            # either it reaches the caller (who registers it in ``_entries``)
+            # or it dies here. A cancellation landing in ``_wait_for_bind``
+            # (e.g. the turn task cancelled during cold start) would
+            # otherwise leak a live runner that ``release`` no-ops on and
+            # the idle reaper — which only walks ``_entries`` — never sees.
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                # Shield the corpse-wait so a second cancellation cannot
+                # abandon the reap halfway; the pending cancellation is
+                # re-raised below regardless.
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(process.wait())
+            with contextlib.suppress(Exception):
+                close_subprocess_transport(process)
+            with contextlib.suppress(Exception):
+                endpoint.cleanup()
+            raise
+
+    async def _spawn_harness_process(
+        self,
+        runner_argv: list[str],
+        effective_env: dict[str, str],
+    ) -> Any:
+        """Spawn the harness ``_runner``, via the zygote fork path or direct exec.
+
+        When this runner was itself zygote-forked, it asks the zygote to
+        ``os.fork()`` the harness — sharing the already-imported harness graph
+        copy-on-write — and returns an ``asyncio.subprocess.Process``-shaped
+        shim. Otherwise (or on any zygote failure, latched for the process's
+        life) it falls back to the original ``create_subprocess_exec``. Both
+        return a handle exposing the ``returncode`` / ``wait`` / ``send_signal``
+        / ``kill`` / ``pid`` surface the manager uses.
+
+        :param runner_argv: The ``_runner`` CLI flags (``--harness`` … ``--parent-pid``).
+        :param effective_env: The harness subprocess environment.
+        :returns: The process handle (real ``Process`` or ``ZygoteHarnessProc``).
+        """
+        zygote = self._harness_zygote
+        if zygote is not None and not self._harness_zygote_disabled:
+            try:
+                return await zygote.fork_harness(runner_argv, effective_env)
+            except ZygoteHarnessUnavailable as exc:
+                _logger.warning(
+                    "Harness zygote unavailable (%s); falling back to direct exec", exc
+                )
+                self._harness_zygote_disabled = True
+        return await asyncio.create_subprocess_exec(
+            sys.executable,
+            # -P keeps the inherited workspace cwd off sys.path so it can't
+            # shadow the installed omnigent the harness module comes from.
+            "-P",
+            "-m",
+            "omnigent.runtime.harnesses._runner",
+            *runner_argv,
             stdout=None,
             stderr=None,
             env=effective_env,
-        )
-        await _wait_for_bind(process, endpoint, harness, conversation_id)
-
-        # ``base_url`` is required for relative-URL routing; the
-        # actual host portion is irrelevant under uds transport,
-        # but httpx insists on a syntactically-valid URL. The
-        # default httpx read-timeout (5s) is too short for SSE
-        # streams that may pause for tens of seconds during
-        # tool dispatch round-trips (action_required → AP
-        # call_tool → PATCH → resume); use a generous fixed
-        # timeout that still surfaces a genuinely-stuck harness.
-        client = httpx.AsyncClient(
-            transport=endpoint.make_transport(),
-            base_url=endpoint.base_url,
-            # S1 (security): present the per-spawn bearer token (Windows only)
-            # so the harness scaffold accepts this client and rejects any
-            # unauthenticated local peer on the loopback-TCP channel. Empty on
-            # POSIX, where the uid-isolated UDS is the access boundary.
-            headers=({"Authorization": f"Bearer {auth_token}"} if auth_token else {}),
-            # See the comment above the constant for rationale.
-            # Connect/write/pool keep the 5s default so a vanished
-            # harness still surfaces quickly; read=None defers
-            # liveness to the heartbeat path.
-            timeout=httpx.Timeout(5.0, read=None),
-        )
-        return _SubprocessEntry(
-            process=process,
-            client=client,
-            endpoint=endpoint,
-            harness=harness,
-            # Record the model this subprocess was spawned with so a later
-            # turn requesting a different model (e.g. after ``/model``)
-            # triggers a respawn in ``get_client`` — the model is a fixed
-            # process env var, not re-read per turn.
-            model=(env or {}).get(_model_env_key(harness)),
         )
 
     async def _close_entry(self, entry: _SubprocessEntry) -> None:
@@ -994,25 +1536,69 @@ class HarnessProcessManager:
         Close the httpx client, terminate the subprocess, and
         remove its socket file.
 
+        Teardown is best-effort and ordered so the process kill — the
+        step that actually reclaims the OS resource — always runs even
+        if an earlier step raises. ``release`` has already popped the
+        entry from ``_entries`` before calling this, so a bare
+        ``client.aclose()`` raise (a broken transport, a wedged client)
+        that skipped the kill would otherwise leak an *un-tracked*
+        subprocess. ``CancelledError`` (a ``BaseException``, not
+        ``Exception``) still propagates, so shutdown cancellation is
+        unaffected.
+
         :param entry: The bookkeeping record to tear down.
         """
-        await entry.client.aclose()
-        if entry.process.returncode is None:
-            try:
-                entry.process.send_signal(signal.SIGTERM)
-                await asyncio.wait_for(entry.process.wait(), timeout=_RELEASE_GRACE_S)
-            except asyncio.TimeoutError:
-                # Wedged subprocess — kill outright. The harness
-                # author is responsible for clean SIGTERM handling
-                # if they want graceful shutdown of in-flight
-                # responses.
-                entry.process.kill()
-                await entry.process.wait()
-        close_subprocess_transport(entry.process)
-        # Best-effort socket cleanup. uvicorn's atexit usually
-        # handles this when SIGTERM lands cleanly, but a
-        # hard-killed runner won't. No-op for TCP endpoints.
-        entry.endpoint.cleanup()
+        cancellation: asyncio.CancelledError | None = None
+        try:
+            await entry.client.aclose()
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+        except Exception:
+            # A broken transport must not skip the subprocess kill below.
+            _logger.exception("error closing harness client during teardown; continuing")
+
+        async def _force_kill_and_wait() -> None:
+            _proc.kill_tree(entry.process)
+            await asyncio.wait_for(entry.process.wait(), timeout=_RELEASE_GRACE_S)
+
+        try:
+            if entry.process.returncode is None:
+                try:
+                    # Tree-aware backstop: this process parents the sandbox
+                    # launcher, which forks the real agent. Signalling only the
+                    # handle strands both when an executor close() never runs.
+                    _proc.terminate_tree(entry.process)
+                    await asyncio.wait_for(entry.process.wait(), timeout=_RELEASE_GRACE_S)
+                except asyncio.CancelledError as exc:
+                    # Cancellation during either wait must not abandon the child.
+                    cancellation = exc
+                    try:
+                        await _force_kill_and_wait()
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                    except Exception:
+                        pass
+                except Exception:
+                    # Graceful SIGTERM didn't complete — it timed out, or
+                    # send_signal/wait raised (e.g. the process vanished
+                    # mid-teardown). Force-kill best-effort; a process that
+                    # is already gone is already done.
+                    try:
+                        await _force_kill_and_wait()
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                    except Exception:
+                        pass
+        finally:
+            with contextlib.suppress(Exception):
+                close_subprocess_transport(entry.process)
+            # Best-effort socket cleanup. uvicorn's atexit usually
+            # handles this when SIGTERM lands cleanly, but a
+            # hard-killed runner won't. No-op for TCP endpoints.
+            with contextlib.suppress(Exception):
+                entry.endpoint.cleanup()
+        if cancellation is not None:
+            raise cancellation
 
     async def _idle_reaper_loop(self) -> None:
         """
@@ -1022,7 +1608,10 @@ class HarnessProcessManager:
         ``last_used_at`` is older than ``idle_timeout_s`` AND
         has no in-flight response on the harness. Sleeps for
         ``reaper_interval_s`` between passes. Terminates on
-        :class:`asyncio.CancelledError` from :meth:`shutdown`.
+        :class:`asyncio.CancelledError` from :meth:`shutdown`. A
+        non-positive ``idle_timeout_s`` (e.g.
+        ``OMNIGENT_HARNESS_IDLE_TIMEOUT_S=0``) disables reaping — each
+        pass is a no-op.
 
         Two safety guards beyond raw ``last_used_at`` checks:
 
@@ -1056,6 +1645,12 @@ class HarnessProcessManager:
                 await asyncio.sleep(self._reaper_interval_s)
             except asyncio.CancelledError:
                 return
+            # ``idle_timeout_s <= 0`` disables harness reaping entirely
+            # (``OMNIGENT_HARNESS_IDLE_TIMEOUT_S=0``). Without this guard a 0
+            # window makes ``cutoff == now``, so every entry (``last_used_at``
+            # always <= now) is reaped on each pass — the inverse of "disabled".
+            if self._idle_timeout_s <= 0:
+                continue
             now = time.monotonic()
             cutoff = now - self._idle_timeout_s
             stale: list[str] = []
@@ -1072,36 +1667,84 @@ class HarnessProcessManager:
                     "reaping idle harness subprocess for conversation %s",
                     conv_id,
                 )
-                await self.release(conv_id)
+                try:
+                    # Teardown of earlier entries in this pass yields the
+                    # loop, so the snapshot above can be stale by the time
+                    # this entry's turn comes — release re-checks idleness
+                    # atomically with the unregister.
+                    await self.release(conv_id, only_if_idle_cutoff=cutoff)
+                except Exception:
+                    # A release failure (e.g. ``client.aclose()`` on a broken
+                    # transport, or ``process.wait()`` raising) must not escape
+                    # the loop: an unguarded raise here exits the reaper task
+                    # permanently — and silently, since nothing awaits it — so
+                    # the instance never reclaims another idle subprocess for
+                    # the rest of its lifetime (FD / memory / socket leak). Log
+                    # and continue; the entry stays registered and is retried
+                    # on a later pass.
+                    _logger.exception(
+                        "failed to reap idle harness subprocess for "
+                        "conversation %s; will retry on a later pass",
+                        conv_id,
+                    )
 
-    async def _sweep_orphans(self) -> None:
-        """
-        Kill runner processes left behind by crashed prior AP
-        instances and remove their per-instance directories.
 
-        Iterates every ``ap-*`` subdir under ``_tmp_parent``. For
-        each, reads the ``AP_PID`` sentinel; if the recorded PID
-        is not a live process, the dir belongs to a crashed AP
-        and gets cleaned. Sibling dirs whose PIDs are still live
-        are left alone (zero-downtime restart, multi-tenant
-        same-host case).
+async def sweep_orphaned_harness_processes(*, tmp_parent: Path | None = None) -> None:
+    """Clean harness processes left behind by crashed prior instances.
 
-        Best-effort throughout — a permission error or unreadable
-        sentinel logs and skips the dir rather than aborting boot.
-        """
-        if not self._tmp_parent.exists():
+    Host-spawned runners delegate this machine-global work to the host. The
+    standalone server keeps calling it from :meth:`HarnessProcessManager.start`.
+
+    :param tmp_parent: Harness socket root to scan. Defaults to the configured
+        machine-global root.
+    :returns: None.
+    """
+    root = tmp_parent if tmp_parent is not None else _default_tmp_parent()
+    try:
+        if not root.exists():
             return
-        for child in self._tmp_parent.iterdir():
+    except OSError as exc:
+        _logger.warning(
+            "cannot access %s for the orphan sweep: %s; skipping sweep",
+            root,
+            exc,
+        )
+        return
+    try:
+        children = list(root.iterdir())
+    except OSError as exc:
+        _logger.warning(
+            "cannot enumerate %s for the orphan sweep: %s; skipping sweep",
+            root,
+            exc,
+        )
+        return
+    for child in children:
+        try:
             if not child.is_dir() or not child.name.startswith("ap-"):
                 continue
             sentinel = child / _AP_PID_FILE
             if not sentinel.exists():
-                # No sentinel — directory either pre-dates the
+                # No sentinel: directory either pre-dates the
                 # convention or is mid-creation. Leave alone.
                 continue
+        except OSError as exc:
+            _logger.warning(
+                "cannot inspect %s during the orphan sweep: %s; skipping",
+                child,
+                exc,
+            )
+            continue
+        claim = read_owner_claim(child, filename=_AP_PID_FILE)
+        if claim is not None:
+            # Only a sweeper in the owner's boot and PID namespace can judge it.
+            if not owner_is_gone(claim, process_alive=_pid_alive):
+                continue
+            pid = claim.pid
+        else:
+            # A bare PID from a build that predates owner claims.
             try:
-                pid_str = sentinel.read_text(encoding="utf-8").strip()
-                pid = int(pid_str)
+                pid = int(sentinel.read_text(encoding="utf-8").strip())
             except (OSError, ValueError) as exc:
                 _logger.warning(
                     "could not read AP_PID sentinel at %s: %s; skipping",
@@ -1110,67 +1753,44 @@ class HarnessProcessManager:
                 )
                 continue
             if _pid_alive(pid):
-                # Sibling Omnigent is still running — leave it alone.
                 continue
-            _logger.info(
-                "sweeping orphaned Omnigent instance dir %s (pid %d not running)",
-                child,
-                pid,
-            )
-            await self._kill_orphan_runners(child)
-            shutil.rmtree(child, ignore_errors=True)
+        _logger.info(
+            "sweeping orphaned Omnigent instance dir %s (pid %d not running)",
+            child,
+            pid,
+        )
+        await _kill_orphan_runners(child)
+        shutil.rmtree(child, ignore_errors=True)
 
-    async def _kill_orphan_runners(self, instance_dir: Path) -> None:
-        """
-        Send SIGTERM to runner processes whose socket lives under
-        ``instance_dir``, then escalate to SIGKILL for survivors.
 
-        Identification works by listing the socket files in the
-        dir — every active runner binds one. We don't have the
-        runner PIDs because they're orphans of a crashed AP, so
-        we shell out to ``lsof`` to find which PIDs hold each
-        socket. ``lsof`` failures fall through silently (best
-        effort).
-
-        After SIGTERM, waits :data:`_ORPHAN_SIGTERM_GRACE_S`
-        seconds, then sends SIGKILL to any runner that is still
-        alive. Prior to this escalation, orphaned
-        runners with stuck SIGTERM handlers survived the sweep
-        indefinitely.
-
-        :param instance_dir: The orphaned AP's per-instance dir
-            whose runner subprocesses to terminate.
-        """
-        all_pids: set[int] = set()
-        for socket_file in instance_dir.glob("conv-*.sock"):
-            pids = await _pids_holding_socket(socket_file)
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                    all_pids.add(pid)
-                except ProcessLookupError:
-                    continue
-                except PermissionError:
-                    _logger.warning(
-                        "cannot signal orphan runner pid %d (permission denied)",
-                        pid,
-                    )
-                    continue
-
-        if not all_pids:
-            return
-
-        await asyncio.sleep(_ORPHAN_SIGTERM_GRACE_S)
-
-        for pid in all_pids:
-            if not _pid_alive(pid):
+async def _kill_orphan_runners(instance_dir: Path) -> None:
+    """Terminate runner processes whose sockets live under *instance_dir*."""
+    all_pids: set[int] = set()
+    for socket_file in instance_dir.glob("conv-*.sock"):
+        for pid in await _pids_holding_socket(socket_file):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                all_pids.add(pid)
+            except ProcessLookupError:
                 continue
-            _logger.warning(
-                "orphan runner pid %d survived SIGTERM; escalating to SIGKILL",
-                pid,
-            )
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except PermissionError:
+                _logger.warning(
+                    "cannot signal orphan runner pid %d (permission denied)",
+                    pid,
+                )
+
+    if not all_pids:
+        return
+    await asyncio.sleep(_ORPHAN_SIGTERM_GRACE_S)
+    for pid in all_pids:
+        if not _pid_alive(pid):
+            continue
+        _logger.warning(
+            "orphan runner pid %d survived SIGTERM; escalating to SIGKILL",
+            pid,
+        )
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1222,13 +1842,16 @@ async def _pids_holding_socket(socket_path: Path) -> list[int]:
     :returns: List of holding PIDs (often a single one — the
         bound runner).
     """
-    proc = await asyncio.create_subprocess_exec(
-        "lsof",
-        "-t",
-        str(socket_path),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "lsof",
+            "-t",
+            str(socket_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return []
     stdout, _ = await proc.communicate()
     if proc.returncode != 0:
         return []

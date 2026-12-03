@@ -9,27 +9,59 @@ import re
 import tarfile
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar
 
 import click
 import httpx
 import yaml
+from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 
+from omnigent.host.frames import HostFrame, decode_host_frame
 from omnigent.onboarding.sandboxes import (
     RemoteCommandResult,
     RemoteProcess,
     SandboxLauncher,
 )
+from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
+from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.server.smart_routing import RoutingResult, RoutingSettings
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 
 # Sentinel ready event so a stream collector's registration is a
 # deterministic sync point (first delivered item) rather than a
 # sleep-and-hope. Never validated at the SSE wire (the collector
 # subscribes to the in-process pub/sub directly).
 _COLLECTOR_READY = {"type": "_collector_ready"}
+
+
+async def wait_for_tunnel_registration(
+    communicator: ApplicationCommunicator,
+    registry: HostRegistry | TunnelRegistry,
+    peer_id: str,
+) -> None:
+    """Wait for durable registration, surfacing a failed or closed ASGI task."""
+    try:
+        # Registration includes off-thread database work; use the shared setup polling budget.
+        await poll_until_async(
+            lambda: communicator.future.done() or registry.get(peer_id) is not None,
+            timeout_s=budget(15.0),
+            interval_s=0.01,
+        )
+    except AssertionError as exc:
+        stack = io.StringIO()
+        communicator.future.print_stack(file=stack)
+        raise AssertionError(
+            f"Tunnel {peer_id} did not register; ASGI task:\n{stack.getvalue()}"
+        ) from exc
+    if communicator.future.done():
+        communicator.future.result()
+        raise AssertionError(f"Tunnel {peer_id} closed before registration")
 
 
 @dataclass
@@ -68,7 +100,7 @@ class SessionStreamCollector:
         """
         try:
             event = await asyncio.wait_for(self.queue.get(), within)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return
         raise AssertionError(f"unexpected broadcast: {event!r}")
 
@@ -151,6 +183,9 @@ class FakeSandboxLauncher(SandboxLauncher):
         command raise ``click.ClickException``, e.g. ``"git clone"``
         (simulates an in-sandbox command failing). ``None`` disables.
     :param home: ``$HOME`` the fake sandbox reports, e.g. ``"/root"``.
+    :param can_resume: Whether this fake advertises in-place sandbox resume.
+    :param fail_on_resume: When ``True``, ``resume`` raises
+        ``click.ClickException``.
     :param provision_gate: When set, ``provision`` blocks until the
         event is set — a deterministic hold-the-launch-mid-provision
         point for tests of the background managed launch (``provision``
@@ -168,6 +203,10 @@ class FakeSandboxLauncher(SandboxLauncher):
         fail_on_host_start: bool = False,
         fail_on_command: str | None = None,
         home: str = "/root",
+        can_resume: bool = False,
+        resume_preserves_host: bool = False,
+        started_sandbox_id: str | None = None,
+        fail_on_resume: bool = False,
         provision_gate: threading.Event | None = None,
     ) -> None:
         self._on_host_start = on_host_start
@@ -176,6 +215,13 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.fail_on_host_start = fail_on_host_start
         self._fail_on_command = fail_on_command
         self._home = home
+        self.can_resume = can_resume
+        self._resume_preserves_host = resume_preserves_host
+        # When set, the host start surfaces this as the provider-assigned id (the
+        # Lambda MicroVMs shape: a real id only known at start, which the
+        # framework must persist over the reserved provision name).
+        self._started_sandbox_id = started_sandbox_id
+        self.fail_on_resume = fail_on_resume
         self._provision_gate = provision_gate
         # Image reference / secret names / env names the production code
         # constructed the launcher with (captured by the
@@ -184,9 +230,12 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.template: str | None = None
         self.secrets: list[str] | None = None
         self.env: list[str] | None = None
+        self.region: str | None = None
+        self.ttl: str | None = None
         self.endpoint: str | None = None
         self.home_dir: str | None = None
         self.registry: dict[str, object] | None = None
+        self.disk_size_gb: int | None = None
         self.base_url: str | None = None
         self.gateway_profile: str | None = None
         self.snapshot_name: str | None = None
@@ -194,7 +243,15 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.vcpus: int | None = None
         self.memory_mb: int | None = None
         self.disk_gb: int | None = None
+        self.idle_pause_after_s: int | None = None
         self.cluster: str | None = None
+        # Microsandbox ctor wiring (captured by
+        # install_fake_microsandbox_launcher).
+        self.cpus: int | None = None
+        self.memory_mib: int | None = None
+        self.idle_timeout_s: int | None = None
+        self.network: str | None = None
+        self.host_ports: list[int] | None = None
         # Kubernetes ctor wiring (captured by install_fake_kubernetes_launcher).
         self.namespace: str | None = None
         self.secret_name: str | None = None
@@ -203,11 +260,31 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.kubeconfig: str | None = None
         self.in_cluster: bool | None = None
         self.resources: dict[str, object] | None = None
+        self.pvc_mounts: list[dict[str, object]] | None = None
+        self.secret_mounts: list[dict[str, object]] | None = None
+        self.tolerations: list[dict[str, object]] | None = None
+        self.pod_ready_timeout_s: int | None = None
+        self.runtime_class: str | None = None
+        self.home_size_limit: str | None = None
+        # Lambda MicroVM ctor wiring (captured by
+        # install_fake_lambda_microvm_launcher).
+        self.region: str | None = None
+        self.image_identifier: str | None = None
+        self.image_version: str | None = None
+        self.execution_role_arn: str | None = None
+        self.egress_network_connectors: list[str] | None = None
         self.prepared = False
         self.provisioned_names: list[str] = []
         self.commands: list[str] = []
         self.host_starts: list[HostStartInvocation] = []
         self.terminated: list[str] = []
+        self.resumed: list[str] = []
+        self.stopped: list[str] = []
+
+    @property
+    def capabilities(self) -> SandboxCapabilities:
+        """The base flags, plus the host-preserving resume this fake can claim."""
+        return replace(super().capabilities, resume_preserves_host=self._resume_preserves_host)
 
     def prepare(self) -> None:
         """Record the preflight call (no real SDK/credential check)."""
@@ -247,6 +324,10 @@ class FakeSandboxLauncher(SandboxLauncher):
                 raise click.ClickException("simulated in-sandbox host start failure")
             invocation = _parse_host_start(command)
             self.host_starts.append(invocation)
+            # Surface a provider-assigned id (known only at start) for the
+            # framework's write-back, mirroring Lambda MicroVMs' run-microvm.
+            if self._started_sandbox_id is not None:
+                self.started_sandbox_id = self._started_sandbox_id
             if self._on_host_start is not None:
                 self._on_host_start(invocation)
         return RemoteCommandResult(returncode=0, stdout="", stderr="")
@@ -270,6 +351,16 @@ class FakeSandboxLauncher(SandboxLauncher):
     def terminate(self, sandbox_id: str) -> None:
         """Record the termination."""
         self.terminated.append(sandbox_id)
+
+    def stop(self, sandbox_id: str) -> None:
+        """Record the stop."""
+        self.stopped.append(sandbox_id)
+
+    def resume(self, sandbox_id: str) -> None:
+        """Record the resume."""
+        if self.fail_on_resume:
+            raise click.ClickException("simulated provider resume failure")
+        self.resumed.append(sandbox_id)
 
 
 def _parse_host_start(command: str) -> HostStartInvocation:
@@ -352,6 +443,31 @@ def install_fake_daytona_launcher(
     monkeypatch.setattr(daytona_mod, "DaytonaSandboxLauncher", _ctor)
 
 
+def install_fake_blaxel_launcher(
+    monkeypatch: Any,
+    fake: FakeSandboxLauncher,
+) -> None:
+    """Substitute the fake for ``BlaxelSandboxLauncher``."""
+    import omnigent.onboarding.sandboxes.blaxel as blaxel_mod
+
+    def _ctor(
+        *,
+        image: str | None = None,
+        env: list[str] | None = None,
+        region: str | None = None,
+        memory_mb: int | None = None,
+        ttl: str | None = None,
+    ) -> FakeSandboxLauncher:
+        fake.image = image
+        fake.env = env
+        fake.region = region
+        fake.memory_mb = memory_mb
+        fake.ttl = ttl
+        return fake
+
+    monkeypatch.setattr(blaxel_mod, "BlaxelSandboxLauncher", _ctor)
+
+
 def install_fake_boxlite_launcher(
     monkeypatch: Any,  # pytest.MonkeyPatch — Any avoids importing pytest in a helpers module
     fake: FakeSandboxLauncher,
@@ -375,6 +491,7 @@ def install_fake_boxlite_launcher(
         env: list[str] | None = None,
         home_dir: str | None = None,
         registry: dict[str, object] | None = None,
+        disk_size_gb: int | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.endpoint = endpoint
@@ -382,6 +499,7 @@ def install_fake_boxlite_launcher(
         fake.env = env
         fake.home_dir = home_dir
         fake.registry = registry
+        fake.disk_size_gb = disk_size_gb
         return fake
 
     monkeypatch.setattr(boxlite_mod, "BoxliteSandboxLauncher", _ctor)
@@ -396,9 +514,9 @@ def install_fake_islo_launcher(
 
     The managed flow constructs ``IsloSandboxLauncher(image=…, env=…,
     base_url=…, gateway_profile=…, snapshot_name=…, workdir=…,
-    vcpus=…, memory_mb=…, disk_gb=…)``; the shim records those
-    constructor args on the fake and hands it back, so production code
-    runs unmodified against it.
+    vcpus=…, memory_mb=…, disk_gb=…, idle_pause_after_s=…)``; the shim
+    records those constructor args on the fake and hands it back, so
+    production code runs unmodified against it.
 
     :param monkeypatch: The test's ``pytest.MonkeyPatch``.
     :param fake: The fake launcher to substitute.
@@ -416,6 +534,7 @@ def install_fake_islo_launcher(
         vcpus: int | None = None,
         memory_mb: int | None = None,
         disk_gb: int | None = None,
+        idle_pause_after_s: int | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
@@ -427,9 +546,50 @@ def install_fake_islo_launcher(
         fake.vcpus = vcpus
         fake.memory_mb = memory_mb
         fake.disk_gb = disk_gb
+        fake.idle_pause_after_s = idle_pause_after_s
         return fake
 
     monkeypatch.setattr(islo_mod, "IsloSandboxLauncher", _ctor)
+
+
+def install_fake_microsandbox_launcher(
+    monkeypatch: Any,  # Avoid importing pytest in a helpers module.
+    fake: FakeSandboxLauncher,
+) -> None:
+    """
+    Substitute the fake for ``MicrosandboxSandboxLauncher`` at its public seam.
+
+    The managed flow constructs ``MicrosandboxSandboxLauncher(image=…,
+    env=…, cpus=…, memory_mib=…, idle_timeout_s=…, network=…)``; the shim
+    records those constructor args on the fake and hands it back, so
+    production code runs unmodified against it.
+
+    :param monkeypatch: The test's ``pytest.MonkeyPatch``.
+    :param fake: The fake launcher to substitute.
+    """
+    import omnigent.onboarding.sandboxes.microsandbox as microsandbox_mod
+
+    def _ctor(
+        *,
+        image: str | None = None,
+        env: list[str] | None = None,
+        cpus: int | None = None,
+        memory_mib: int | None = None,
+        idle_timeout_s: int | None = None,
+        network: str | None = None,
+        host_ports: list[int] | None = None,
+    ) -> FakeSandboxLauncher:
+        """Stand-in constructor recording the construction wiring."""
+        fake.image = image
+        fake.env = env
+        fake.cpus = cpus
+        fake.memory_mib = memory_mib
+        fake.idle_timeout_s = idle_timeout_s
+        fake.network = network
+        fake.host_ports = host_ports
+        return fake
+
+    monkeypatch.setattr(microsandbox_mod, "MicrosandboxSandboxLauncher", _ctor)
 
 
 def install_fake_e2b_launcher(
@@ -482,11 +642,19 @@ def install_fake_openshell_launcher(
         image: str | None = None,
         env: list[str] | None = None,
         cluster: str | None = None,
+        workspace: str | None = None,
+        providers: list[str] | None = None,
+        node_selector: dict[str, str] | None = None,
+        runtime_class: str | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
         fake.env = env
         fake.cluster = cluster
+        fake.workspace = workspace
+        fake.providers = providers
+        fake.node_selector = node_selector
+        fake.runtime_class = runtime_class
         return fake
 
     monkeypatch.setattr(openshell_mod, "OpenShellSandboxLauncher", _ctor)
@@ -501,9 +669,10 @@ def install_fake_kubernetes_launcher(
 
     The managed flow constructs ``KubernetesSandboxLauncher(image=…, env=…,
     namespace=…, secret_name=…, service_account=…, node_selector=…,
-    kubeconfig=…, in_cluster=…, resources=…)``; the shim records those
-    constructor args on the fake and hands it back, so production code runs
-    unmodified against it.
+    kubeconfig=…, in_cluster=…, resources=…, pvc_mounts=…, secret_mounts=…,
+    tolerations=…, pod_ready_timeout_s=…, runtime_class=…, home_size_limit=…)``;
+    the shim records those constructor args on the
+    fake and hands it back, so production code runs unmodified against it.
 
     :param monkeypatch: The test's ``pytest.MonkeyPatch``.
     :param fake: The fake launcher to substitute.
@@ -521,6 +690,12 @@ def install_fake_kubernetes_launcher(
         kubeconfig: str | None = None,
         in_cluster: bool | None = None,
         resources: dict[str, object] | None = None,
+        pvc_mounts: list[dict[str, object]] | None = None,
+        secret_mounts: list[dict[str, object]] | None = None,
+        tolerations: list[dict[str, object]] | None = None,
+        pod_ready_timeout_s: int | None = None,
+        runtime_class: str | None = None,
+        home_size_limit: str | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
@@ -532,9 +707,57 @@ def install_fake_kubernetes_launcher(
         fake.kubeconfig = kubeconfig
         fake.in_cluster = in_cluster
         fake.resources = resources
+        fake.pvc_mounts = pvc_mounts
+        fake.secret_mounts = secret_mounts
+        fake.tolerations = tolerations
+        fake.pod_ready_timeout_s = pod_ready_timeout_s
+        fake.runtime_class = runtime_class
+        fake.home_size_limit = home_size_limit
         return fake
 
     monkeypatch.setattr(kubernetes_mod, "KubernetesSandboxLauncher", _ctor)
+
+
+def install_fake_lambda_microvm_launcher(
+    monkeypatch: Any,  # pytest.MonkeyPatch — Any avoids importing pytest in a helpers module
+    fake: FakeSandboxLauncher,
+) -> None:
+    """
+    Substitute the fake for ``LambdaMicroVMSandboxLauncher`` at its public seam.
+
+    The managed flow constructs ``LambdaMicroVMSandboxLauncher(region=…,
+    image_identifier=…, image_version=…, execution_role_arn=…, env=…,
+    egress_network_connectors=…)``; the shim records those constructor args on
+    the fake and hands it back, so production code runs unmodified against it.
+
+    :param monkeypatch: The test's ``pytest.MonkeyPatch``.
+    :param fake: The fake launcher to substitute.
+    """
+    import omnigent.onboarding.sandboxes.lambda_microvm as lambda_microvm_mod
+
+    def _ctor(
+        *,
+        region: str | None = None,
+        image_identifier: str | None = None,
+        image_version: str | None = None,
+        execution_role_arn: str | None = None,
+        env: list[str] | None = None,
+        egress_network_connectors: list[str] | None = None,
+    ) -> FakeSandboxLauncher:
+        """Stand-in constructor recording the construction wiring."""
+        fake.region = region
+        fake.image_identifier = image_identifier
+        fake.image_version = image_version
+        fake.execution_role_arn = execution_role_arn
+        fake.env = env
+        fake.egress_network_connectors = egress_network_connectors
+        # Report the lambda_microvm provider so managed-host teardown's provider
+        # match (launcher.provider vs host.sandbox_provider) exercises the real
+        # path instead of the FakeSandboxLauncher default ("modal").
+        fake.provider = "lambda_microvm"  # type: ignore[misc]  # shadow ClassVar per-instance
+        return fake
+
+    monkeypatch.setattr(lambda_microvm_mod, "LambdaMicroVMSandboxLauncher", _ctor)
 
 
 async def wait_for_completion(
@@ -586,6 +809,7 @@ def register_test_runner(
     *,
     harnesses: list[str] | None = None,
     owner: str | None = None,
+    capabilities: list[str] | None = None,
 ) -> None:
     """
     Register a runner in the app's live tunnel registry.
@@ -598,6 +822,7 @@ def register_test_runner(
         ``["default"]``.
     :param owner: Authenticated user who owns this runner, e.g.
         ``"alice@example.com"``. ``None`` for single-user mode.
+    :param capabilities: Optional capabilities advertised in the hello frame.
     :returns: None.
     """
     app.state.tunnel_registry.register(
@@ -608,6 +833,7 @@ def register_test_runner(
             frame_protocol_version=1,
             harnesses=harnesses or ["default"],
             envs=["os_sandbox"],
+            capabilities=capabilities or [],
         ),
         owner=owner,
     )
@@ -622,20 +848,25 @@ def build_agent_bundle(
     skills: list[dict[str, str]] | None = None,
     guardrails: dict[str, Any] | None = None,
     terminals: dict[str, Any] | None = None,
+    include_llm: bool = True,
+    tool_groups: dict[str, bool] | None = None,
+    os_env: dict[str, Any] | None = None,
 ) -> bytes:
     """
     Build a minimal valid agent bundle (tar.gz) for testing.
 
     The bundle contains a single config.yaml with the given spec
     fields. When ``sub_agents`` is provided, each entry is added as
-    ``agents/<name>/config.yaml`` and the parent's
+    ``agents/<dir>/config.yaml`` and the parent's
     ``tools.agents`` list is populated.
 
     :param name: Agent name, e.g. ``"test-agent"``.
     :param description: Optional description.
     :param sub_agents: Optional list of sub-agent config dicts.
         Each must have at least a ``"name"`` key, e.g.
-        ``[{"name": "researcher", "description": "..."}]``.
+        ``[{"name": "researcher", "description": "..."}]``. An optional
+        ``"skills"`` list, shaped like ``skills``, is bundled under the
+        sub-agent's directory.
     :param max_iterations: Optional override for
         ``executor.max_iterations`` — useful for tests that want
         to force an ``incomplete`` terminal state after a known
@@ -647,7 +878,8 @@ def build_agent_bundle(
     :param skills: Optional bundled skills. Each dict must include
         ``"name"``, ``"description"``, and ``"content"``, e.g.
         ``{"name": "triage", "description": "Triage issues",
-        "content": "Ask one question."}``.
+        "content": "Ask one question."}``. An optional ``"dir"`` names
+        the skill directory when it differs from ``"name"``.
     :param guardrails: Optional ``guardrails:`` block written verbatim
         into the spec, e.g. ``{"policies": {"cost_guard": {"type":
         "function", "function": {"path": "...cost_budget",
@@ -655,6 +887,11 @@ def build_agent_bundle(
     :param terminals: Optional ``terminals:`` block written verbatim
         into the spec, e.g. ``{"shell": {"command": "bash"}}``.
         ``None`` omits it (the agent has no terminal access).
+    :param os_env: Optional explicit OS environment for the root agent.
+    :param include_llm: Whether to include the default ``llm:`` block.
+        Set ``False`` for model-less harness tests.
+    :param tool_groups: Optional ``tool_groups:`` block written verbatim,
+        e.g. ``{"user_inbox": True}``. ``None`` omits it.
     :returns: A gzipped tar archive containing the generated
         ``config.yaml`` plus optional sub-agent and skill files.
     """
@@ -662,21 +899,26 @@ def build_agent_bundle(
     config: dict[str, Any] = {
         "spec_version": 1,
         "name": name,
+    }
+    if include_llm:
         # LLM config is required for the real workflow to execute.
         # The model value must match the agent name used by tests.
-        "llm": {
+        config["llm"] = {
             "model": name,
             # api_key is required by spec validation; the workflow
             # uses the mock LLM client so it's never actually sent.
             "connection": {"api_key": "test-key"},
-        },
-    }
+        }
     if description is not None:
         config["description"] = description
     if guardrails is not None:
         config["guardrails"] = guardrails
+    if os_env is not None:
+        config["os_env"] = os_env
     if terminals is not None:
         config["terminals"] = terminals
+    if tool_groups is not None:
+        config["tool_groups"] = tool_groups
     if executor is not None:
         config["executor"] = dict(executor)
         config["executor"].setdefault("config", {}).setdefault("harness", "claude-sdk")
@@ -713,7 +955,16 @@ def build_agent_bundle(
                     "model": sa["name"],
                     "connection": {"api_key": "test-key"},
                 },
+                # A ``config.yaml`` sub-agent goes through the strict
+                # spec_version:1 parser, which requires an explicit
+                # harness for an omnigent executor. Default to the same
+                # harness the parent uses; callers may override via
+                # ``sa["executor"]``.
+                "executor": sa.get("executor", {"config": {"harness": "claude-sdk"}}),
             }
+            for key in ("os_env", "terminals"):
+                if key in sa:
+                    sa_config[key] = sa[key]
             if "description" in sa:
                 sa_config["description"] = sa["description"]
             sa_bytes = yaml.dump(sa_config).encode()
@@ -722,7 +973,12 @@ def build_agent_bundle(
             )
             sa_info.size = len(sa_bytes)
             tf.addfile(sa_info, io.BytesIO(sa_bytes))
-        for skill in skills or []:
+        bundled_skills = [("", skill) for skill in skills or []] + [
+            (f"agents/{sa['name']}/", skill)
+            for sa in sub_agents or []
+            for skill in sa.get("skills", [])
+        ]
+        for prefix, skill in bundled_skills:
             skill_doc = (
                 "---\n"
                 + yaml.dump(
@@ -737,7 +993,7 @@ def build_agent_bundle(
             )
             skill_bytes = skill_doc.encode()
             skill_info = tarfile.TarInfo(
-                name=f"skills/{skill['name']}/SKILL.md",
+                name=f"{prefix}skills/{skill.get('dir', skill['name'])}/SKILL.md",
             )
             skill_info.size = len(skill_bytes)
             tf.addfile(skill_info, io.BytesIO(skill_bytes))
@@ -753,6 +1009,9 @@ async def create_test_agent(
     skills: list[dict[str, str]] | None = None,
     user: str | None = None,
     guardrails: dict[str, Any] | None = None,
+    terminals: dict[str, Any] | None = None,
+    include_llm: bool = True,
+    sub_agents: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Create an agent via multipart session create and return the agent JSON.
@@ -778,6 +1037,15 @@ async def create_test_agent(
     :param guardrails: Optional ``guardrails:`` block for the agent
         spec (e.g. a ``cost_budget`` policy). Passed verbatim to
         :func:`build_agent_bundle`. ``None`` omits guardrails.
+    :param terminals: Optional ``terminals:`` block written verbatim
+        into the agent spec.
+    :param include_llm: Whether to include the default ``llm:`` block.
+        Set ``False`` for model-less harness tests.
+    :param sub_agents: Optional sub-agent config dicts declared in the
+        bundle, each with at least a ``"name"`` key, e.g.
+        ``[{"name": "worker"}]``. Required for tests that create a child
+        session with a ``sub_agent_name`` — the create route rejects an
+        undeclared name.
     :returns: Parsed agent response body from the session agent
         endpoint, with an extra ``_session_id`` key for the owning
         session.
@@ -789,6 +1057,9 @@ async def create_test_agent(
         executor=executor,
         skills=skills,
         guardrails=guardrails,
+        terminals=terminals,
+        include_llm=include_llm,
+        sub_agents=sub_agents,
     )
     metadata: dict[str, Any] = {}
     headers: dict[str, str] = {}
@@ -822,6 +1093,7 @@ async def create_test_session(
     max_iterations: int | None = None,
     executor: dict[str, Any] | None = None,
     skills: list[dict[str, str]] | None = None,
+    bundle: bytes | None = None,
 ) -> dict[str, Any]:
     """
     Create a session via multipart ``POST /v1/sessions``.
@@ -844,6 +1116,7 @@ async def create_test_session(
         "codex"}}``.
     :param skills: Optional bundled skills. Each dict must include
         ``"name"``, ``"description"``, and ``"content"``.
+    :param bundle: Optional caller-authored bundle instead of the default fixture.
     :returns: Parsed ``GET /v1/sessions/{id}`` snapshot.
     """
     metadata: dict[str, Any] = {}
@@ -851,12 +1124,16 @@ async def create_test_session(
         metadata["title"] = title
     if labels is not None:
         metadata["labels"] = labels
-    bundle = build_agent_bundle(
-        name=name,
-        description=description,
-        max_iterations=max_iterations,
-        executor=executor,
-        skills=skills,
+    bundle = (
+        bundle
+        if bundle is not None
+        else build_agent_bundle(
+            name=name,
+            description=description,
+            max_iterations=max_iterations,
+            executor=executor,
+            skills=skills,
+        )
     )
     resp = await client.post(
         "/v1/sessions",
@@ -909,3 +1186,161 @@ class CapturingRunnerClient:
         if body.get("type") == "cost_approval_popup":
             self.popup_seen.set()
         return httpx.Response(202, request=httpx.Request("POST", f"http://runner{url}"))
+
+
+# ── Routing stubs ───────────────────────────────────────────────────
+#
+# Shared by the routing suites (unit, endpoint, integration) so the
+# router double has one definition instead of one per file.
+
+
+class FakeRoutingClient:
+    """Routing-client double: canned verdict, recorded offers, optional error.
+
+    :param result: The verdict :meth:`route` returns, or ``None`` for a
+        no-decision (router declined).
+    :param error: Raised from :meth:`route` instead of returning, to
+        exercise the fail-open paths.
+    :param last_error: Seeds the protocol's ``last_error`` reason field.
+    :ivar calls: ``(message, offered_models)`` per :meth:`route` call.
+    :ivar offered: The ``available_models`` mapping per call.
+    """
+
+    def __init__(
+        self,
+        result: RoutingResult | None = None,
+        *,
+        error: Exception | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        self._result = result
+        self._error = error
+        self.last_error = last_error
+        self.calls: list[tuple[str, dict[str, list[str]]]] = []
+        self.offered: list[dict[str, list[str]]] = []
+
+    async def route(
+        self, message: str, available_models: dict[str, list[str]]
+    ) -> RoutingResult | None:
+        """Record the offer and return the canned verdict (or raise)."""
+        offer = dict(available_models)
+        self.calls.append((message, offer))
+        self.offered.append(offer)
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
+@dataclass
+class FakeCaps:
+    """Caps double carrying only what the routing code reads off it.
+
+    ``routing_backends`` left ``None`` makes the routing seam derive the pair
+    from ``routing_client``, which classifies any non-``ExternalRoutingClient``
+    as the built-in judge — the shape most tests want.
+    """
+
+    routing_client: Any = None  # type: ignore[explicit-any]
+    routing_backends: Any = None  # type: ignore[explicit-any]
+    routing_settings: Any = field(default_factory=RoutingSettings)  # type: ignore[explicit-any]
+
+
+def echo_runner_client() -> httpx.AsyncClient:
+    """A runner client that acks every forwarded turn 202, like the runner."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(202, json={"queued": True})
+
+    return httpx.AsyncClient(
+        base_url="http://runner.test",
+        transport=httpx.MockTransport(_handler),
+    )
+
+
+def websocket_scope(path: str) -> dict[str, object]:
+    """Build a minimal ASGI WebSocket scope for the host tunnel."""
+    return {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+        "scheme": "ws",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+        "subprotocols": [],
+    }
+
+
+async def create_session_for_agent(client: httpx.AsyncClient, agent_id: str) -> str:
+    """
+    Create a session bound to an agent.
+
+    :param client: Test HTTP client.
+    :param agent_id: Agent to bind.
+    :returns: New session id.
+    """
+    resp = await client.post("/v1/sessions", json={"agent_id": agent_id})
+    assert resp.status_code == 201, f"create failed: {resp.status_code} {resp.text}"
+    return resp.json()["id"]
+
+
+def policy_tool_call_request(
+    tool_name: str = "Bash",
+    arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Build a ``PHASE_TOOL_CALL`` policy-evaluate request.
+
+    :param tool_name: Tool name, e.g. ``"Bash"``.
+    :param arguments: Tool arguments dict.
+    :returns: JSON body for ``POST /v1/sessions/{id}/policies/evaluate``.
+    """
+    return {
+        "event": {
+            "type": "PHASE_TOOL_CALL",
+            "target": "",
+            "data": {
+                "name": tool_name,
+                "arguments": arguments or {},
+            },
+            "context": {},
+        },
+    }
+
+
+async def sent_to_host(
+    conn: HostConnection,
+    request: asyncio.Task[httpx.Response],
+    *,
+    timeout: float | None = None,
+) -> HostFrame:
+    """Wait for the frame a host route sends while ``request`` is in flight.
+
+    A host route looks up the host's owner in a worker thread before it sends,
+    and on a loaded test machine that can take seconds. So this waits for the
+    frame for as long as it takes, up to ``timeout`` (default ``budget(30)``,
+    scaled by ``OMNIGENT_TEST_TIMEOUT_SCALE``). If the request ends first, the
+    route answered without asking the host, and the assertion says what it
+    answered.
+    """
+    if timeout is None:
+        timeout = budget(30.0)
+    sent = asyncio.ensure_future(conn.outbound_queue.get())
+    try:
+        await asyncio.wait({sent, request}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        if not sent.done():
+            sent.cancel()
+    if sent.done() and not sent.cancelled():
+        frame = sent.result()
+        assert frame is not None, "the host's connection closed instead of sending"
+        return decode_host_frame(frame.data)
+    if request.done():
+        response = request.result()
+        raise AssertionError(
+            f"the route answered {response.status_code} without asking the host: {response.text}"
+        )
+    raise AssertionError(f"the route didn't ask the host within {timeout:g}s")

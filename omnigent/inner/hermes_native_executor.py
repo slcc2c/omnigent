@@ -16,17 +16,25 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
 
-from omnigent.hermes_native_bridge import BRIDGE_DIR_ENV_VAR, inject_interrupt, inject_user_message
+from omnigent.harnesses.hermes_native.bridge import (
+    BRIDGE_DIR_ENV_VAR,
+    HermesDeliveryUnconfirmed,
+    HermesInputNotSent,
+    inject_interrupt,
+    inject_user_message,
+)
 from omnigent.inner.executor import (
+    EnqueuedContent,
     Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    InjectionDeliveryAmbiguous,
     Message,
     ToolSpec,
     TurnComplete,
+    describe_exception,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,7 +66,7 @@ class HermesNativeExecutor(Executor):
         """:returns: ``True`` — messages can be injected mid-turn (steering)."""
         return True
 
-    async def enqueue_session_message(self, session_key: str, content: Any) -> bool:
+    async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
         """Inject a live steering message into the Hermes terminal."""
         del session_key
         text = _content_to_text(content, self._bridge_dir)
@@ -67,6 +75,8 @@ class HermesNativeExecutor(Executor):
         try:
             async with self._inject_lock:
                 await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+        except HermesDeliveryUnconfirmed as exc:
+            raise InjectionDeliveryAmbiguous(str(exc)) from exc
         except RuntimeError:
             return False
         return True
@@ -87,8 +97,28 @@ class HermesNativeExecutor(Executor):
         try:
             async with self._inject_lock:
                 await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+        except HermesDeliveryUnconfirmed as exc:
+            yield ExecutorError(
+                message=describe_exception(exc),
+                code="hermes_delivery_unconfirmed",
+                title="Hermes delivery is unconfirmed",
+                remediation="Check the native terminal for the message before sending it again.",
+                preserve_session=True,
+                undelivered=False,
+            )
+            return
+        except HermesInputNotSent as exc:
+            yield ExecutorError(
+                message=describe_exception(exc),
+                code="hermes_input_not_sent",
+                title="Hermes input is not ready",
+                remediation="Wait for the native terminal to become ready, then send the message.",
+                preserve_session=True,
+                undelivered=True,
+            )
+            return
         except RuntimeError as exc:
-            yield ExecutorError(message=str(exc))
+            yield ExecutorError(message=describe_exception(exc))
             return
         yield TurnComplete(response=None)
 
@@ -122,7 +152,7 @@ def _latest_user_text(messages: list[Message], bridge_dir: Path) -> str:
     return ""
 
 
-def _content_to_text(content: Any, bridge_dir: Path) -> str:
+def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
     """Normalize executor content into text the Hermes TUI receives.
 
     Text blocks are extracted directly. Image/file blocks carrying a base64 data
@@ -133,7 +163,7 @@ def _content_to_text(content: Any, bridge_dir: Path) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        from omnigent.inner.native_attachments import materialize_attachment
+        from omnigent.inner.native_attachments import attachment_reference_line
 
         attachment_lines: list[str] = []
         text_parts: list[str] = []
@@ -146,8 +176,6 @@ def _content_to_text(content: Any, bridge_dir: Path) -> str:
                 if isinstance(text, str):
                     text_parts.append(text)
             elif block_type in ("input_image", "input_file"):
-                path = materialize_attachment(block, bridge_dir)
-                if path is not None:
-                    attachment_lines.append(f"[Attached: {path}]")
+                attachment_lines.append(attachment_reference_line(block, bridge_dir))
         return "\n\n".join(attachment_lines + text_parts)
     return ""

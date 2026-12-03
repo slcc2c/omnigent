@@ -21,8 +21,7 @@ import os
 import pathlib
 import shlex
 import sys
-import textwrap
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -47,10 +46,11 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style as PTStyle
 from rich.console import Console
 from rich.console import RenderableType as _RichRenderable
+from rich.text import Text
 from wcwidth import wcswidth
 
 from ._formatter import FormattedItem, StreamingText, StreamLive, StreamReplace
-from ._linkify import linkify_ansi
+from ._linkify import LinkifyingConsole, linkify_ansi
 from ._theme import LIGHT_THEME, TerminalTheme, get_theme
 
 _log = logging.getLogger(__name__)
@@ -207,6 +207,10 @@ _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 # calls don't dominate the event loop.
 _SPINNER_TICK_SECONDS: float = 0.1
 
+# How often an open overlay (e.g. Ctrl+O) rebuilds its content. Each rebuild
+# runs the overlay's builder, which may make HTTP requests.
+_OVERLAY_REFRESH_SECONDS: float = 1.0
+
 # Debounce window for the "N agents running" badge / spinner only. A
 # sub-agent that just reached a terminal task status keeps counting as
 # "running" for this many seconds so a between-turns ``completed`` blip that
@@ -251,7 +255,7 @@ class _SubagentNode:
     # web-parity ``Failed`` label (outranks a stale ``completed`` status).
     last_task_error: bool = False
     # Whether the child session is closed to new user input — derived from its
-    # labels / title via :func:`omnigent.session_lifecycle.is_session_closed`.
+    # labels / title via :func:`omnigent.util.session_lifecycle.is_session_closed`.
     # Sticky (a closed session never reopens); gates interactive chat: a closed
     # child is view-only because a ``message`` to it returns 409 CONFLICT.
     closed: bool = False
@@ -408,6 +412,7 @@ class Overlay:
 
             from rich.console import Group
             from rich.text import Text
+
 
             async def my_builder(target):
                 lines = [
@@ -796,11 +801,30 @@ def _install_csi_u_sequences() -> None:
 
     # Other CSI-u sequences power users hit:
     ANSI_SEQUENCES["\x1b[27u"] = Keys.Escape
-    ANSI_SEQUENCES["\x1b[127;5u"] = Keys.ControlH  # Ctrl+Backspace
+    # Modified Backspace under the Kitty keyboard protocol → delete the
+    # previous WORD (Claude Code / readline parity). Route both Ctrl+Backspace
+    # (mod 5) and Option/Alt+Backspace (mod 3) to Ctrl+W, which prompt_toolkit's
+    # emacs default already binds to a word kill (unix-word-rubout). We must NOT
+    # use Keys.ControlH here: Keys.Backspace IS Keys.ControlH in prompt_toolkit,
+    # so mapping to ControlH collapses a modified Backspace into a single-char
+    # delete (the Ctrl+Backspace bug). And without the 127;3u entry the
+    # Option+Backspace sequence was unregistered and leaked as literal
+    # "[127;3u" into the prompt on CSI-u terminals.
+    ANSI_SEQUENCES["\x1b[127;3u"] = Keys.ControlW  # Option/Alt+Backspace → word delete
+    ANSI_SEQUENCES["\x1b[127;5u"] = Keys.ControlW  # Ctrl+Backspace → word delete
     ANSI_SEQUENCES["\x1b[127;2u"] = Keys.Backspace  # Shift+Backspace
     ANSI_SEQUENCES["\x1b[3;2~"] = Keys.Delete  # Shift+Delete
     ANSI_SEQUENCES["\x1b[13u"] = Keys.ControlM  # plain Enter via CSI-u
+    # Option/Alt+Enter and Ctrl+Enter → insert a newline. F20 is the key the
+    # host binds the newline action to (same as Shift+Enter, \x1b[13;2u above).
+    # Unregistered, these leaked the literal "[13;3u" / "[13;5u" on CSI-u
+    # terminals whenever a user reached for a multi-line newline.
+    ANSI_SEQUENCES["\x1b[13;3u"] = Keys.F20  # Option/Alt+Enter → newline
+    ANSI_SEQUENCES["\x1b[13;5u"] = Keys.F20  # Ctrl+Enter → newline
     ANSI_SEQUENCES["\x1b[9u"] = Keys.ControlI  # plain Tab via CSI-u
+    # Shift+Tab → back-tab. Unregistered it leaked "[9;2u"; the overlay
+    # navigation already uses BackTab, so decode it consistently here.
+    ANSI_SEQUENCES["\x1b[9;2u"] = Keys.BackTab  # Shift+Tab → back-tab
     ANSI_SEQUENCES["\x1b[127u"] = Keys.Backspace  # plain Backspace via CSI-u
 
     # Xterm/iTerm2 focus-reporting sends ESC [ I when the terminal gains
@@ -819,8 +843,8 @@ class TerminalHost:
 
     Usage::
 
-        async def on_input(text: str) -> None:
-            ...  # process input, call host.output()
+        async def on_input(text: str) -> None: ...  # process input, call host.output()
+
 
         host = TerminalHost(model_name="coder")
         async with host:
@@ -2015,18 +2039,16 @@ class TerminalHost:
             """
             Periodically rebuild the current target's content.
 
-            500 ms cadence — tight enough that users see turn
-            updates land without manual intervention, loose enough
-            that each tick's HTTP ``list_items`` round-trip doesn't
-            hammer the server. Matches omnigent' overview polling
-            strategy (see ``omnigent/cli.py::_refresh_loop``),
-            with the interval bumped from 50 ms → 500 ms because
-            Omnigent' builder crosses a real HTTP boundary
-            while omnigent' builder just reads in-process state.
+            :data:`_OVERLAY_REFRESH_SECONDS` cadence — tight enough
+            that users see turn updates land without manual
+            intervention, loose enough that each tick's HTTP
+            round-trips don't hammer the server. ``omnigent/cli.py``'s
+            overview refreshes every 50 ms because its builder reads
+            in-process state; this builder crosses a real HTTP boundary.
             """
             try:
                 while True:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(_OVERLAY_REFRESH_SECONDS)
                     await _rebuild_content(reset_scroll=False)
             except asyncio.CancelledError:
                 return
@@ -2816,7 +2838,9 @@ class TerminalHost:
             while _display_width(self._text_buffer) >= available:
                 wrap_at = self._text_buffer.rfind(" ", 0, available)
                 if wrap_at <= 0:
-                    wrap_at = available
+                    wrap_at = self._text_buffer.find(" ", available)
+                    if wrap_at < 0:
+                        break
                 line = self._text_buffer[:wrap_at]
                 self._text_buffer = self._text_buffer[wrap_at:].lstrip()
                 # Gated by the same viewport-ceiling rule as
@@ -2825,8 +2849,7 @@ class TerminalHost:
                 # scrollback-duplicate-render bug.
                 if not self._should_stream_more():
                     continue
-                print(linkify_ansi(f"{self.text_indent}{line}"), flush=True)
-                self._streamed_line_count += 1
+                self._print_text_line(line)
             self._last_was_streaming = True
             return
         # Flush any remaining streaming text buffer (partial line).
@@ -2834,8 +2857,7 @@ class TerminalHost:
             buf = self._text_buffer
             self._text_buffer = ""
             if buf.strip():
-                print(linkify_ansi(f"{self.text_indent}{buf}"), flush=True)
-                self._streamed_line_count += 1
+                self._print_text_line(buf)
             else:
                 print(flush=True)
                 self._streamed_line_count += 1
@@ -2847,7 +2869,7 @@ class TerminalHost:
         self._live_line_count = 0
         # Render Rich content to ANSI string, print through proxy.
         buf = io.StringIO()
-        temp = Console(
+        temp = LinkifyingConsole(
             file=buf,
             force_terminal=True,
             width=_term_width(),
@@ -2879,14 +2901,18 @@ class TerminalHost:
         width = _term_width()
         indent = self.text_indent
         available = max(20, width - _display_width(indent))
-        wrapped = textwrap.fill(
-            text,
+        buf = io.StringIO()
+        temp = LinkifyingConsole(
+            file=buf,
+            force_terminal=True,
             width=available,
-            initial_indent=indent,
-            subsequent_indent=indent,
+            highlight=False,
+            theme=self.theme.rich_theme,
         )
-        self._streamed_line_count += wrapped.count("\n") + 1
-        print(linkify_ansi(wrapped), flush=True)
+        temp.print(Text.from_ansi(text))
+        lines = buf.getvalue().splitlines()
+        self._streamed_line_count += len(lines)
+        print("\n".join(f"{indent}{line}" for line in lines), flush=True)
 
     def _should_stream_more(self) -> bool:
         """
@@ -3007,7 +3033,7 @@ class TerminalHost:
         if total_clear > 0:
             parts.append("\033[A\033[2K" * total_clear)
         ansi_buf = io.StringIO()
-        temp = Console(
+        temp = LinkifyingConsole(
             file=ansi_buf,
             force_terminal=True,
             width=_term_width(),
@@ -3151,7 +3177,7 @@ class TerminalHost:
         # session 409s). Imported lazily to keep this UI SDK importable without
         # the ``omnigent`` server package on the path.
         if not node.closed:
-            from omnigent.session_lifecycle import is_session_closed
+            from omnigent.util.session_lifecycle import is_session_closed
 
             if is_session_closed(child.get("labels"), child.get("title")):
                 node.closed = True
@@ -3170,7 +3196,12 @@ class TerminalHost:
         self._invalidate_prompt()
 
     def seed_subagent_tree(
-        self, root_id: str, nodes: list[dict[str, Any]], *, generation: int | None = None
+        self,
+        root_id: str,
+        nodes: list[dict[str, Any]],
+        *,
+        generation: int | None = None,
+        unexpanded: Collection[str] = (),
     ) -> None:
         """Replace the tree from a recursively-fetched snapshot.
 
@@ -3190,6 +3221,10 @@ class TerminalHost:
         a snapshot whose generation no longer matches (the tree was cleared and
         re-rooted while this fetch was in flight) is dropped wholesale rather
         than resurrecting cleared nodes onto a new root.
+
+        ``unexpanded`` names snapshot nodes whose children the fetch skipped
+        (their subtree had settled). Their known descendants are kept as-is
+        rather than treated as gone from the server.
         """
         if generation is not None and generation != self._subagent_generation:
             return
@@ -3206,8 +3241,11 @@ class TerminalHost:
                 parent_id=parent if isinstance(parent, str) else None,
                 child=row,
             )
+        skipped = set(unexpanded)
         for sid in list(self._subagents):
             if sid in seen:
+                continue
+            if skipped and self._has_ancestor_in(sid, skipped):
                 continue
             node = self._subagents[sid]
             # Unsent (still-active) sub-agents stay searchable in the tree
@@ -3320,6 +3358,38 @@ class TerminalHost:
         to gate the ↓ menu so finished children remain reachable."""
         return self.active_subagent_count() > 0
 
+    def _has_ancestor_in(self, session_id: str, ancestors: set[str]) -> bool:
+        """Whether any ancestor of *session_id* in the registry is in *ancestors*."""
+        return not ancestors.isdisjoint(self.subagent_ancestors(session_id))
+
+    def subagent_subtree_settled(self, session_id: str) -> bool:
+        """Whether *session_id*'s known subtree has nothing left to refresh.
+
+        ``True`` when the node is known, isn't running, and no known descendant
+        is running, so a poll can skip re-fetching its children. Unknown nodes
+        return ``False`` so their subtree is discovered at least once.
+        """
+        node = self._subagents.get(session_id)
+        if node is None:
+            return False
+        now = self._monotonic()
+        if self._subagent_active(node, now):
+            return False
+        return not any(
+            self._subagent_active(other, now)
+            and session_id in self.subagent_ancestors(other.session_id)
+            for other in self._subagents.values()
+        )
+
+    def subagent_ancestors(self, session_id: str) -> set[str]:
+        """Return the known ancestors of *session_id* in the registry, excluding itself."""
+        out: set[str] = set()
+        node = self._subagents.get(session_id)
+        while node is not None and node.parent_id is not None and node.parent_id not in out:
+            out.add(node.parent_id)
+            node = self._subagents.get(node.parent_id)
+        return out
+
     def has_any_subagents(self) -> bool:
         """True when ANY sub-agent node exists — active OR finished. Gates the
         ↓ selector + its toolbar hint, which stay available after children
@@ -3369,7 +3439,7 @@ class TerminalHost:
 
     def _subagent_status_label(self, node: _SubagentNode) -> str:
         """Collapse a node to a short status word, mirroring the web UI
-        ``childStatus`` precedence (``ap-web SubagentsPanel.tsx``):
+        ``childStatus`` precedence (``web SubagentsPanel.tsx``):
 
         1. ``pending_elicitations > 0`` → ``Needs response`` (outranks busy: a
            sub-agent parked on an approval needs the user, not a generic badge).

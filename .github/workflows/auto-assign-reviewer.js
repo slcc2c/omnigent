@@ -2,12 +2,17 @@
 // FORK PRs authored by a NON-maintainer, preferring the owners of the area(s)
 // the PR touches.
 //
-// Ownership comes from .github/reviewers (a custom, non-magic path -- NOT
+// `assignment_paused` excludes logins from this workflow's reviews and assignments.
+// Ownership comes from .github/areas.json (a custom, non-magic path -- NOT
 // .github/CODEOWNERS -- so GitHub's native CODEOWNERS auto-request never fires;
 // this action is the sole assigner). The candidate pool is the union of owners
 // for the PR's changed files; if the PR touches no listed path, it falls back to
 // the full set of handles in the file. Maintainers not listed there are never in
 // rotation.
+//
+// An optional prior step may write an LLM area-fit ranking (see
+// auto-assign-reviewer.yml); it can only REORDER the candidate pool above (the
+// allowlist), and if absent selection is pure load-balancing.
 //
 // Scope guard: assignment runs only when the PR is from a fork AND the author is
 // not in .github/MAINTAINER. Non-fork / collaborator / maintainer PRs are left
@@ -17,7 +22,7 @@
 // "Balance in general": picks are the candidates with the fewest CURRENTLY open
 // review requests across the repo (random tie-break) -- stateless fairness.
 //
-// Only handles drawn from .github/reviewers are ever removed when reconciling,
+// Only handles drawn from .github/areas.json are ever removed when reconciling,
 // so a manually-added reviewer outside that set is left untouched.
 //
 // Linked-issue sync: the PR's linked ("closes #N") issues are consulted so the
@@ -27,6 +32,15 @@
 //     area pick) -- "the person who owns the issue reviews the fix".
 //   - Whoever ends up the reviewer is then assigned onto any linked issue that
 //     has NO assignee yet, so an unowned issue inherits the PR's reviewer.
+// The workflow also fires on `edited` so a `closes #N` link added AFTER open
+// (e.g. a PR opened with a stub body, then filled in) is not missed. On an
+// `edited` event the action is PROMOTE-ONLY: it adopts a linked-issue assignee
+// if there now is one, and otherwise leaves the existing pick untouched -- it
+// won't re-run the load-balanced fallback on top of a chosen reviewer, so an
+// unrelated edit can't thrash it. The one exception: if the PR has NO managed
+// reviewer yet (the `opened` run may have been cancelled mid-assignment by this
+// edit under cancel-in-progress), the edit DOES fall through to the pick, so a
+// PR is never left unassigned. See the guard in the body.
 // Adoption is restricted to the managed reviewers pool (not the wider MAINTAINER
 // set) so an adopted reviewer is always removable by the reconcile step -- a
 // MAINTAINER not in the pool would be unremovable and could break the "exactly
@@ -74,20 +88,29 @@ module.exports = async ({ github, context, core }) => {
     return;
   }
 
-  // --- Parse .github/reviewers into ordered (prefix -> owners) rules + the pool.
-  const text = fs.readFileSync(".github/reviewers", "utf8");
+  // --- Parse .github/areas.json into ordered (prefix -> owners) rules + the pool.
+  // areas.json is the single source of truth for both this action and issue
+  // triage. Each area lists file-prefix `paths` and `owners`; we flatten to one
+  // rule per path, preserving document order so "last matching rule wins per
+  // file" (below) is controllable -- broad prefixes (e.g. `ap-web/`) are listed
+  // before their more-specific children (`ap-web/ios/`). JSON (not YAML) because
+  // the github-script sandbox has no YAML parser.
+  // REVIEWER_AREAS_FILE lets the unit test pin a frozen fixture so the logic
+  // tests don't churn every time real ownership in .github/areas.json changes
+  // (areas.test.js validates the real file). Defaults to the real file.
+  const areasFile = process.env.REVIEWER_AREAS_FILE || ".github/areas.json";
+  const config = JSON.parse(fs.readFileSync(areasFile, "utf8"));
+  const paused = new Set((config.assignment_paused || []).map((u) => u.toLowerCase()));
+  const areas = config.areas;
   const rules = []; // { prefix, owners: [logins] }  (path rules only)
   const poolSet = new Map(); // lc -> original-case
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (!line.startsWith("/")) continue;
-    const [pat, ...toks] = line.split(/\s+/);
-    const owners = toks
-      .filter((t) => t.startsWith("@") && !t.includes("/"))
-      .map((t) => t.slice(1));
+  for (const area of areas) {
+    const owners = (area.owners || []).filter((u) => !paused.has(u.toLowerCase()));
     owners.forEach((o) => poolSet.set(o.toLowerCase(), o));
-    // `/dir/` -> match files under `dir/`
-    rules.push({ prefix: pat.replace(/^\//, ""), owners });
+    for (const p of area.paths || []) {
+      // `dir/` or `dir/file_` -> match files whose path startsWith the prefix.
+      rules.push({ prefix: p.replace(/^\//, ""), owners });
+    }
   }
   const managed = new Set([...poolSet.keys()]); // everyone this action can manage
 
@@ -114,6 +137,30 @@ module.exports = async ({ github, context, core }) => {
     core.info("No eligible candidates; nothing to do.");
     return;
   }
+
+  // --- LLM area-fit ranking (optional, advisory). A trusted prior step
+  // (auto-assign-reviewer.yml) may write a ranked list of logins to
+  // REVIEWER_RANK_FILE from the area definitions + the changed-file list. It can
+  // ONLY reorder the candidate pool computed above -- a login not already a
+  // candidate is ignored -- so the LLM can never route a PR to someone who does
+  // not own a touched area (the .github/areas.json allowlist). If the file is
+  // absent or unparseable (gateway down, no creds, malformed), rankOf is empty
+  // and selection falls back to pure load-balancing -- i.e. today's behavior.
+  const rank = new Map(); // lc -> 0-based rank (lower = preferred)
+  try {
+    const rankFile = process.env.REVIEWER_RANK_FILE || "/tmp/reviewer_rank.json";
+    const ranked = JSON.parse(fs.readFileSync(rankFile, "utf8"));
+    if (Array.isArray(ranked)) {
+      ranked.forEach((u, i) => {
+        if (typeof u === "string" && !rank.has(u.toLowerCase()))
+          rank.set(u.toLowerCase(), i);
+      });
+      if (rank.size) core.info(`Applying LLM area-fit ranking: [${ranked.join(", ")}]`);
+    }
+  } catch (e) {
+    core.info(`No usable reviewer ranking (${e.code || e.message}); using load only.`);
+  }
+  const rankOf = (u) => (rank.has(u.toLowerCase()) ? rank.get(u.toLowerCase()) : Infinity);
 
   // --- Linked ("closes #N") issues for this PR, via GraphQL (the REST PR
   // payload doesn't carry them). Same-repo only. A failure here must not block
@@ -148,7 +195,7 @@ module.exports = async ({ github, context, core }) => {
     core.warning(`Could not read linked issues; proceeding without them: ${e.message}`);
   }
 
-  // Linked-issue assignees who are in the .github/reviewers pool -> adopt as
+  // Linked-issue assignees who are in the .github/areas.json pool -> adopt as
   // the reviewer. Restricted to the MANAGED pool (not the wider MAINTAINER set)
   // on purpose: an adopted reviewer must be removable by the reconcile step
   // below (which only touches `managed` handles), or a reopened PR could end up
@@ -159,6 +206,42 @@ module.exports = async ({ github, context, core }) => {
   const issueReviewers = [
     ...new Set(linkedIssues.flatMap((li) => li.assignees)),
   ].filter((u) => managed.has(u.toLowerCase()) && u.toLowerCase() !== author);
+
+  // On an `edited` event, act ONLY to adopt a linked-issue assignee -- the case
+  // where a PR is opened with a stub body and the real description (carrying the
+  // `closes #N` link) is pasted in seconds later, after this workflow already
+  // ran on `opened` and saw no linked issue. A linked-issue assignee is a "more
+  // matched" reviewer than the load-balanced area pick, so it may override the
+  // current one; but with nothing to adopt, normally leave the existing
+  // reviewer/assignee untouched rather than re-running the load-balanced
+  // fallback -- otherwise a routine title/body edit would thrash a
+  // deliberately-chosen reviewer.
+  //
+  // EXCEPTION: if the PR currently has NO managed pick, don't bail -- fall
+  // through to the load-balanced pick. Under `cancel-in-progress: true` this
+  // same edit can cancel the still-running `opened` job before it assigned
+  // anyone (its LLM ranking step is network-bound and slow); bailing here would
+  // then leave the PR permanently unassigned. Skipping only when a managed pick
+  // is already in place preserves the anti-thrash intent (there is nothing to
+  // thrash when none is set) while guaranteeing every PR gets one.
+  //
+  // "Managed pick" checks BOTH requested reviewers and assignees: GitHub drops a
+  // reviewer from `requested_reviewers` once they submit a review, but leaves
+  // them in `assignees` (the two are kept in sync when we assign). Checking only
+  // reviewers would treat a post-review edit as "nothing set" and re-request /
+  // reshuffle -- the exact thrash this guard prevents -- so the assignee, which
+  // survives review, is the durable signal.
+  const action = context.payload && context.payload.action;
+  if (action === "edited" && issueReviewers.length === 0) {
+    const hasManagedPick =
+      (pr.requested_reviewers || []).some((r) => managed.has((r.login || "").toLowerCase())) ||
+      (pr.assignees || []).some((a) => managed.has((a.login || "").toLowerCase()));
+    if (hasManagedPick) {
+      core.info("Edited event, nothing to adopt, managed reviewer/assignee already set; leaving reviewer/assignee unchanged.");
+      return;
+    }
+    core.info("Edited event, nothing to adopt and no managed reviewer/assignee set (opened run may have been cancelled); assigning the load-balanced pick.");
+  }
 
   // --- Global open-review load (stateless fairness signal).
   const openPRs = await github.paginate(github.rest.pulls.list, {
@@ -175,20 +258,17 @@ module.exports = async ({ github, context, core }) => {
     }
   const loadOf = (u) => load.get(u.toLowerCase()) || 0;
 
-  // Helper: take the N lowest-load from a list, random tie-break within a tier.
+  // Helper: take the N most-preferred from a list. Sort key is (load, rank,
+  // random): fewest open review requests first so workload stays balanced;
+  // LLM area-fit rank breaks ties within the same load bucket; a pre-rolled
+  // random value breaks any remaining tie. The `!==` guards avoid subtracting
+  // two Infinities (which would be NaN).
   const takeLowest = (list, n) => {
-    const byTier = {};
-    for (const u of list) (byTier[loadOf(u)] ||= []).push(u);
-    const out = [];
-    for (const k of Object.keys(byTier).map(Number).sort((a, b) => a - b)) {
-      const shuffled = byTier[k]
-        .map((v) => [Math.random(), v])
-        .sort((a, b) => a[0] - b[0])
-        .map(([, v]) => v);
-      for (const u of shuffled) if (out.length < n) out.push(u);
-      if (out.length >= n) break;
-    }
-    return out;
+    const keyed = list.map((u) => ({ u, r: rankOf(u), l: loadOf(u), j: Math.random() }));
+    keyed.sort((a, b) =>
+      a.l !== b.l ? a.l - b.l : a.r !== b.r ? a.r - b.r : a.j - b.j
+    );
+    return keyed.slice(0, n).map((x) => x.u);
   };
 
   // Desired reviewer. A maintainer already assigned to a linked issue wins

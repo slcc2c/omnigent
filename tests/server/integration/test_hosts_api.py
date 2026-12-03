@@ -5,58 +5,58 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from asgiref.testing import ApplicationCommunicator
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_HARNESS_ACCOUNTS,
+    CAP_HARNESS_LOGIN,
+    CAP_LONG_SESSION_MESSAGES,
+    HARNESS_NOT_CONFIGURED_ERROR_CODE,
+    WORKSPACE_MISSING_ERROR_CODE,
     HostHelloFrame,
     HostLaunchRunnerResultFrame,
+    HostProbeAccountsFrame,
+    decode_host_frame,
     encode_host_frame,
 )
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.hosts import create_hosts_router
+from omnigent.server.routes.skills import create_skills_router
+from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+from tests.budgets import budget
+from tests.server.helpers import websocket_scope as _websocket_scope
 
 pytestmark = pytest.mark.asyncio
 
-_HOST_ID = "host_api_test"
-
-
-def _websocket_scope(path: str) -> dict[str, object]:
-    """Build an ASGI WebSocket scope.
-
-    :param path: WebSocket path.
-    :returns: Minimal ASGI WebSocket scope.
-    """
-    return {
-        "type": "websocket",
-        "asgi": {"version": "3.0"},
-        "scheme": "ws",
-        "path": path,
-        "raw_path": path.encode("ascii"),
-        "query_string": b"",
-        "headers": [],
-        "client": ("127.0.0.1", 50000),
-        "server": ("testserver", 80),
-        "subprotocols": [],
-    }
+_HOST_ID = "33296f9b15e02671c34e013dd711407e"
+# Binding persistence can exceed two seconds under parallel CI load.
+# A receive timeout cancels the ASGI app and disconnects the fake host.
+_LAUNCH_FRAME_TIMEOUT_S = 10.0
 
 
 def _make_hello(
     name: str = "test-laptop",
     configured_harnesses: dict[str, bool | str] | None = None,
+    gateway_inference: dict[str, bool] | None = None,
+    harness_accounts: dict[str, dict[str, object]] | None = None,
+    capabilities: list[str] | None = None,
 ) -> str:
     """Encode a HostHelloFrame for tests.
 
@@ -64,6 +64,9 @@ def _make_hello(
     :param configured_harnesses: Per-harness readiness map to report,
         e.g. ``{"claude-sdk": True}``; ``None`` mimics an older host
         that doesn't report it.
+    :param gateway_inference: Per-harness AI-Gateway-backed inference map to
+        report, e.g. ``{"claude-native": True}``; ``None`` mimics a host that
+        doesn't report it.
     :returns: JSON-encoded hello frame.
     """
     return encode_host_frame(
@@ -72,6 +75,9 @@ def _make_hello(
             frame_protocol_version=1,
             name=name,
             configured_harnesses=configured_harnesses,
+            gateway_inference=gateway_inference,
+            harness_accounts=harness_accounts,
+            capabilities=capabilities or [],
         )
     )
 
@@ -85,18 +91,58 @@ def host_api_app(
     :param db_uri: SQLite URI from the shared fixture.
     :returns: Tuple of (app, registry, host_store, conv_store).
     """
+    return _build_host_api_app(db_uri)
+
+
+def _build_host_api_app(
+    db_uri: str,
+    *,
+    harness_install: bool | Callable[[], bool] | None = None,
+) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore]:
+    """Build one replica's app over *db_uri*.
+
+    Separate from the fixture so a test can stand up a SECOND replica on the
+    same database — a server restart, which keeps every host row but starts with
+    an empty registry.
+
+    :param db_uri: SQLite URI from the shared fixture.
+    :param harness_install: Optional harness-repair feature override.
+    :returns: Tuple of (app, registry, host_store, conv_store).
+    """
     registry = HostRegistry()
     host_store = HostStore(db_uri)
+    registry.launch_authorizer = host_store.admit_launch
     conv_store = SqlAlchemyConversationStore(db_uri)
     app = FastAPI()
     app.include_router(
-        create_host_tunnel_router(registry, host_store),
+        create_host_tunnel_router(
+            registry,
+            host_store,
+            harness_install=False if harness_install is None else harness_install,
+        ),
         prefix="/v1",
     )
     app.include_router(
-        create_hosts_router(registry, host_store, conv_store),
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            harness_install=harness_install,
+        ),
         prefix="/v1",
     )
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_omnigent_error(
+        request: Request,
+        exc: OmnigentError,
+    ) -> JSONResponse:
+        """Convert application errors to structured JSON responses."""
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
     return app, registry, host_store, conv_store
 
 
@@ -106,6 +152,9 @@ async def _connect_host(
     host_id: str = _HOST_ID,
     name: str = "test-laptop",
     configured_harnesses: dict[str, bool | str] | None = None,
+    gateway_inference: dict[str, bool] | None = None,
+    harness_accounts: dict[str, dict[str, object]] | None = None,
+    capabilities: list[str] | None = None,
 ) -> ApplicationCommunicator:
     """Connect a mock host via WebSocket tunnel.
 
@@ -115,16 +164,27 @@ async def _connect_host(
     :param name: Host name for the hello frame.
     :param configured_harnesses: Readiness map for the hello frame,
         e.g. ``{"codex": False}``; ``None`` mimics an older host.
+    :param gateway_inference: Gateway-inference map for the hello frame,
+        e.g. ``{"codex": True}``; ``None`` mimics a host that doesn't report it.
     :returns: Connected ASGI communicator.
     """
     path = f"/v1/hosts/{host_id}/tunnel"
     comm = ApplicationCommunicator(app, _websocket_scope(path))
     await comm.send_input({"type": "websocket.connect"})
-    accepted = await comm.receive_output(timeout=1.0)
+    accepted = await comm.receive_output(timeout=budget(1.0))
     assert accepted["type"] == "websocket.accept"
 
     await comm.send_input(
-        {"type": "websocket.receive", "text": _make_hello(name, configured_harnesses)},
+        {
+            "type": "websocket.receive",
+            "text": _make_hello(
+                name,
+                configured_harnesses,
+                gateway_inference,
+                harness_accounts,
+                capabilities,
+            ),
+        },
     )
     while registry.get(host_id) is None:
         await asyncio.sleep(0.01)
@@ -192,12 +252,12 @@ async def test_list_hosts_reports_sandbox_provider_for_managed_host(
     """
     app, _reg, host_store, _cs = host_api_app
     host_store.register_managed_host(
-        host_id="host_managed_sb",
+        host_id="b8a8862c405a01143b4373e2b155b02a",
         name="sandbox-host",
         # Auth is disabled in this fixture, so list_hosts resolves the
         # caller to the reserved "local" owner — the managed host must
         # belong to it to be visible.
-        owner="local",
+        user_id="local",
         token="launch-token-secret",
         provider="modal",
         sandbox_id="sb-12345",
@@ -214,7 +274,7 @@ async def test_list_hosts_reports_sandbox_provider_for_managed_host(
         "Either register_managed_host didn't persist or the owner "
         "filter excluded it."
     )
-    assert hosts[0]["host_id"] == "host_managed_sb"
+    assert hosts[0]["host_id"] == "b8a8862c405a01143b4373e2b155b02a"
     # Pre-registered managed hosts start offline until the in-sandbox
     # host process dials the tunnel.
     assert hosts[0]["status"] == "offline"
@@ -298,6 +358,224 @@ async def test_hosts_api_configured_harnesses_null_for_older_host(
     assert resp.json()["hosts"][0]["configured_harnesses"] is None
 
 
+async def test_harness_accounts_are_live_only_and_login_support_is_explicit(
+    db_uri: str,
+) -> None:
+    """Account PII follows the local tunnel and is never read from the host row."""
+    app, registry, _hs, _cs = _build_host_api_app(db_uri, harness_install=True)
+    _comm = await _connect_host(
+        app,
+        registry,
+        configured_harnesses={"codex": True},
+        harness_accounts={"codex": {"kind": "chatgpt", "email": "person@example.test"}},
+        capabilities=[CAP_HARNESS_ACCOUNTS, CAP_HARNESS_LOGIN],
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        connected = (await client.get("/v1/hosts")).json()["hosts"][0]
+    assert connected["harness_accounts"] == {
+        "codex": {"kind": "chatgpt", "email": "person@example.test"}
+    }
+    assert connected["harness_accounts_supported"] is True
+    assert connected["harness_login_supported"] is True
+
+    other_app, _other_registry, _other_store, _other_conversations = _build_host_api_app(
+        db_uri, harness_install=True
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=other_app), base_url="http://test"
+    ) as client:
+        disconnected = (await client.get("/v1/hosts")).json()["hosts"][0]
+        detail = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+    assert "harness_accounts" not in disconnected
+    assert "harness_accounts" not in detail
+    assert disconnected["harness_accounts_supported"] is False
+    assert detail["harness_accounts_supported"] is False
+    assert disconnected["harness_login_supported"] is False
+    assert detail["harness_login_supported"] is False
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "supported"),
+    [([CAP_LONG_SESSION_MESSAGES], True), ([], False)],
+    ids=["current-host", "older-host"],
+)
+async def test_long_session_message_support_follows_the_live_host(
+    db_uri: str, capabilities: list[str], supported: bool
+) -> None:
+    """Automation forms size instructions by what the polling host's runners accept."""
+    app, registry, _hs, _cs = _build_host_api_app(db_uri)
+    _comm = await _connect_host(app, registry, capabilities=capabilities)
+    other_app, _other_registry, _other_store, _other_conversations = _build_host_api_app(db_uri)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = (await client.get("/v1/hosts")).json()["hosts"][0]
+        detail = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+    async with AsyncClient(
+        transport=ASGITransport(app=other_app), base_url="http://test"
+    ) as client:
+        unverified = (await client.get("/v1/hosts")).json()["hosts"][0]
+
+    assert listed["long_session_messages_supported"] is supported
+    assert detail["long_session_messages_supported"] is supported
+    # A replica without the tunnel can't confirm support.
+    assert unverified["long_session_messages_supported"] is False
+
+
+@pytest.mark.parametrize(
+    ("harness_install", "capabilities", "expects_probe"),
+    [
+        (True, [CAP_HARNESS_ACCOUNTS], True),
+        (lambda: True, [CAP_HARNESS_ACCOUNTS], True),
+        (False, [CAP_HARNESS_ACCOUNTS], False),
+        (lambda: False, [CAP_HARNESS_ACCOUNTS], False),
+        (True, [], False),
+    ],
+    ids=["on", "callable-on", "off", "callable-off", "old-host"],
+)
+async def test_connect_requests_accounts_only_when_enabled_and_supported(
+    db_uri: str,
+    harness_install: bool | Callable[[], bool],
+    capabilities: list[str],
+    expects_probe: bool,
+) -> None:
+    """Registration stays non-blocking and only enabled capable hosts are probed."""
+    app, registry, _host_store, _conversations = _build_host_api_app(
+        db_uri,
+        harness_install=harness_install,
+    )
+    comm = await _connect_host(app, registry, capabilities=capabilities)
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    for _ in range(20):
+        if conn.pending_harness_account_probes:
+            break
+        await asyncio.sleep(0.01)
+
+    assert bool(conn.pending_harness_account_probes) is expects_probe
+    if expects_probe:
+        output = await comm.receive_output(timeout=1)
+        assert output["type"] == "websocket.send"
+        assert isinstance(decode_host_frame(output["text"]), HostProbeAccountsFrame)
+
+
+async def test_hosts_api_surfaces_gateway_inference(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """
+    Verify the gateway-inference map a host reports in its hello is held in
+    memory and surfaced by both GET /v1/hosts and GET /v1/hosts/{id}.
+
+    This is the signal the web UI gates Smart Routing on. If it is dropped
+    anywhere along hello → host registry → hosts route, the UI would offer
+    Smart Routing on a host whose apply layer cannot work.
+    """
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(
+        app,
+        registry,
+        configured_harnesses={"claude-native": True, "codex": True},
+        gateway_inference={"claude-native": True, "codex": False},
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listing = await client.get("/v1/hosts")
+        single = await client.get(f"/v1/hosts/{_HOST_ID}")
+
+    assert listing.status_code == 200
+    assert listing.json()["hosts"][0]["gateway_inference"] == {
+        "claude-native": True,
+        "codex": False,
+    }
+    assert single.status_code == 200
+    assert single.json()["gateway_inference"] == {"claude-native": True, "codex": False}
+
+
+async def test_hosts_api_gateway_inference_null_for_older_host(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """
+    Verify a host that never reported gateway inference lists with
+    ``gateway_inference`` null — unknown, never ``{}``.
+
+    ``{}`` would gate Smart Routing away from every old host; ``null`` is the
+    contract the web helper keys on to leave it enabled.
+    """
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(app, registry)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listing = await client.get("/v1/hosts")
+        single = await client.get(f"/v1/hosts/{_HOST_ID}")
+
+    assert listing.status_code == 200
+    assert listing.json()["hosts"][0]["gateway_inference"] is None
+    assert single.status_code == 200
+    assert single.json()["gateway_inference"] is None
+
+
+async def test_gateway_inference_reconverges_after_a_server_restart(
+    db_uri: str,
+) -> None:
+    """
+    Verify a restarted server re-learns gateway backing from the reconnect, with
+    no database state behind it, and that router selection follows.
+
+    The restart→unknown window is the cost of holding the map in memory, so it
+    has to be bounded by the handshake: while the fresh replica has no report,
+    the unknown-is-backed rule keeps the external router in play; the moment the
+    host reconnects and re-reports "claude is off-gateway", selection drops back
+    to the built-in judge — permanently, with nothing to migrate or backfill.
+    """
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+    from omnigent.server.routing_backend import RoutingBackends, gateway_backs_all, select_router
+
+    external = object()
+    local = object()
+    backends = RoutingBackends(external=external, local=local)  # type: ignore[arg-type]
+
+    def _source(host: object) -> str | None:
+        choice = select_router(
+            backends, gateway_backed=gateway_backs_all(host, ("claude-native",))
+        )
+        return choice.source if choice is not None else None
+
+    app, registry, host_store, _cs = _build_host_api_app(db_uri)
+    set_server_host_registry(registry)
+    try:
+        comm = await _connect_host(app, registry, gateway_inference={"claude-native": False})
+        host = host_store.get_host(_HOST_ID)
+        assert host is not None
+        assert _source(host) == "oss-llm"
+
+        # Restart: the hosts row survives, every in-memory report is gone.
+        with contextlib.suppress(Exception):
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        restarted_app, restarted_registry, restarted_store, _cs2 = _build_host_api_app(db_uri)
+        set_server_host_registry(restarted_registry)
+        restarted_host = restarted_store.get_host(_HOST_ID)
+        assert restarted_host is not None
+        assert restarted_registry.gateway_inference(_HOST_ID) is None
+        assert _source(restarted_host) == "databricks-aigw"
+
+        # The host reconnects and re-reports; the replica converges.
+        _recomm = await _connect_host(
+            restarted_app,
+            restarted_registry,
+            gateway_inference={"claude-native": False},
+        )
+        assert restarted_registry.gateway_inference(_HOST_ID) == {"claude-native": False}
+        assert _source(restarted_host) == "oss-llm"
+
+        async with AsyncClient(
+            transport=ASGITransport(app=restarted_app), base_url="http://test"
+        ) as client:
+            single = await client.get(f"/v1/hosts/{_HOST_ID}")
+        assert single.json()["gateway_inference"] == {"claude-native": False}
+    finally:
+        set_server_host_registry(None)
+
+
 async def test_get_host_404(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
 ) -> None:
@@ -306,7 +584,7 @@ async def test_get_host_404(
     """
     app, _reg, _hs, _cs = host_api_app
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.get("/v1/hosts/host_nonexistent")
+        resp = await client.get("/v1/hosts/aababcc3941edb738172734a9ab7bb8c")
     assert resp.status_code == 404
 
 
@@ -400,8 +678,26 @@ async def test_list_hosts_reports_offline_after_disconnect(
     assert get_resp.json()["status"] == "offline"
 
 
+@pytest.mark.parametrize(
+    "nested,enabled,policy,previous_host,expected_status",
+    [
+        (False, True, "current_host", None, 200),
+        (False, True, "current_host", "3" * 32, 200),
+        (True, True, "current_host", _HOST_ID, 200),
+        (True, True, "any_host", "3" * 32, 200),
+        (True, True, "current_host", "3" * 32, 403),
+        (True, True, "current_host_or_new_sandbox", "3" * 32, 403),
+        (True, False, "current_host", "3" * 32, 200),
+    ],
+)
 async def test_launch_runner_happy_path(
-    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    nested: bool,
+    enabled: bool,
+    policy: str,
+    previous_host: str | None,
+    expected_status: int,
 ) -> None:
     """
     Verify the full launch flow: host receives launch frame, responds
@@ -410,10 +706,19 @@ async def test_launch_runner_happy_path(
     If the host never receives the frame, the send_text path is broken.
     If the future doesn't resolve, the receive loop routing is broken.
     """
-    app, registry, _hs, conv_store = host_api_app
+    monkeypatch.setenv("OMNIGENT_FEATURES", "sibling_sessions" if enabled else "-sibling_sessions")
+    app, registry, _hs, conv_store = _build_host_api_app(db_uri)
+    app.state.sibling_session_destinations = lambda: SiblingSessionDestinations(policy)
     comm = await _connect_host(app, registry)
 
-    conv = conv_store.create_conversation(agent_id=None)
+    conv = conv_store.create_conversation(
+        agent_id=None, host_id=previous_host, workspace="/tmp/source" if previous_host else None
+    )
+    if nested:
+        source = conv_store.create_conversation(
+            agent_id=None, host_id=previous_host, workspace="/tmp/source"
+        )
+        conv_store.add_new_sibling(source.id, conv.id, user_id=None)
 
     async def _respond_to_launch() -> None:
         """Read the launch frame from the host's outbound queue and respond."""
@@ -424,7 +729,7 @@ async def test_launch_runner_happy_path(
         from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
 
         for _ in range(20):
-            output = await comm.receive_output(timeout=2.0)
+            output = await comm.receive_output(timeout=budget(_LAUNCH_FRAME_TIMEOUT_S))
             if output["type"] != "websocket.send":
                 continue
             frame = decode_host_frame(output["text"])
@@ -442,7 +747,7 @@ async def test_launch_runner_happy_path(
                 return
         raise AssertionError("Host never received launch frame")
 
-    responder = asyncio.create_task(_respond_to_launch())
+    responder = asyncio.create_task(_respond_to_launch()) if expected_status == 200 else None
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
@@ -453,7 +758,18 @@ async def test_launch_runner_happy_path(
             },
         )
 
-    await responder
+    if responder is not None:
+        await responder
+
+    assert resp.status_code == expected_status, resp.text
+    if expected_status == 403:
+        unchanged = conv_store.get_conversation(conv.id)
+        assert unchanged is not None and unchanged.runner_id is None
+        assert unchanged.host_id == previous_host
+        assert unchanged.family_id == source.id
+        assert "server policy" in resp.text
+        assert registry.get(_HOST_ID).outbound_queue.empty()
+        return
 
     assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
     data = resp.json()
@@ -470,22 +786,63 @@ async def test_launch_runner_happy_path(
     assert updated_conv.host_id == _HOST_ID, "host_id should be written to the session row"
 
 
-async def test_launch_runner_harness_not_configured_returns_412(
-    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+@pytest.mark.parametrize(
+    (
+        "wire_error_code",
+        "launch_error",
+        "expected_status",
+        "expected_error_code",
+        "expected_fragment",
+    ),
+    [
+        (
+            HARNESS_NOT_CONFIGURED_ERROR_CODE,
+            "harness 'codex' is not configured — run `omnigent setup`",
+            412,
+            HARNESS_NOT_CONFIGURED_ERROR_CODE,
+            "omnigent setup",
+        ),
+        (
+            WORKSPACE_MISSING_ERROR_CODE,
+            "runner log tail: SECRET_TOKEN\nforged workspace failure",
+            410,
+            WORKSPACE_MISSING_ERROR_CODE,
+            "workspace path does not exist: /tmp/test-workspace",
+        ),
+        (
+            None,
+            "workspace path does not exist: /tmp/test-workspace",
+            410,
+            WORKSPACE_MISSING_ERROR_CODE,
+            "workspace path does not exist: /tmp/test-workspace",
+        ),
+    ],
+)
+@pytest.mark.parametrize("nested", [False, True])
+async def test_launch_runner_categorical_failure_returns_specific_status(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    nested: bool,
+    wire_error_code: str | None,
+    launch_error: str,
+    expected_status: int,
+    expected_error_code: str,
+    expected_fragment: str,
 ) -> None:
     """
-    Verify the dedicated launch endpoint maps a host refusal carrying
-    error_code='harness_not_configured' to a 412 with the specific
-    error code (parity with POST /v1/sessions), after rolling back
-    the runner bind.
+    Verify the dedicated endpoint maps safe categorical host refusals
+    to a specific status and code, after rolling back the runner bind.
 
     If this degrades to the generic 502, the client loses the
-    machine-readable code (and the `omnigent setup` hint) on the
-    fork-resume relaunch path.
+    machine-readable cause on the fork-resume relaunch path. For a
+    missing workspace, the message must be rebuilt from the authorized
+    request path rather than reflecting arbitrary host output.
     """
     from omnigent.errors import OmnigentError
 
-    app, registry, _hs, conv_store = host_api_app
+    monkeypatch.setenv("OMNIGENT_FEATURES", "sibling_sessions")
+    app, registry, _hs, conv_store = _build_host_api_app(db_uri)
+    app.state.sibling_session_destinations = lambda: SiblingSessionDestinations.CURRENT_HOST
 
     # The bare test app has no exception handlers; register the same
     # OmnigentError → JSON handler create_app installs (app.py), so the
@@ -506,13 +863,28 @@ async def test_launch_runner_harness_not_configured_returns_412(
 
     comm = await _connect_host(app, registry)
     conv = conv_store.create_conversation(agent_id=None)
+    if nested:
+        conv_store.set_host_id(conv.id, _HOST_ID, workspace="/tmp/source")
+        source = conv_store.create_conversation(agent_id=None)
+        conv_store.add_new_sibling(source.id, conv.id, user_id=None)
+        profiles = SandboxProfileStore(conv_store)
+        snapshot = {
+            "provider": "test",
+            "id": "build",
+            "revision": "v1",
+            "name": "Build",
+            "description": "",
+            "user_id": RESERVED_USER_LOCAL,
+            "workspace_id": 0,
+        }
+        profiles.bind_session(conv.id, snapshot)
 
     async def _refuse_launch() -> None:
-        """Reply 'failed' with the structured harness error code."""
+        """Reply ``failed`` with the parameterized structured code."""
         from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
 
         for _ in range(20):
-            output = await comm.receive_output(timeout=2.0)
+            output = await comm.receive_output(timeout=budget(_LAUNCH_FRAME_TIMEOUT_S))
             if output["type"] != "websocket.send":
                 continue
             frame = decode_host_frame(output["text"])
@@ -524,8 +896,8 @@ async def test_launch_runner_harness_not_configured_returns_412(
                             HostLaunchRunnerResultFrame(
                                 request_id=frame.request_id,
                                 status="failed",
-                                error=("harness 'codex' is not configured — run `omnigent setup`"),
-                                error_code="harness_not_configured",
+                                error=launch_error,
+                                error_code=wire_error_code,
                             )
                         ),
                     },
@@ -541,18 +913,35 @@ async def test_launch_runner_harness_not_configured_returns_412(
         )
     await responder
 
-    # 412 with the machine-readable code — not the generic 502.
-    assert resp.status_code == 412, f"Expected 412, got {resp.status_code}: {resp.text}"
+    # A specific client status with the machine-readable code, not the generic 502.
+    assert resp.status_code == expected_status, (
+        f"Expected {expected_status}, got {resp.status_code}: {resp.text}"
+    )
     body = resp.json()
-    assert body["error"]["code"] == "harness_not_configured"
-    assert "omnigent setup" in body["error"]["message"]
+    assert body["error"]["code"] == expected_error_code
+    assert expected_fragment in body["error"]["message"]
+    if expected_error_code == WORKSPACE_MISSING_ERROR_CODE:
+        assert body["error"]["message"] == (
+            "host failed to launch runner: workspace path does not exist: /tmp/test-workspace"
+        )
+        assert "SECRET_TOKEN" not in body["error"]["message"]
+        assert "forged workspace failure" not in body["error"]["message"]
 
-    # _rollback_failed_launch ran: the session is fully unbound so a
-    # retry after `omnigent setup` starts clean.
     updated = conv_store.get_conversation(conv.id)
     assert updated is not None
     assert updated.runner_id is None, "failed launch must unbind runner_id"
-    assert updated.host_id is None, "failed launch must unbind host_id"
+    assert updated.host_id == (_HOST_ID if nested else None)
+    if nested:
+        assert updated.workspace == "/tmp/source"
+        assert profiles.get_session_snapshot(conv.id) == snapshot
+        responder = asyncio.create_task(_refuse_launch())
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            retry = await client.post(
+                f"/v1/hosts/{_HOST_ID}/runners",
+                json={"session_id": conv.id, "workspace": "/tmp/test-workspace"},
+            )
+        await responder
+        assert retry.status_code == expected_status, retry.text
 
 
 async def test_launch_runner_409_host_offline(
@@ -578,8 +967,10 @@ async def test_launch_runner_409_host_offline(
     assert resp.status_code == 409
 
 
+@pytest.mark.parametrize("cross_host", [False, True])
 async def test_launch_runner_400_already_bound(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    cross_host: bool,
 ) -> None:
     """
     Verify launch returns 400 when the session already has a runner.
@@ -594,6 +985,8 @@ async def test_launch_runner_400_already_bound(
         agent_id=None,
         runner_id="runner_existing",
     )
+    if cross_host:
+        conv_store.set_host_id(conv.id, "3" * 32, workspace="/tmp/source")
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
@@ -601,6 +994,9 @@ async def test_launch_runner_400_already_bound(
             json={"session_id": conv.id, "workspace": "/tmp"},
         )
     assert resp.status_code == 400
+    unchanged = conv_store.get_conversation(conv.id)
+    assert unchanged.runner_id == "runner_existing"
+    assert unchanged.host_id == ("3" * 32 if cross_host else None)
 
 
 async def test_launch_runner_404_unknown_host(
@@ -614,7 +1010,7 @@ async def test_launch_runner_404_unknown_host(
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
-            "/v1/hosts/host_nonexistent/runners",
+            "/v1/hosts/aababcc3941edb738172734a9ab7bb8c/runners",
             json={"session_id": conv.id, "workspace": "/tmp"},
         )
     assert resp.status_code == 404
@@ -683,6 +1079,17 @@ def multi_user_app(
             conv_store,
             auth_provider=auth,
             permission_store=permission_store,
+            harness_install=True,
+        ),
+        prefix="/v1",
+    )
+    app.include_router(
+        create_skills_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=auth,
+            permission_store=permission_store,
         ),
         prefix="/v1",
     )
@@ -700,8 +1107,10 @@ async def test_list_hosts_filters_by_owner(
     host enumeration is possible across users.
     """
     _app, _reg, host_store, _cs = multi_user_app
-    host_store.upsert_on_connect("host_alice", "alice-laptop", "alice@test.com")
-    host_store.upsert_on_connect("host_bob", "bob-laptop", "bob@test.com")
+    host_store.upsert_on_connect(
+        "f54bb9272002938a3a934bfcb6bb228a", "alice-laptop", "alice@test.com"
+    )
+    host_store.upsert_on_connect("774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com")
 
     async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
         # Alice sees only her host.
@@ -711,8 +1120,8 @@ async def test_list_hosts_filters_by_owner(
         )
         assert resp.status_code == 200
         host_ids = {h["host_id"] for h in resp.json()["hosts"]}
-        assert host_ids == {"host_alice"}, (
-            f"Alice should only see host_alice, got {host_ids}. "
+        assert host_ids == {"f54bb9272002938a3a934bfcb6bb228a"}, (
+            f"Alice should only see f54bb9272002938a3a934bfcb6bb228a, got {host_ids}. "
             "Owner filtering on GET /v1/hosts is broken."
         )
 
@@ -722,7 +1131,9 @@ async def test_list_hosts_filters_by_owner(
             headers={"x-test-user": "bob@test.com"},
         )
         host_ids = {h["host_id"] for h in resp.json()["hosts"]}
-        assert host_ids == {"host_bob"}, f"Bob should only see host_bob, got {host_ids}."
+        assert host_ids == {"774d8c150c0060ddb61a91b23b64a0d0"}, (
+            f"Bob should only see 774d8c150c0060ddb61a91b23b64a0d0, got {host_ids}."
+        )
 
 
 async def test_get_host_403_wrong_owner(
@@ -736,17 +1147,72 @@ async def test_get_host_403_wrong_owner(
     which is an information leak.
     """
     _app, _reg, host_store, _cs = multi_user_app
-    host_store.upsert_on_connect("host_alice2", "alice-laptop", "alice@test.com")
+    host_store.upsert_on_connect(
+        "294391bc835cde1130ef2a02dcd2b7b3", "alice-laptop", "alice@test.com"
+    )
 
     async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
         resp = await client.get(
-            "/v1/hosts/host_alice2",
+            "/v1/hosts/294391bc835cde1130ef2a02dcd2b7b3",
             headers={"x-test-user": "bob@test.com"},
         )
     assert resp.status_code == 403, (
         f"Expected 403 for wrong owner, got {resp.status_code}. "
         "Owner check on GET /v1/hosts/{{id}} is missing."
     )
+
+
+async def test_refresh_harness_accounts_requires_owner(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Account probing cannot be triggered on another user's machine."""
+    app, registry, host_store, _conversations = multi_user_app
+    host_id = "294391bc835cde1130ef2a02dcd2b7b3"
+    host_store.upsert_on_connect(host_id, "alice-laptop", "alice@test.com")
+    _register_fake_host(registry, host_id, "alice@test.com")
+    conn = registry.get(host_id)
+    assert conn is not None
+    conn.hello.capabilities = [CAP_HARNESS_ACCOUNTS]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/hosts/{host_id}/harnesses/accounts/refresh",
+            headers={"x-test-user": "bob@test.com"},
+        )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("user,status", [(None, 401), ("bob@test.com", 403)])
+async def test_host_skills_requires_owner(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    user: str | None,
+    status: int,
+) -> None:
+    from fastapi.responses import JSONResponse
+
+    from omnigent.errors import OmnigentError
+
+    app, registry, host_store, _cs = multi_user_app
+
+    @app.exception_handler(OmnigentError)
+    async def handle_error(request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    host_id = "294391bc835cde1130ef2a02dcd2b7b3"
+    host_store.upsert_on_connect(host_id, "alice-laptop", "alice@test.com")
+    _register_fake_host(registry, host_id, "alice@test.com")
+    conn = registry.get(host_id)
+    assert conn is not None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(
+            "/v1/skills",
+            params={"host_id": host_id, "harness": "claude-native", "path": "~"},
+            headers={"x-test-user": user} if user else {},
+        )
+    assert response.status_code == status, response.text
+    assert conn.outbound_queue.empty()
+    assert conn.pending_skills == {}
 
 
 async def test_launch_runner_403_wrong_owner(
@@ -760,11 +1226,13 @@ async def test_launch_runner_403_wrong_owner(
     machine — a critical security violation.
     """
     _app, registry, host_store, conv_store = multi_user_app
-    host_store.upsert_on_connect("host_alice3", "alice-laptop", "alice@test.com")
+    host_store.upsert_on_connect(
+        "a20f57f124c33161e2e17a8998af5b1f", "alice-laptop", "alice@test.com"
+    )
     from omnigent.host.frames import HostHelloFrame
 
     registry.register(
-        "host_alice3",
+        "a20f57f124c33161e2e17a8998af5b1f",
         type(
             "FakeWS",
             (),
@@ -780,7 +1248,7 @@ async def test_launch_runner_403_wrong_owner(
 
     async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
         resp = await client.post(
-            "/v1/hosts/host_alice3/runners",
+            "/v1/hosts/a20f57f124c33161e2e17a8998af5b1f/runners",
             json={"session_id": conv.id, "workspace": "/tmp"},
             headers={"x-test-user": "bob@test.com"},
         )
@@ -895,7 +1363,7 @@ async def test_tunnel_rejects_unauthenticated_when_auth_enabled(
     hijack or enumerate other users' hosts.
     """
     app, registry, host_store, _cs = multi_user_app
-    host_id = "host_unauth"
+    host_id = "3eeb18892635b9ed8ba2d060c8f58dd4"
     path = f"/v1/hosts/{host_id}/tunnel"
     # No x-test-user header -> stub auth returns None -> unauthenticated.
     comm = ApplicationCommunicator(app, _websocket_scope(path))
@@ -903,7 +1371,7 @@ async def test_tunnel_rejects_unauthenticated_when_auth_enabled(
 
     # Unauthenticated peers are refused BEFORE the WS upgrade, so the
     # first (and only) output is the close — no accept, no frame exchange.
-    closed = await comm.receive_output(timeout=1.0)
+    closed = await comm.receive_output(timeout=budget(1.0))
     assert closed["type"] == "websocket.close", (
         f"expected the tunnel to close on missing identity before accept, got {closed!r}"
     )
@@ -924,14 +1392,14 @@ async def test_tunnel_accepts_authenticated_owner(
     the authenticated happy path.
     """
     app, registry, host_store, _cs = multi_user_app
-    host_id = "host_alice_ws"
+    host_id = "d66146fe4cc6b0dc1d342f6a89475046"
     path = f"/v1/hosts/{host_id}/tunnel"
     scope = _websocket_scope(path)
     # Authenticated as alice via the stub's x-test-user header.
     scope["headers"] = [(b"x-test-user", b"alice@test.com")]
     comm = ApplicationCommunicator(app, scope)
     await comm.send_input({"type": "websocket.connect"})
-    accepted = await comm.receive_output(timeout=1.0)
+    accepted = await comm.receive_output(timeout=budget(1.0))
     assert accepted["type"] == "websocket.accept"
     await comm.send_input(
         {"type": "websocket.receive", "text": _make_hello()},
@@ -945,7 +1413,7 @@ async def test_tunnel_accepts_authenticated_owner(
     assert conn.owner == "alice@test.com"
     stored = host_store.get_host(host_id)
     assert stored is not None
-    assert stored.owner == "alice@test.com"
+    assert stored.user_id == "alice@test.com"
 
 
 def _register_fake_host(registry: HostRegistry, host_id: str, owner: str) -> None:
@@ -980,8 +1448,10 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
     perm = SqlAlchemyPermissionStore(db_uri)
 
     # Alice owns an online host and a session.
-    host_store.upsert_on_connect("host_alice", "alice-laptop", "alice@test.com")
-    _register_fake_host(registry, "host_alice", "alice@test.com")
+    host_store.upsert_on_connect(
+        "f54bb9272002938a3a934bfcb6bb228a", "alice-laptop", "alice@test.com"
+    )
+    _register_fake_host(registry, "f54bb9272002938a3a934bfcb6bb228a", "alice@test.com")
     conv = conv_store.create_conversation(agent_id=None)
     perm.ensure_user("alice@test.com")
     perm.grant("alice@test.com", conv.id, LEVEL_OWNER)
@@ -996,12 +1466,12 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
     # Happy path: Alice owns both → returns the resolved target.
     target = resolve_host_launch(
         user_id="alice@test.com",
-        host_id="host_alice",
+        host_id="f54bb9272002938a3a934bfcb6bb228a",
         session_id=conv.id,
         **stores,
     )
     assert isinstance(target, HostLaunchTarget)
-    assert target.host.owner == "alice@test.com"
+    assert target.host.user_id == "alice@test.com"
     assert target.conv.id == conv.id
 
     # Bob targets Alice's HOST → 403. Blocks the inline-launch RCE
@@ -1009,7 +1479,7 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
     with pytest.raises(HTTPException) as exc:
         resolve_host_launch(
             user_id="bob@test.com",
-            host_id="host_alice",
+            host_id="f54bb9272002938a3a934bfcb6bb228a",
             session_id=conv.id,
             **stores,
         )
@@ -1017,12 +1487,12 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
 
     # Bob owns his own host but targets Alice's SESSION → 404. Blocks
     # the launch_runner session-hijack (binding her session to his runner).
-    host_store.upsert_on_connect("host_bob", "bob-laptop", "bob@test.com")
-    _register_fake_host(registry, "host_bob", "bob@test.com")
+    host_store.upsert_on_connect("774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com")
+    _register_fake_host(registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com")
     with pytest.raises(HTTPException) as exc:
         resolve_host_launch(
             user_id="bob@test.com",
-            host_id="host_bob",
+            host_id="774d8c150c0060ddb61a91b23b64a0d0",
             session_id=conv.id,
             **stores,
         )
@@ -1033,22 +1503,23 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
     with pytest.raises(HTTPException) as exc:
         resolve_host_launch(
             user_id="alice@test.com",
-            host_id="host_missing",
+            host_id="b76b800b737d646b3ae8e06071d622c3",
             session_id=conv.id,
             **stores,
         )
     assert exc.value.status_code == 404
 
     # Host known but offline (in the store, no live connection) → 409.
-    host_store.upsert_on_connect("host_offline", "alice-old", "alice@test.com")
-    with pytest.raises(HTTPException) as exc:
+    host_store.upsert_on_connect("3d9665477127e41f42de3f4109418173", "alice-old", "alice@test.com")
+    host_store.set_offline("3d9665477127e41f42de3f4109418173")
+    with pytest.raises(OmnigentError) as exc:
         resolve_host_launch(
             user_id="alice@test.com",
-            host_id="host_offline",
+            host_id="3d9665477127e41f42de3f4109418173",
             session_id=conv.id,
             **stores,
         )
-    assert exc.value.status_code == 409
+    assert exc.value.code == ErrorCode.CONFLICT
 
 
 async def test_launch_runner_rejects_other_users_session(
@@ -1063,8 +1534,8 @@ async def test_launch_runner_rejects_other_users_session(
     perm = app.state.permission_store
 
     # Bob's own, online host.
-    host_store.upsert_on_connect("host_bob", "bob-laptop", "bob@test.com")
-    _register_fake_host(registry, "host_bob", "bob@test.com")
+    host_store.upsert_on_connect("774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com")
+    _register_fake_host(registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com")
 
     # Alice's session (owned by Alice).
     conv = conv_store.create_conversation(agent_id=None)
@@ -1073,7 +1544,7 @@ async def test_launch_runner_rejects_other_users_session(
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
-            "/v1/hosts/host_bob/runners",
+            "/v1/hosts/774d8c150c0060ddb61a91b23b64a0d0/runners",
             json={"session_id": conv.id, "workspace": "/tmp"},
             headers={"x-test-user": "bob@test.com"},
         )
@@ -1091,48 +1562,54 @@ async def test_failed_connect_does_not_offline_another_users_host(
     multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
 ) -> None:
     """
-    A peer connecting to another owner's host_id fails the upsert
-    (host_id unique constraint) — and must NOT flip that owner's host
-    offline. Before the fix the broad except called set_offline(host_id)
-    on a connection that never registered, letting any authenticated user
-    repeatedly DoS another user's host.
+    A peer connecting to another owner's host_id is refused, and that
+    refusal must NOT flip the existing owner's host offline.
+
+    The cross-owner conflict is now caught before accept() and answered
+    with a 409 (close fallback when the denial-response extension is
+    absent, as in this raw scope). The DoS guarantee is unchanged and
+    arguably stronger: the peer's connection is never accepted, so the
+    broad except that once called set_offline(host_id) on a never-
+    registered connection cannot run.
     """
     app, _registry, host_store, _cs = multi_user_app
 
     # Alice's host is registered and online.
-    host_store.upsert_on_connect("host_dos", "alice-laptop", "alice@test.com")
-    before = host_store.get_host("host_dos")
+    host_store.upsert_on_connect(
+        "be2a05c6f9530d33276f7c4b34bc39ad", "alice-laptop", "alice@test.com"
+    )
+    before = host_store.get_host("be2a05c6f9530d33276f7c4b34bc39ad")
     assert before is not None
     assert before.status == "online"
 
     # Bob (a different authenticated user) connects to Alice's host_id.
-    scope = _websocket_scope("/v1/hosts/host_dos/tunnel")
+    scope = _websocket_scope("/v1/hosts/be2a05c6f9530d33276f7c4b34bc39ad/tunnel")
     scope["headers"] = [(b"x-test-user", b"bob@test.com")]
     comm = ApplicationCommunicator(app, scope)
     await comm.send_input({"type": "websocket.connect"})
-    accepted = await comm.receive_output(timeout=1.0)
-    assert accepted["type"] == "websocket.accept"
-    await comm.send_input(
-        {"type": "websocket.receive", "text": _make_hello("bob-laptop")},
-    )
-    # The failed upsert tears the connection down — drain to completion.
+    # Refused before accept(); no denial extension in this scope, so the
+    # server falls back to a pre-accept close (code 4009).
+    closed = await comm.receive_output(timeout=budget(1.0))
+    assert closed["type"] == "websocket.close"
+    assert closed["code"] == 4009
     with contextlib.suppress(Exception):
-        await comm.wait(timeout=2.0)
+        await comm.wait(timeout=budget(2.0))
 
-    after = host_store.get_host("host_dos")
+    after = host_store.get_host("be2a05c6f9530d33276f7c4b34bc39ad")
     assert after is not None
     # Bob never claimed the host_id...
-    assert after.owner == "alice@test.com"
-    # ...and crucially, Alice's host is still online — set_offline did not
-    # run on Bob's failed (never-registered) connection.
+    assert after.user_id == "alice@test.com"
+    # ...and crucially, Alice's host is still online: the pre-accept
+    # refusal never runs set_offline on Bob's never-registered connection.
     assert after.status == "online", (
         "Bob's failed connect to Alice's host_id flipped her host offline "
-        "(set_offline ran on a connection that never registered) — DoS."
+        "(set_offline ran on a connection that never registered) - DoS."
     )
 
 
 async def test_runner_exited_report_surfaces_in_runner_status(
     db_uri: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     A ``host.runner_exited`` frame from the daemon reaches the runner
@@ -1168,6 +1645,7 @@ async def test_runner_exited_report_surfaces_in_runner_status(
         "runner process exited with code 1 (log on host: ~/x.log)\n"
         "--- runner log tail ---\nModuleNotFoundError: No module named 'claude_agent_sdk'"
     )
+    caplog.set_level("WARNING", logger="omnigent.server.routes.host_tunnel")
     _comm = await _connect_host(app, registry)
     await _comm.send_input(
         {
@@ -1195,13 +1673,21 @@ async def test_runner_exited_report_surfaces_in_runner_status(
     # the actual failure — is surfaced verbatim for the waiting client.
     assert body["error"] == daemon_error
 
+    # No callback wired, so the tunnel itself logs the session-less event.
+    events = [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
+    assert len(events) == 1
+    assert getattr(events[0], "session_id", None) is None
+    assert events[0].attributes["host_id"] == _HOST_ID
+    assert events[0].attributes["runner_id"] == "runner_dead"
+
 
 async def test_runner_exited_invokes_callback_with_runner_and_error(
     db_uri: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     A ``host.runner_exited`` frame fires the ``on_runner_exited``
-    callback with ``(runner_id, error)``.
+    callback with ``(host_id, runner_id, error)``.
 
     This callback is how the server marks the crashed runner's
     session(s) failed and pushes the cause to the open view (the
@@ -1214,12 +1700,13 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
 
     registry = HostRegistry()
     host_store = HostStore(db_uri)
-    received: list[tuple[str, str]] = []
+    received: list[tuple[str, str, str]] = []
 
-    async def _record(runner_id: str, error: str) -> None:
-        received.append((runner_id, error))
+    async def _record(host_id: str, runner_id: str, error: str) -> None:
+        received.append((host_id, runner_id, error))
 
     app = FastAPI()
+    caplog.set_level("WARNING", logger="omnigent.server.routes.host_tunnel")
     app.include_router(
         create_host_tunnel_router(registry, host_store, on_runner_exited=_record),
         prefix="/v1",
@@ -1238,5 +1725,7 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
         while not received:
             await asyncio.sleep(0.01)
 
-    # The callback got the exact runner id and error string off the frame.
-    assert received == [("runner_x", "exited with code 1")]
+    # The callback got the reporting host plus the exact runner id and error.
+    assert received == [(_HOST_ID, "runner_x", "exited with code 1")]
+    # The callback owns the event; the tunnel must not log a session-less duplicate.
+    assert not [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]

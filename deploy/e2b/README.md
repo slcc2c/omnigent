@@ -138,6 +138,18 @@ sandbox:
   server_url: https://your-host    # public URL sandboxes dial back to
 ```
 
+A top-level `sandbox.host_config:` (provider-agnostic) holds verbatim
+in-sandbox `~/.omnigent/config.yaml` content — e.g. a `providers:`
+block routing a harness through a self-hosted gateway — installed into
+the sandbox before `omnigent host` starts. The block is server-managed:
+entries injected by a previous launch are replaced or removed on the
+next launch/resume, while config created inside the sandbox survives.
+Keep secrets out via
+`api_key_ref: env:VAR` (resolved in the sandbox against the injected
+env). See the [sandbox-runners config
+table](../kubernetes/overlays/sandbox-runners/README.md#configuration-sandbox-configyaml)
+for the shape.
+
 `server_url` must be reachable *from E2B's cloud* — a public HTTPS URL,
 not `localhost`. Sessions created with `host_type: "managed"` (the API
 call or the Web UI's New Sandbox option) then run on a fresh E2B sandbox;
@@ -219,7 +231,7 @@ Modal guide.
   isolation between Omnigent users rides on E2B's sandbox boundaries, and
   the shared key can enumerate and kill any user's sandbox. Scope the
   account to this workload.
-- **The launch token's lifetime is ~25 h, derived from the *requested*
+- **The host token's default validity window is ~25 h, derived from the *requested*
   lifetime.** E2B sandboxes share Modal's 24 h hard cap, so the per-launch
   host token outlives the sandbox by an hour to re-authenticate the tunnel
   across reconnects. The TTL is computed from `OMNIGENT_E2B_MAX_LIFETIME_S`
@@ -228,9 +240,10 @@ Modal guide.
   (e.g. Hobby's 1 h), the token over-covers the now-shorter sandbox — safe
   for re-auth, but a leaked token is replayable for the full window. To
   tighten this, **set `OMNIGENT_E2B_MAX_LIFETIME_S` to your account cap** so
-  the token TTL tracks the granted lifetime (or set a shorter `token_ttl_s`
-  on a directly-constructed `ManagedSandboxConfig`). A relaunch mints a
-  fresh token.
+  the default token TTL tracks the granted lifetime, or override
+  [`sandbox.token_ttl_s`](../README.md#run-hosts-in-cloud-sandboxes).
+  Connected hosts renew the same token halfway through its window, extending
+  the validity of any leaked copy too. A relaunch mints a fresh token.
 - **Sandbox URLs are public by default.** E2B exposes sandbox ports via
   public `*.e2b.app` URLs; Omnigent never opens one (the host dials *out*
   to your server), but be aware nothing in a sandbox should bind a

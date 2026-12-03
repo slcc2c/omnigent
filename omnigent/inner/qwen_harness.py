@@ -20,8 +20,9 @@ Env vars read at startup:
 - ``HARNESS_QWEN_CWD``: working directory the executor launches
   the Qwen CLI in. ``None`` falls back to ``OMNIGENT_RUNNER_WORKSPACE`` if set,
   then to the subprocess's inherited cwd.
-- ``HARNESS_QWEN_PATH``: absolute path to a ``qwen`` CLI binary.
-  ``None`` searches ``PATH``.
+- ``OMNIGENT_QWEN_PATH``: absolute path to a ``qwen`` CLI binary.
+  ``None`` searches ``PATH``. (Legacy ``HARNESS_QWEN_PATH`` still honored,
+  deprecated.)
 - ``HARNESS_QWEN_OS_ENV``: JSON-encoded :class:`OSEnvSpec`
   (from :func:`dataclasses.asdict`). When unset, the wrap
   falls back to a default
@@ -37,7 +38,6 @@ Env vars read at startup:
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from typing import TYPE_CHECKING
@@ -47,8 +47,10 @@ from fastapi import FastAPI
 if TYPE_CHECKING:
     pass
 
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.harness_startup_config import resolve_harness_path
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
+from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.inner.qwen_executor import QwenExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
@@ -59,7 +61,10 @@ _logger = logging.getLogger(__name__)
 # so misconfigurations surface as a single grep target.
 _ENV_MODEL = "HARNESS_QWEN_MODEL"
 _ENV_CWD = "HARNESS_QWEN_CWD"
-_ENV_QWEN_PATH = "HARNESS_QWEN_PATH"
+_ENV_QWEN_PATH = "OMNIGENT_QWEN_PATH"
+# Deprecated alias — read via resolve_harness_path() which warns on use.
+# Remove this constant and the HARNESS_QWEN_PATH read in v0.8.0.
+_LEGACY_ENV_QWEN_PATH = "HARNESS_QWEN_PATH"
 _ENV_OS_ENV = "HARNESS_QWEN_OS_ENV"
 # Generic-provider / gateway routing: an OpenAI-compatible base URL plus a
 # shell command that prints a bearer token. Emitted by the spawn-env builder
@@ -71,51 +76,8 @@ _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_QWEN_GATEWAY_AUTH_COMMAND"
 
 
 def _resolve_os_env() -> OSEnvSpec:
-    """
-    Resolve the inner-executor :class:`OSEnvSpec` from env config.
-
-    Reads :data:`_ENV_OS_ENV` and decodes the JSON-encoded dict
-    Omnigent serialized via :func:`dataclasses.asdict` on its
-    :class:`OSEnvSpec`. When the env var is missing or
-    malformed, falls back to ``caller_process + sandbox=none``
-    so AP-bridged tools stay enabled — matches the legacy
-    non-AP path's default for specs without an
-    ``os_env:`` block.
-
-    :returns: An :class:`OSEnvSpec` to hand to
-        :class:`QwenExecutor`.
-    """
-    raw = os.environ.get(_ENV_OS_ENV, "").strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _logger.warning(
-                "%s is not valid JSON (%s); falling back to default os_env",
-                _ENV_OS_ENV,
-                exc,
-            )
-            payload = None
-        if isinstance(payload, dict):
-            sandbox_payload = payload.get("sandbox")
-            sandbox = (
-                OSEnvSandboxSpec(**sandbox_payload) if isinstance(sandbox_payload, dict) else None
-            )
-            return OSEnvSpec(
-                type=str(payload.get("type", "caller_process")),
-                cwd=payload.get("cwd"),
-                sandbox=sandbox,
-                fork=bool(payload.get("fork", False)),
-            )
-    # Default: enable natives, no sandbox. Matches the simplest
-    # working config; operators who want real sandbox enforcement
-    # configure ``os_env.sandbox`` explicitly in the spec.
-    return OSEnvSpec(
-        type="caller_process",
-        cwd=None,
-        sandbox=OSEnvSandboxSpec(type="none"),
-        fork=False,
-    )
+    """Decode the supplied policy without downgrading malformed configuration."""
+    return resolve_harness_os_env(_ENV_OS_ENV)
 
 
 def _build_qwen_executor() -> Executor:
@@ -127,15 +89,14 @@ def _build_qwen_executor() -> Executor:
 
     :returns: A configured :class:`QwenExecutor` instance.
     :raises ImportError: If the ``qwen`` CLI isn't on PATH and
-        ``HARNESS_QWEN_PATH`` isn't set — the inner executor's
+        ``OMNIGENT_QWEN_PATH`` (legacy ``HARNESS_QWEN_PATH``) isn't set — the inner executor's
         constructor surfaces this as a clear ImportError.
     """
     cwd_raw = os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
     cwd = cwd_raw or None
     model_raw = os.environ.get(_ENV_MODEL, "").strip()
     model = model_raw or None
-    qwen_path_raw = os.environ.get(_ENV_QWEN_PATH, "").strip()
-    qwen_path = qwen_path_raw or None
+    qwen_path = resolve_harness_path("qwen")
     gateway_base_url = os.environ.get(_ENV_GATEWAY_BASE_URL, "").strip() or None
     gateway_auth_command = os.environ.get(_ENV_GATEWAY_AUTH_COMMAND, "").strip() or None
 

@@ -28,31 +28,56 @@ and :class:`PolicyResult` from here (or from the
 
 from __future__ import annotations
 
+import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Protocol, cast
 
 from omnigent.spec.types import Phase, PolicyAction, StateUpdate
 
 if TYPE_CHECKING:
-    from omnigent.entities import ConversationItem
+    from omnigent.llms.client import Client
+    from omnigent.llms.types import Response, ResponseStreamEvent
+
+
+class _CreateResponse(Protocol):
+    async def __call__(
+        self,
+        *,
+        input: list[dict[str, object]],
+        model: str,
+        connection_params: dict[str, str] | None,
+        timeout: int | None,
+        instructions: str | None,
+        **kwargs: object,
+    ) -> Response | AsyncIterator[ResponseStreamEvent]: ...
+
+
+_log = logging.getLogger(__name__)
 
 
 # Proto-style phase wire strings (the ``type`` field on events that
 # cross the harness↔runner boundary) for which an unavailable policy
 # evaluation must fail CLOSED (default ``POLICY_ACTION_DENY``).
 #
-# Only ``PHASE_TOOL_CALL`` qualifies: for connector-native MCP tools the
-# in-band verdict is the only enforcement point — the call is never
-# re-checked server-side — so an unevaluable policy must not let the call
-# through. ``PHASE_TOOL_RESULT`` is intentionally NOT here: by the time the
-# result phase runs the tool has already executed, so failing it closed
-# would only block an already-incurred side effect; it fails OPEN like the
-# advisory LLM phases.
+# ``PHASE_TOOL_CALL``: for connector-native MCP tools the in-band verdict is
+# the only enforcement point — the call is never re-checked server-side — so
+# an unevaluable policy must not let the call through.
 #
-# Defined once here so the two enforcement sites
+# ``PHASE_REQUEST``: the request gate runs before the LLM turn and is the
+# sole pre-turn enforcement point for native sessions (UserPromptSubmit). A
+# server hiccup must not let an over-budget or otherwise-blocked request
+# proceed, so this phase also fails CLOSED.
+#
+# ``PHASE_TOOL_RESULT`` is intentionally NOT here: by the time the result
+# phase runs the tool has already executed, so failing it closed would only
+# block an already-incurred side effect; it fails OPEN like the advisory LLM
+# phases.
+#
+# Defined once here so the enforcement sites
 # (``omnigent.runner.app`` and ``omnigent.runtime.harnesses._scaffold``)
 # can't drift if the set of fail-closed phases changes.
-FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL",)
+FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
 
 
 @dataclass(frozen=True)
@@ -130,6 +155,13 @@ class EvaluationContext:
         callable. ``None`` means "engine not yet populated"
         (test contexts); empty dict means "no usage recorded
         yet."
+    :param subtree_usage: Subtree-scoped cumulative LLM cost for
+        this conversation and its descendants only (not the whole
+        session tree). Same shape as ``usage``. Injected by the
+        engine ONLY when a ``subagent_cost_budget`` policy is
+        configured — ``None`` otherwise, so sessions without that
+        policy pay no subtree-cost lookup. Surfaced as
+        ``event["context"]["subtree_usage"]`` to the callable.
     :param user_daily_cost: The session owner's per-UTC-day cost
         rollup, shape
         ``{"cost_usd": <float>, "ask_approved_usd": <float>}``,
@@ -169,21 +201,38 @@ class EvaluationContext:
         ``llm:`` config. The client is shared across all policies
         in one engine; each call should pass ``model`` and
         ``connection_params`` from the engine's resolved config.
+    :param conversation_id: The conversation this evaluation belongs
+        to. Surfaced as ``event["context"]["conversation_id"]``.
+        ``None`` only in contexts with no engine.
+    :param conversation_title: The conversation's readable title
+        (``Conversation.title``). Surfaced as
+        ``event["context"]["conversation_title"]``. ``None`` when the
+        conversation has no title yet, or in contexts with no engine.
+    :param turn_final: On ``RESPONSE``, the runner relay sets ``True`` for
+        the final text segment of a successful turn and ``False`` for
+        intermediate segments or failed, cancelled, and incomplete turns.
+        ``None`` on other phases and paths that don't distinguish; response
+        policies should skip only explicit ``False`` to preserve those
+        callers. The relay skips empty and whitespace-only segments.
+        Surfaced as ``event["context"]["turn_final"]``.
     """
 
     phase: Phase
-    content: Any
+    content: object
     tool_name: str | None = None
-    trajectory: list[ConversationItem] | None = None
     actor: dict[str, str] | None = None
-    request_data: Any = None
-    session_state: dict[str, Any] | None = None
+    request_data: object | None = None
+    session_state: dict[str, object] | None = None
     usage: dict[str, float] | None = None
-    user_daily_cost: dict[str, float | str] | None = None
+    subtree_usage: dict[str, float] | None = None
+    user_daily_cost: list[dict[str, float | str | None]] | None = None
     model: str | None = None
     harness: str | None = None
     labels: dict[str, str] | None = None
-    llm_client: Any = None  # PolicyLLMClient | None — Any to avoid import cycle
+    llm_client: PolicyLLMClient | None = None
+    conversation_id: str | None = None
+    conversation_title: str | None = None
+    turn_final: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -240,14 +289,22 @@ class PolicyResult:
         denied ASK must leave no trace). ``None`` means "no
         state changes." e.g.
         ``[StateUpdate(key="call_count", action=StateUpdateAction.INCREMENT, value=1)]``.
+    :param deciding_policy_workspace_id: Databricks workspace id
+        that owns the deciding policy (``deciding_policies[0]``).
+        Engine-set on DENY / ASK when the deciding policy is a
+        workspace-scoped stored row; ``None`` for YAML /
+        agent-spec policies (not workspace-scoped) and on ALLOW.
+        Surfaced so a denial can be attributed to the owning
+        workspace in logs.
     """
 
     action: PolicyAction
     reason: str | None = None
     set_labels: dict[str, str] | None = None
     deciding_policies: list[str] | None = None
-    data: Any = None
+    data: object | None = None
     state_updates: list[StateUpdate] | None = None
+    deciding_policy_workspace_id: int | None = None
 
     @property
     def deciding_policy(self) -> str | None:
@@ -302,7 +359,7 @@ class ElicitationRequest:
     phase: str
     policy_names: list[str]
     content_preview: str
-    requested_schema: dict[str, Any] = field(default_factory=dict)
+    requested_schema: dict[str, object] = field(default_factory=dict)
 
     @property
     def policy_name(self) -> str:
@@ -339,20 +396,29 @@ class PolicyLLMClient:
         adapter defaults / env vars.
     :param _request_timeout: Request timeout in seconds from the
         server ``llm:`` config, e.g. ``300``.
+    :param _fallback_models: Ordered backup models tried when the
+        primary ``_model`` call fails. Same provider-prefixed
+        format as ``_model``. Empty (the default) preserves
+        single-model behaviour — one attempt, no fallback loop.
+        ``_connection``/``_request_timeout`` are shared across the
+        primary and every fallback, so same-provider fallbacks are
+        the reliable case (a cross-provider fallback only works when
+        ``_connection`` is ``None``).
     """
 
-    _client: Any  # omnigent.llms.client.Client — Any to avoid import cycle
+    _client: Client
     _model: str
     _connection: dict[str, str] | None
     _request_timeout: int
+    _fallback_models: list[str] = field(default_factory=list)
 
     async def create(
         self,
         *,
-        input: list[dict[str, Any]],
+        input: list[dict[str, object]],
         instructions: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
+        **kwargs: object,
+    ) -> Response | AsyncIterator[ResponseStreamEvent]:
         """
         Call the server-level LLM with pre-bound model and credentials.
 
@@ -361,6 +427,18 @@ class PolicyLLMClient:
         from the server config. Callers can override any of these
         via kwargs.
 
+        When ``_fallback_models`` is non-empty and the caller does
+        not override ``model``, the primary model is tried first and
+        each fallback in turn on failure; the last exception is
+        re-raised only after every candidate has failed. A caller
+        that passes an explicit ``model`` opts out of fallback — the
+        single requested model is used as-is.
+
+        Candidates are tried serially, so the worst-case latency of
+        this call is ``(1 + len(_fallback_models)) * timeout``. On
+        the policy hot path this delays the fail-closed (DENY)
+        verdict, so keep the fallback list short.
+
         :param input: Messages in OpenAI Responses API format,
             e.g. ``[{"role": "user", "content": [{"type": "input_text",
             "text": "..."}]}]``.
@@ -368,15 +446,77 @@ class PolicyLLMClient:
         :param kwargs: Additional kwargs forwarded to
             ``client.responses.create()``.
         :returns: A :class:`~omnigent.llms.types.Response`.
+        :raises Exception: The last error encountered when every
+            candidate model fails. Propagates the primary model's
+            exception when no fallbacks are configured.
         """
-        return await self._client.responses.create(
-            input=input,
-            model=kwargs.pop("model", self._model),
-            connection_params=kwargs.pop("connection_params", self._connection),
-            timeout=kwargs.pop("timeout", self._request_timeout),
-            instructions=instructions,
-            **kwargs,
+        create_response = cast(_CreateResponse, self._client.responses.create)
+        connection_params = cast(
+            "dict[str, str] | None",
+            kwargs.pop("connection_params", self._connection),
         )
+        timeout = cast(int | None, kwargs.pop("timeout", self._request_timeout))
+
+        # An explicit model override opts out of the fallback chain —
+        # honour exactly what the caller asked for.
+        if "model" in kwargs:
+            return await create_response(
+                input=input,
+                model=cast(str, kwargs.pop("model")),
+                connection_params=connection_params,
+                timeout=timeout,
+                instructions=instructions,
+                **kwargs,
+            )
+
+        candidates = [self._model, *self._fallback_models]
+        last_exc: Exception | None = None
+        for index, model in enumerate(candidates):
+            try:
+                response = await create_response(
+                    input=input,
+                    model=model,
+                    connection_params=connection_params,
+                    timeout=timeout,
+                    instructions=instructions,
+                    **kwargs,
+                )
+            except Exception as exc:  # noqa: BLE001 — retry next model on any failure
+                last_exc = exc
+                remaining = len(candidates) - index - 1
+                if remaining:
+                    _log.warning(
+                        "PolicyLLMClient: model %r failed (%s); "
+                        "falling back to next of %d remaining",
+                        model,
+                        exc,
+                        remaining,
+                        exc_info=True,
+                    )
+                continue
+            # A non-primary candidate succeeded — record which fallback
+            # recovered the call so the fallback path is visible in logs.
+            if index > 0:
+                _log.warning(
+                    "PolicyLLMClient: recovered on fallback model %r "
+                    "(candidate %d of %d) after primary failure",
+                    model,
+                    index + 1,
+                    len(candidates),
+                )
+            return response
+        # Every candidate failed — surface the last error to the caller.
+        # This is the fail-closed (DENY) path and, because candidates are
+        # tried serially, the caller has now waited up to
+        # ``len(candidates) * timeout``; log it so the latency is visible.
+        _log.error(
+            "PolicyLLMClient: all %d candidate model(s) failed after "
+            "serial attempts (up to %ds each); surfacing last error",
+            len(candidates),
+            timeout,
+        )
+        assert last_exc is not None
+        raise last_exc
 
 
 __all__ = [

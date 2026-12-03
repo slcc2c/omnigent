@@ -20,7 +20,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from omnigent import cursor_native_usage as usage
+from omnigent.harnesses.cursor_native import usage
 
 # A representative cursor ``stop``-hook payload (live-captured field set).
 _TURN1 = {
@@ -127,7 +127,7 @@ class TestRecordUsageCli:
             [
                 sys.executable,
                 "-m",
-                "omnigent.cursor_native_usage",
+                "omnigent.harnesses.cursor_native.usage",
                 "record-usage",
                 "--bridge-dir",
                 str(tmp_path),
@@ -287,6 +287,11 @@ async def _run_loop_until(
             await task
 
 
+def _usage_posts(client: _CtxRecordingClient) -> list[tuple[str, dict]]:
+    """Return the ``external_session_usage`` POSTs."""
+    return [(u, b) for (u, b) in client.posts if b.get("type") == "external_session_usage"]
+
+
 @pytest.mark.asyncio
 class TestForwardLoop:
     async def test_posts_cumulative_usage_and_persists(
@@ -294,8 +299,12 @@ class TestForwardLoop:
     ) -> None:
         usage.record_usage_payload(tmp_path, _TURN1)
         usage.record_usage_payload(tmp_path, _TURN2)
-        client = await _run_loop_until(monkeypatch, tmp_path, lambda c: len(c.posts) >= 1)
-        url, body = client.posts[0]
+        client = await _run_loop_until(
+            monkeypatch,
+            tmp_path,
+            lambda c: _usage_posts(c) and usage._read_usage_state(tmp_path).seen == {"g1", "g2"},
+        )
+        url, body = _usage_posts(client)[0]
         assert url == "/v1/sessions/conv_1/events"
         assert body["type"] == "external_session_usage"
         assert body["data"] == {
@@ -312,23 +321,39 @@ class TestForwardLoop:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         usage.record_usage_payload(tmp_path, _TURN1)
-        client = await _run_loop_until(monkeypatch, tmp_path, lambda c: len(c.posts) >= 1)
-        # Let several more polls run; with no new turns there must be no 2nd POST.
+        client = await _run_loop_until(
+            monkeypatch,
+            tmp_path,
+            lambda c: _usage_posts(c) and usage._read_usage_state(tmp_path).seen == {"g1"},
+        )
+        # Let several more polls run; with no new turns there must be no 2nd
+        # usage POST.
         await asyncio.sleep(0.1)
-        assert len(client.posts) == 1
+        assert len(_usage_posts(client)) == 1
 
     async def test_new_turn_triggers_followup_post(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         usage.record_usage_payload(tmp_path, _TURN1)
         client = _CtxRecordingClient()
-        # First POST covers turn 1.
-        await _run_loop_until(monkeypatch, tmp_path, lambda c: len(c.posts) >= 1, client=client)
+        # First usage POST covers turn 1.
+        await _run_loop_until(monkeypatch, tmp_path, _usage_posts, client=client)
         # Append a second turn and run again: a fresh cumulative POST must land.
         usage.record_usage_payload(tmp_path, _TURN2)
-        await _run_loop_until(monkeypatch, tmp_path, lambda c: len(c.posts) >= 2, client=client)
-        _, body = client.posts[-1]
+        await _run_loop_until(
+            monkeypatch, tmp_path, lambda c: len(_usage_posts(c)) >= 2, client=client
+        )
+        _, body = _usage_posts(client)[-1]
         assert body["data"]["cumulative_output_tokens"] == 5 + 120
+
+    async def test_never_posts_completion_status(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Usage cannot wake a parent before transcript delivery catches up."""
+        usage.record_usage_payload(tmp_path, _TURN1)
+        client = await _run_loop_until(monkeypatch, tmp_path, _usage_posts)
+        await asyncio.sleep(0.1)
+        assert [body["type"] for _, body in client.posts] == ["external_session_usage"]
 
     async def test_failed_post_is_not_persisted(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

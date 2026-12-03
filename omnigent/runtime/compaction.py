@@ -24,8 +24,11 @@ import tiktoken
 from omnigent.entities import (
     CompactionData,
     ConversationItem,
+    FunctionCallData,
+    FunctionCallOutputData,
     MessageData,
 )
+from omnigent.llms.adapters._content import redact_binary_payloads
 from omnigent.llms.summarize import (
     build_summarization_input,
     build_summarization_prompt,
@@ -190,8 +193,26 @@ def _find_recent_boundary(
         if is_assistant_msg or is_function_call:
             groups_seen += 1
             if groups_seen >= recent_window:
-                return i
+                return _tool_safe_history_boundary(history, i)
     return 0
+
+
+def _tool_safe_history_boundary(history: list[ConversationItem], boundary: int) -> int:
+    """Keep any tool exchange crossing the recent-history boundary intact."""
+    call_positions: dict[str, int] = {}
+    spans: list[tuple[int, int]] = []
+    for index, item in enumerate(history):
+        if isinstance(item.data, FunctionCallData):
+            call_positions[item.data.call_id] = index
+        elif isinstance(item.data, FunctionCallOutputData):
+            start = call_positions.pop(item.data.call_id, None)
+            if start is not None:
+                spans.append((start, index))
+    # Descending starts also preserve overlapping parallel-tool exchanges.
+    for start, end in sorted(spans, reverse=True):
+        if start < boundary <= end:
+            boundary = start
+    return boundary
 
 
 def _clear_tool_results(
@@ -226,12 +247,14 @@ def _clear_binary_content(
     protect_from: int,
 ) -> list[dict[str, Any]]:
     """
-    Replace binary payload data in image/file content blocks
-    outside the recent window with a clearing marker.
+    Replace binary payload data in image/document/file content
+    blocks outside the recent window with a clearing marker.
 
-    The ``file_id`` is preserved so the agent can re-fetch the
-    content if needed. Text content blocks within the same message
-    are untouched.
+    Delegates to the canonical :func:`redact_binary_payloads`, which
+    covers bare ``data``, Anthropic-shaped ``source.data``, and
+    ``data:`` URIs in one pass. The ``file_id`` is preserved so the
+    agent can re-fetch the content if needed. Text content blocks
+    within the same message are untouched.
 
     :param messages: The messages list to process (modified in place).
     :param protect_from: Index of the first message in the recent
@@ -242,16 +265,12 @@ def _clear_binary_content(
     for i, msg in enumerate(messages):
         if i >= protect_from:
             break
-        content = msg.get("content")
-        if not isinstance(content, list):
+        if "content" not in msg:
             continue
-        for block in content:
-            if (
-                isinstance(block, dict)
-                and block.get("type") in ("image", "file")
-                and "data" in block
-            ):
-                block["data"] = _BINARY_CONTENT_CLEARED
+        msg["content"] = redact_binary_payloads(
+            msg.get("content"),
+            lambda _media_type, _payload_length: _BINARY_CONTENT_CLEARED,
+        )
     return messages
 
 
@@ -324,23 +343,27 @@ def _pair_aware_drop_count(messages: list[dict[str, Any]]) -> int:
     Return how many items to drop from the front to avoid
     orphaning a tool call pair.
 
-    If the first item is a ``function_call`` and the second is its
-    matching ``function_call_output``, both are dropped together.
-    Otherwise, a single item is dropped.
+    Recognizes a leading run of ``function_call`` items immediately
+    followed by a matching run of ``function_call_output`` items
+    (same call_ids) and drops the whole batch together, covering
+    parallel tool calls in one turn, not just a single pair.
+    Otherwise, drops a single item.
 
     :param messages: The messages list (must be non-empty).
-    :returns: Number of items to drop (1 or 2), or 0 if the list
-        is empty.
+    :returns: Number of items to drop, or 0 if the list is empty.
     """
     if not messages:
         return 0
-    if (
-        len(messages) >= 2
-        and messages[0].get("type") == "function_call"
-        and messages[1].get("type") == "function_call_output"
-        and messages[0].get("call_id") == messages[1].get("call_id")
-    ):
-        return 2
+    call_count = 0
+    while call_count < len(messages) and messages[call_count].get("type") == "function_call":
+        call_count += 1
+    if call_count == 0:
+        return 1
+    call_ids = {m.get("call_id") for m in messages[:call_count]}
+    outputs = messages[call_count : call_count * 2]
+    output_ids = {m.get("call_id") for m in outputs if m.get("type") == "function_call_output"}
+    if len(outputs) == call_count and output_ids == call_ids:
+        return call_count * 2
     return 1
 
 
@@ -449,6 +472,7 @@ async def _summarize_via_runner_uncached(
     :returns: Dict with ``"text"`` (summary) and ``"token_count"``
         (approximate tiktoken estimate) keys.
     :raises httpx.HTTPStatusError: On non-2xx responses from the runner.
+    :raises RuntimeError: If the runner returns a malformed summary payload.
     """
     payload: dict[str, Any] = {"messages": messages_to_summarize, "model": model}
     if connection:
@@ -457,7 +481,18 @@ async def _summarize_via_runner_uncached(
         payload["session_id"] = conversation_id
     resp = await runner_client.post("/v1/summarize", json=payload, timeout=120.0)
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("runner summarize response was not an object")
+    text = data.get("text")
+    token_count = data.get("token_count")
+    if (
+        not isinstance(text, str)
+        or not isinstance(token_count, int)
+        or isinstance(token_count, bool)
+    ):
+        raise RuntimeError("runner summarize response had invalid summary fields")
+    return {"text": text, "token_count": token_count}
 
 
 def compaction_to_history_items(
@@ -845,7 +880,7 @@ async def _run_layer2(
         if _is_summary_auth_error(exc):
             # Distinct, actionable signal: an auth/config problem (not a
             # transient blip) is silently degrading compaction to lossy
-            # truncation. Don't bury a 401 as a routine fallback (issue #1121).
+            # truncation. Don't bury a 401 as a routine fallback.
             _logger.error(
                 "Compaction Layer 2 summarisation is UNAUTHORIZED for task %s "
                 "(%s) — the summarizer's credentials are missing or invalid, so "

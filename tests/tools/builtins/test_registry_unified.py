@@ -18,6 +18,7 @@ import pkgutil
 
 import omnigent.tools.builtins as _builtins_pkg
 from omnigent.tools.base import Tool
+from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
 from omnigent.tools.builtins import (
     BUILTIN_NAMES,
     INSTANTIABLE_BUILTINS,
@@ -51,6 +52,7 @@ def test_builtin_names_includes_framework_owned_tools() -> None:
     assert "list_comments" in BUILTIN_NAMES
     assert "update_comment" in BUILTIN_NAMES
     assert "sys_list_models" in BUILTIN_NAMES
+    assert "ui_open_file" in BUILTIN_NAMES
 
 
 def test_instantiable_subset_excludes_framework_owned() -> None:
@@ -62,6 +64,7 @@ def test_instantiable_subset_excludes_framework_owned() -> None:
     assert "web_fetch" not in INSTANTIABLE_BUILTINS
     assert "list_comments" not in INSTANTIABLE_BUILTINS
     assert "update_comment" not in INSTANTIABLE_BUILTINS
+    assert "ui_open_file" not in INSTANTIABLE_BUILTINS
 
 
 def test_instantiable_is_subset_of_builtin_names() -> None:
@@ -83,6 +86,7 @@ def test_get_builtin_tool_returns_none_for_framework_owned() -> None:
     assert get_builtin_tool("web_fetch") is None
     assert get_builtin_tool("list_comments") is None
     assert get_builtin_tool("update_comment") is None
+    assert get_builtin_tool("ui_open_file") is None
 
 
 def test_get_builtin_tool_returns_none_for_unknown_name() -> None:
@@ -115,11 +119,16 @@ def test_builtin_names_size_matches_registry() -> None:
             {
                 # Instantiable
                 "web_search",
-                "upload_file",
-                "list_files",
-                "download_file",
+                "web_read",
+                "nimble_research",
+                "nimble_extract",
                 "search_conversations",
                 "export_agent",
+                # Hindsight long-term memory tools (optional `hindsight`
+                # extra; factories probe for hindsight-client).
+                "hindsight_retain",
+                "hindsight_recall",
+                "hindsight_reflect",
                 # Framework-owned (need runtime context, not
                 # user-instantiable). Policy ASKs surface as
                 # MCP-shape elicitations on the SSE stream and
@@ -134,12 +143,28 @@ def test_builtin_names_size_matches_registry() -> None:
                 # ToolContext.conversation_id.
                 "list_comments",
                 "update_comment",
-                # sys_list_models: auto-registered by ToolManager
-                # alongside the sub-agent dispatch grant and
-                # intercepted in the runner's tool dispatch. Reserved
-                # so user specs can't shadow it.
+                # Session file tools: registered by ToolManager only when
+                # the spec sets ``tool_groups.files: true``.
+                "sys_files_upload",
+                "sys_files_list",
+                "sys_files_download",
+                # sys_list_models / sys_advise_models: auto-registered
+                # by ToolManager alongside the sub-agent dispatch grant.
+                # sys_advise_models is only included when smart routing
+                # is enabled (RuntimeCaps.routing_client is set).
                 "sys_list_models",
+                "sys_advise_models",
+                # Embedded-browser tools: always registered (schema-only
+                # Tool classes; execution is runner-dispatched via the
+                # _BROWSER_TOOLS branch in runner/tool_dispatch.py).
+                "browser_navigate",
+                "browser_snapshot",
+                "browser_click",
+                "browser_type",
+                "browser_screenshot",
+                "ui_open_file",
             }
+            | ADVANCED_BROWSER_TOOL_NAMES
         )
         == BUILTIN_NAMES
     )

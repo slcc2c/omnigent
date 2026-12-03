@@ -48,12 +48,16 @@ def _codex_login() -> DetectedProvider:
     )
 
 
-def test_synthesize_env_key_anthropic() -> None:
+def test_synthesize_env_key_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
     """An anthropic env key becomes a ``key`` entry with an ``env:`` ref.
 
     Failure means the detected key wouldn't route (wrong kind/family) or
-    would leak as an inline secret instead of an env reference.
+    would leak as an inline secret instead of an env reference. Clears the
+    companion gateway env so the assertion pins the vendor default rather
+    than an ambient ``ANTHROPIC_BASE_URL`` from the surrounding shell.
     """
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
     entries = synthesize_detected_entries([_anthropic_key()])
     assert set(entries) == {"anthropic"}
     parsed = load_providers({"providers": entries})["anthropic"]
@@ -62,6 +66,19 @@ def test_synthesize_env_key_anthropic() -> None:
     # The env var is referenced (env:), never the resolved secret value.
     assert entries["anthropic"]["anthropic"]["api_key_ref"] == "env:ANTHROPIC_API_KEY"
     assert entries["anthropic"]["anthropic"]["base_url"] == "https://api.anthropic.com"
+
+
+def test_synthesize_env_key_preserves_omnigent_prefixed_source() -> None:
+    """A prefixed detection keeps the prefixed env ref in provider config."""
+    det = DetectedProvider(
+        name="anthropic",
+        kind="key",
+        family=ANTHROPIC_FAMILY,
+        source="$OMNIGENT_ANTHROPIC_API_KEY",
+    )
+    entries = synthesize_detected_entries([det])
+
+    assert entries["anthropic"]["anthropic"]["api_key_ref"] == ("env:OMNIGENT_ANTHROPIC_API_KEY")
 
 
 def test_synthesize_env_key_openrouter_uses_vendor_endpoint_and_chat_wire() -> None:
@@ -88,7 +105,7 @@ def test_synthesize_env_key_openai_honors_openai_base_url(
     """A detected ``OPENAI_API_KEY`` adopts a companion ``OPENAI_BASE_URL``.
 
     The OpenAI SDK reads ``OPENAI_BASE_URL`` to target an OpenAI-compatible
-    gateway (e.g. the Databricks AI gateway). Ambient detection must honor
+    gateway (e.g. the Databricks Unity Gateway). Ambient detection must honor
     it; otherwise the env key is synthesized against ``api.openai.com`` and
     every request 401s — the credential is a gateway token, not an OpenAI
     key. This is the regression guard for that intermittent multi-turn 401.
@@ -114,6 +131,46 @@ def test_synthesize_env_key_openai_without_base_url_uses_default(
     )
     entries = synthesize_detected_entries([det])
     assert entries["openai"]["openai"]["base_url"] == "https://api.openai.com/v1"
+
+
+def test_synthesize_env_key_anthropic_honors_base_url_and_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A detected ``ANTHROPIC_API_KEY`` adopts companion base URL + model.
+
+    An Anthropic-compatible gateway (LiteLLM, …) issues a gateway-scoped key
+    that 401s against ``api.anthropic.com`` and serves a non-default model.
+    Both the endpoint and the model pin must ride the synthesized provider;
+    otherwise native Claude routes to the real API (auth fail) or launches
+    without ``--model`` (invalid-model).
+    """
+    gateway = "https://gateway.example/anthropic"
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", gateway)
+    monkeypatch.setenv("ANTHROPIC_MODEL", "gateway-served-claude")
+    entries = synthesize_detected_entries([_anthropic_key()])
+    anthropic_block = entries["anthropic"]["anthropic"]
+    assert anthropic_block["base_url"] == gateway
+    assert anthropic_block["api_key_ref"] == "env:ANTHROPIC_API_KEY"
+    # The model pin lands as the family default so the launch gets ``--model``.
+    assert anthropic_block["models"] == {"default": "gateway-served-claude"}
+
+
+def test_synthesize_env_key_anthropic_without_overrides_uses_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Absent overrides, a detected Anthropic key keeps the vendor default.
+
+    No ``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_MODEL`` means the canonical
+    ``https://api.anthropic.com`` endpoint and no pinned model (the spec /
+    catalog default picks the model).
+    """
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+    entries = synthesize_detected_entries([_anthropic_key()])
+    anthropic_block = entries["anthropic"]["anthropic"]
+    assert anthropic_block["base_url"] == "https://api.anthropic.com"
+    # No model pinned — the block carries no ``models`` key.
+    assert "models" not in anthropic_block
 
 
 def test_synthesize_subscription_cli() -> None:
@@ -331,7 +388,7 @@ def _codex_config_det() -> DetectedProvider:
         family=OPENAI_FAMILY,
         source="~/.codex/config.toml provider 'Databricks'",
         model_provider="Databricks",
-        display_name="Databricks AI Gateway",
+        display_name="Databricks Unity Gateway",
     )
 
 
@@ -347,7 +404,7 @@ def test_synthesize_cli_config_entry() -> None:
             "kind": "cli-config",
             "cli": "codex",
             "model_provider": "Databricks",
-            "display_name": "Databricks AI Gateway",
+            "display_name": "Databricks Unity Gateway",
         }
     }
 
@@ -444,3 +501,97 @@ def test_malformed_dismissed_detections_treated_as_empty() -> None:
     assert dismissed_detection_names({"dismissed_detections": [3, "codex-databricks"]}) == (
         frozenset({"codex-databricks"})
     )
+
+
+def test_detected_gemini_key_preserves_companion_gateway(monkeypatch) -> None:
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://gateway.example/gemini")
+    entries = synthesize_detected_entries([_gemini_key()])
+    assert entries["gemini"]["gemini"]["base_url"] == "https://gateway.example/gemini"
+    assert entries["gemini"]["gemini"]["api_key_ref"] == "env:GEMINI_API_KEY"
+
+
+def test_resolve_named_provider_prefers_explicit_entry_without_detection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicitly configured name resolves with no ambient probe at all.
+
+    Pricing calls this per usage event, so an explicit named provider must not
+    trigger an Ollama socket probe or CLI subprocess on every turn.
+    """
+    from omnigent.onboarding.detected import resolve_named_provider
+
+    def _no_probe() -> list[DetectedProvider]:
+        raise AssertionError("explicit named provider must not run ambient detection")
+
+    monkeypatch.setattr("omnigent.onboarding.detected.detect_providers", _no_probe)
+    config = {
+        "providers": {
+            "expensive-named": {
+                "kind": "key",
+                "anthropic": {
+                    "base_url": "https://expensive.example/v1",
+                    "api_key": "expensive-key",
+                    "pricing": {"input_per_million": 10.0, "output_per_million": 20.0},
+                },
+            }
+        }
+    }
+
+    entry = resolve_named_provider("expensive-named", config)
+
+    assert entry is not None
+    assert entry.name == "expensive-named"
+
+
+def test_resolve_named_provider_falls_back_to_detected_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name that only ambient detection provides still resolves, as at launch."""
+    from omnigent.onboarding.detected import resolve_named_provider
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.detected.detect_providers", lambda: [_anthropic_key()]
+    )
+
+    entry = resolve_named_provider("anthropic", {"providers": {}})
+
+    assert entry is not None
+    assert entry.name == "anthropic"
+
+
+def test_resolve_named_provider_returns_none_for_unknown_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.onboarding.detected import resolve_named_provider
+
+    monkeypatch.setattr("omnigent.onboarding.detected.detect_providers", list)
+
+    assert resolve_named_provider("no-such-provider", {"providers": {}}) is None
+
+
+def test_resolve_named_provider_uses_local_config_under_sandbox_overlay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The managed-sandbox overlay replaces ``providers:``; the local entry must still resolve.
+
+    Mirrors the launch resolver's fallback so pricing and launch agree on the
+    provider a session was started with.
+    """
+    from omnigent.onboarding.detected import resolve_named_provider
+
+    monkeypatch.setenv("OMNIGENT_INFERENCE_CONFIG", "/nonexistent/overlay.json")
+    monkeypatch.setattr("omnigent.onboarding.detected.detect_providers", list)
+    local = {
+        "providers": {
+            "local-named": {
+                "kind": "key",
+                "anthropic": {"base_url": "https://local.example/v1", "api_key": "k"},
+            }
+        }
+    }
+    monkeypatch.setattr("omnigent.onboarding.provider_config._load_config", lambda: local)
+
+    entry = resolve_named_provider("local-named", {"providers": {}})
+
+    assert entry is not None
+    assert entry.name == "local-named"

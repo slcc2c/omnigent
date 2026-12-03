@@ -49,16 +49,17 @@ from omnigent.inner.tools import (
     _schema_from_callable,
 )
 from omnigent.llms.routing import infer_harness_from_model as _infer_harness_from_model
+from omnigent.spec.parser import parse_tool_groups, resolve_memory_tool_group
 from omnigent.spec.types import (
     AgentSpec,
-    ApiKeyAuth,
-    DatabricksAuth,
+    ExecutorAuth,
     ExecutorSpec,
     GuardrailsSpec,
     LLMConfig,
     LocalToolInfo,
     MCPServerConfig,
     SharePolicy,
+    ToolGroupsConfig,
     ToolRuntime,
     ToolsConfig,
 )
@@ -96,17 +97,6 @@ _SYNTHETIC_SPEC_VERSION = 1
 # each child as an independent task — no live parent session
 # exists at runtime to walk.
 _OS_ENV_INHERIT_SENTINEL = "inherit"
-
-# Omnigent → omnigent mapping for the ``monotonic`` label
-# schema field. Omnigent uses ``max`` / ``min`` / ``none``
-# (datamodel.LabelSchemaRule.monotonic); omnigent uses
-# ``increasing`` / ``decreasing`` / absent (types.LabelDef.monotonic).
-# ``max`` is monotonically increasing (each write must be ≥ current);
-# ``min`` is monotonically decreasing (each write must be ≤ current).
-_OMNI_TO_AP_MONOTONIC: dict[str, str] = {
-    "max": "increasing",
-    "min": "decreasing",
-}
 
 # Omnigent loader policy-type discriminators. Used to dispatch
 # per-policy-type translation from the raw YAML dict.
@@ -169,6 +159,8 @@ def agent_spec_to_agent_def(spec: AgentSpec) -> AgentDef:
         model=spec.executor.model,
         harness=_raw_harness,
         profile=spec.executor.config.get("profile"),
+        context_files=spec.executor.config.get("context_files"),
+        system_prompt_mode=spec.executor.config.get("system_prompt_mode"),
     )
 
     # ``AgentDef.name`` / ``AgentDef.prompt`` are ``str | None`` — pass
@@ -178,7 +170,7 @@ def agent_spec_to_agent_def(spec: AgentSpec) -> AgentDef:
     # ``"inherit"`` sentinel at translation time so it never
     # reaches the forward path as a string.
     # Bundle root: derived from any bundled skill's ``skill_dir``
-    # (each lives at ``<bundle>/skills/<name>/`` per AGENTSPEC.md).
+    # (each lives at ``<bundle>/skills/<dir>/`` per AGENTSPEC.md).
     # Without it the Claude SDK harness can't expose bundled skills
     # via ``--plugin-dir``. ``None`` when the spec has no skills —
     # nothing to expose, nothing to set.
@@ -193,6 +185,7 @@ def agent_spec_to_agent_def(spec: AgentSpec) -> AgentDef:
         tools=_translate_tools_to_omnigent(spec),
         executor=executor_spec,
         os_env=spec.os_env,
+        model_egress=spec.model_egress,
         bundle_dir=bundle_dir,
         skills_filter=spec.skills_filter,
     )
@@ -401,6 +394,8 @@ def _mcp_server_to_mcp_tool(config: MCPServerConfig) -> MCPTool:
         required field for its declared transport (a programmatic
         construction path that bypassed the validator).
     """
+    if config.transport == "registry":
+        return MCPTool(registry=True, tools=config.tools)
     if config.transport == "stdio":
         if config.command is None:
             raise OmnigentError(
@@ -434,9 +429,7 @@ def _sub_spec_to_agent_tool(sub: AgentSpec) -> AgentTool:
 
     Inverse of :func:`_agent_tool_to_sub_spec`. Reads the sub-spec's
     ``llm.model`` and ``executor.config`` (harness / profile) to
-    reconstruct the omnigent :class:`ExecutorSpec`. Lossy fields
-    (``max_sessions``, ``os_env``, ``pass_history``,
-    ``pass_histories``) are left at omnigent defaults.
+    reconstruct the omnigent :class:`ExecutorSpec`.
 
     :param sub: The nested :class:`AgentSpec` representing a
         sub-agent exposed to the parent as a tool.
@@ -456,10 +449,15 @@ def _sub_spec_to_agent_tool(sub: AgentSpec) -> AgentTool:
         description=sub.description,
         prompt=sub.instructions,
         os_env=sub.os_env,
+        pass_history=sub.pass_history,
+        pass_histories=(list(sub.pass_histories) if sub.pass_histories is not None else None),
+        max_sessions=sub.max_sessions,
         executor=OmniExecutorSpec(
             model=model,
             harness=harness,
             profile=profile,
+            context_files=sub.executor.config.get("context_files"),
+            system_prompt_mode=sub.executor.config.get("system_prompt_mode"),
         ),
     )
 
@@ -669,20 +667,16 @@ def _translate_labels_yaml(
     ``label_schema:`` (schemas) into Omnigent' unified
     ``guardrails.labels:`` shape.
 
-    Agent-plane's :class:`LabelDef` bundles ``initial``,
-    ``values``, and ``monotonic`` into one entry per key. The
-    omnigent ``monotonic: none`` sentinel maps to "no
-    monotonic constraint" on omnigent (field simply omitted
-    from the dict).
+    Agent-plane's :class:`LabelDef` bundles ``initial`` and
+    ``values`` into one entry per key.
 
     :param raw_labels: Initial values map, e.g.
         ``{"integrity": "1", "confidentiality": "0"}``.
     :param raw_label_schema: Schema map, e.g.
-        ``{"integrity": {"values": ["0", "1"], "monotonic": "min"}}``.
+        ``{"integrity": {"values": ["0", "1"]}}``.
     :returns: Agent-plane-shaped labels dict, e.g.
-        ``{"integrity": {"initial": "1", "values": ["0", "1"],
-        "monotonic": "decreasing"}}``. Empty dict when both
-        inputs are empty.
+        ``{"integrity": {"initial": "1", "values": ["0", "1"]}}``.
+        Empty dict when both inputs are empty.
     """
     initials = raw_labels or {}
     schemas = raw_label_schema or {}
@@ -696,14 +690,6 @@ def _translate_labels_yaml(
         if isinstance(schema, dict):
             if "values" in schema:
                 entry["values"] = schema["values"]
-            monotonic_raw = schema.get("monotonic")
-            if monotonic_raw in _OMNI_TO_AP_MONOTONIC:
-                entry["monotonic"] = _OMNI_TO_AP_MONOTONIC[monotonic_raw]
-            elif monotonic_raw not in (None, "none"):
-                # Unknown monotonic value — let the omnigent
-                # parser produce its own error downstream. We
-                # don't silently drop.
-                entry["monotonic"] = monotonic_raw
         out[key] = entry
     return out
 
@@ -840,11 +826,13 @@ def _translate_function_policy_yaml(
     # names at policy-build time; see _omnigent_legacy_shim).
     # The wrapper lives at load time — zero cost in the engine's
     # hot evaluate() loop.
+    from omnigent.spec._omnigent_legacy_shim import BUILD_PATH as _SHIM_BUILD_PATH
+
     shim_args: dict[str, Any] = {"target": callable_path}
     if factory_params:
         shim_args["factory_kwargs"] = factory_params
     out["function"] = {
-        "path": "omnigent.spec._omnigent_legacy_shim.build",
+        "path": _SHIM_BUILD_PATH,
         "arguments": shim_args,
     }
     return out
@@ -908,8 +896,7 @@ def _translate_prompt_policy_yaml(
       ``model: databricks-claude-sonnet-4`` parses as provider
       ``"openai"`` and the request hits ``api.openai.com``.
     - Other fields (``on``, ``condition``, ``prompt``,
-      ``action``, ``set_labels``, ``ask_timeout``) pass through
-      unchanged.
+      ``set_labels``, ``ask_timeout``) pass through unchanged.
 
     :param raw_entry: Raw YAML mapping for one ``type: prompt``
         policy, e.g. ``{"type": "prompt", "on": ["request"],
@@ -1163,6 +1150,16 @@ def agent_def_to_agent_spec(
     # spec-side parser does so a typo here surfaces the same
     # error regardless of which spec format the user is on.
     skills_filter = _translate_skills_filter_from_yaml(raw_yaml)
+    # ``tool_groups:`` is not on AgentDef either; parse it from the raw YAML
+    # with the native parser so both dialects reject the same typos.
+    raw_tool_groups = raw_yaml.get("tool_groups") if raw_yaml else None
+    tool_groups = resolve_memory_tool_group(
+        parse_tool_groups(raw_tool_groups, spawn=agent_def.spawn),
+        raw_tool_groups,
+        builtins=(),
+        own_tool_names=[t.name for t in local_tools] + [m.name for m in mcp_servers],
+        agent_name=name,
+    )
 
     return AgentSpec(
         spec_version=_SYNTHETIC_SPEC_VERSION,
@@ -1176,9 +1173,11 @@ def agent_def_to_agent_spec(
         guardrails=guardrails,
         mcp_servers=mcp_servers,
         os_env=agent_def.os_env,
+        model_egress=agent_def.model_egress,
         terminals=terminals,
         timers=agent_def.timers,
         spawn=agent_def.spawn,
+        tool_groups=tool_groups,
         # AgentDef.agent_session_sharing is the raw YAML string
         # ("none"/"non-public"/"public"); map it to the SharePolicy enum
         # AgentSpec expects.
@@ -1335,11 +1334,6 @@ def _agent_tool_to_sub_spec(
     :class:`AgentSpec` with ``executor.type == "omnigent"`` so the
     :class:`OmnigentExecutor` runs it when spawned.
 
-    Lossy fields (not modeled on Omnigent' AgentSpec yet):
-    ``max_sessions``, ``pass_history``, ``pass_histories``.
-    omnigent' runtime falls back to its defaults for these on
-    the reverse trip.
-
     :param tool_name: The YAML key under which this AgentTool is
         declared on the parent, e.g. ``"claude_worker"``.
     :param tool: The parsed omnigent :class:`AgentTool`.
@@ -1445,10 +1439,20 @@ def _agent_tool_to_sub_spec(
             parent_harness=parent_harness,
         ),
         os_env=sub_os_env,
+        pass_history=tool.pass_history,
+        pass_histories=(list(tool.pass_histories) if tool.pass_histories is not None else None),
+        max_sessions=tool.max_sessions,
         terminals=sub_terminals,
         sub_agents=child_sub_agents,
         local_tools=child_local_tools,
         tools=child_tools_config,
+        tool_groups=resolve_memory_tool_group(
+            ToolGroupsConfig(),
+            None,
+            builtins=(),
+            own_tool_names=[t.name for t in child_local_tools],
+            agent_name=tool_name,
+        ),
     )
 
 
@@ -1695,10 +1699,9 @@ def _translate_executor_from_def(
         of the supported set so an empty string fails
         hard there.
     :param raw_executor: Optional raw YAML ``executor:`` mapping.
-        When present, ``use_responses`` (``bool | None``) is read
-        from it and forwarded into ``executor.config["use_responses"]``
-        so the openai-agents harness subprocess reads the correct
-        API surface (chat/completions vs. responses). The omnigent
+        When present, OpenAI Agents SDK wire settings are forwarded
+        into ``executor.config`` so the harness subprocess reads the
+        correct API surface and reasoning replay policy. The omnigent
         loader silently drops unknown fields on its own
         :class:`~omnigent.inner.datamodel.ExecutorSpec`, so we
         have to recover this field from the raw dict here.
@@ -1722,7 +1725,16 @@ def _translate_executor_from_def(
     harness = oa_executor.harness if oa_executor is not None else None
     if harness is None:
         harness = ""
-    harness = canonicalize_harness(harness) or ""
+    # A namespaced generic-ACP id (``acp:<slug>``) canonicalizes to the base
+    # ``acp`` harness, but the slug is what selects which user-configured ACP
+    # agent to spawn — ``_build_acp_spawn_env`` reads it back off
+    # ``config["harness"]`` at spawn time (see the dispatch note in
+    # ``runner/app.py``). Canonicalizing it away here silently spawned the first
+    # configured agent instead of the requested one, so keep the full id for
+    # ``acp:`` and canonicalize everything else (so aliases still resolve).
+    # Mirrors ``_materialize_harness_launcher_file`` in ``omnigent/cli.py``.
+    _canonical_harness = canonicalize_harness(harness) or ""
+    harness = harness if _canonical_harness == "acp" and ":" in harness else _canonical_harness
     profile = oa_executor.profile if oa_executor is not None else None
     if profile is None:
         profile = ""
@@ -1765,9 +1777,12 @@ def _translate_executor_from_def(
         "harness": harness,
         "profile": profile,
     }
-    # ``use_responses`` is not a field on the omnigent inner
-    # ExecutorSpec (the loader drops unknown keys), so we read it
-    # from the raw YAML dict and carry it forward explicitly.
+    if oa_executor is not None and oa_executor.context_files is not None:
+        config["context_files"] = oa_executor.context_files
+    if oa_executor is not None and oa_executor.system_prompt_mode is not None:
+        config["system_prompt_mode"] = oa_executor.system_prompt_mode
+    # These are not fields on the omnigent inner ExecutorSpec, so read them
+    # from the raw YAML dict and carry them forward explicitly.
     # The openai-agents harness spawn-env builder reads
     # ``spec.executor.config["use_responses"]`` to set
     # ``HARNESS_OPENAI_AGENTS_USE_RESPONSES``, which controls
@@ -1777,12 +1792,21 @@ def _translate_executor_from_def(
         use_responses_raw = raw_executor.get("use_responses")
         if use_responses_raw is not None:
             config["use_responses"] = bool(use_responses_raw)
+        if "reasoning_item_id_policy" in raw_executor:
+            config["reasoning_item_id_policy"] = raw_executor["reasoning_item_id_policy"]
+        if "acp_agent" in raw_executor:
+            config["acp_agent"] = raw_executor["acp_agent"]
     # ``auth`` is now parsed by the loader into OmniExecutorSpec.auth;
     # fall back to raw_executor for the top-level agent path that still
     # goes through _translate_executor_from_def(raw_executor=...).
-    auth: ApiKeyAuth | DatabricksAuth | None = None
+    auth: ExecutorAuth | None = None
     if oa_executor is not None and oa_executor.auth is not None:
-        auth = oa_executor.auth  # type: ignore[assignment]
+        if not isinstance(oa_executor.auth, ExecutorAuth):
+            raise OmnigentError(
+                "executor auth must be a parsed auth configuration",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        auth = oa_executor.auth
     elif raw_executor is not None:
         from omnigent.spec.parser import _parse_executor_auth
 
@@ -1834,6 +1858,24 @@ def _translate_mcp_tool_from_def(
         ``databricks_server`` shape is caught upstream by
         :func:`_fail_on_unsupported_tool`).
     """
+    if tool.registry:
+        if any(
+            (
+                tool.url,
+                tool.command,
+                tool.args,
+                tool.env,
+                tool.headers,
+                tool.profile,
+                tool.databricks_server,
+                tool.tool_name,
+            )
+        ):
+            raise OmnigentError(
+                "registry MCP tools cannot override server connection settings",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        return MCPServerConfig(name=tool_name, transport="registry", tools=tool.tools)
     if tool.url is not None:
         return MCPServerConfig(
             name=tool_name,

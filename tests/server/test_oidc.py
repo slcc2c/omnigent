@@ -26,6 +26,7 @@ from omnigent.server.oidc import (
     generate_code_verifier,
     hmac_digest,
     mint_session_cookie,
+    mint_session_token,
 )
 
 # ── PKCE helpers ─────────────────────────────────────────────────
@@ -41,6 +42,13 @@ def test_generate_code_verifier_length() -> None:
     # RFC 7636 requires 43–128 characters.
     assert 43 <= len(verifier) <= 128, (
         f"Code verifier length {len(verifier)} is outside RFC 7636 bounds (43–128)."
+    )
+
+
+def test_derive_code_challenge_matches_rfc7636_appendix_b() -> None:
+    """Check S256 against the independent RFC 7636 Appendix B reference vector."""
+    assert derive_code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == (
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
     )
 
 
@@ -112,6 +120,44 @@ def test_mint_session_cookie_rejected_with_wrong_secret() -> None:
     wrong_secret = b"b" * 32
     with pytest.raises(jwt.InvalidSignatureError):
         jwt.decode(token, wrong_secret, algorithms=["HS256"])
+
+
+def test_mint_session_token_produces_valid_jwt_with_seconds_ttl() -> None:
+    """The seconds-granularity primitive mints the same HS256 claim shape.
+
+    A managed runner needs a sub-hour owner token; ``mint_session_token``
+    is the seconds-based core the hours-only ``mint_session_cookie``
+    cannot express. The claims must match so the same validator accepts
+    either.
+    """
+    token = mint_session_token(
+        user_id="alice@example.com",
+        cookie_secret=_TEST_SECRET,
+        ttl_seconds=120,
+        provider="accounts",
+    )
+    payload = jwt.decode(token, _TEST_SECRET, algorithms=["HS256"])
+    assert payload["sub"] == "alice@example.com"
+    assert payload["provider"] == "accounts"
+    # exp is ~120 seconds out, not hours.
+    assert time.time() < payload["exp"] <= time.time() + 120 + 5
+
+
+def test_mint_session_token_short_ttl_expires() -> None:
+    """A past TTL yields a token the HS256 validator rejects as expired.
+
+    This is the property that removes the fixed session-length cap: the
+    minted owner token genuinely expires, so the runner must (and does)
+    re-mint — rather than holding one static long-lived credential.
+    """
+    token = mint_session_token(
+        user_id="alice@example.com",
+        cookie_secret=_TEST_SECRET,
+        ttl_seconds=-1,
+        provider="accounts",
+    )
+    with pytest.raises(jwt.ExpiredSignatureError):
+        jwt.decode(token, _TEST_SECRET, algorithms=["HS256"])
 
 
 def test_hmac_digest_is_deterministic() -> None:
@@ -484,6 +530,12 @@ def test_oidc_source_returns_none_for_missing_cookie() -> None:
     assert provider.get_user_id(request) is None
 
 
+def test_oidc_source_returns_none_for_missing_cookie_config() -> None:
+    provider = UnifiedAuthProvider(source="oidc")
+
+    assert provider.get_user_id(_mock_request()) is None
+
+
 def test_oidc_source_returns_none_for_tampered_cookie() -> None:
     """OIDC source rejects a cookie signed with a different secret.
 
@@ -543,6 +595,43 @@ def test_oidc_source_rejects_reserved_sub_claims(reserved: str) -> None:
         ttl_hours=8,
         provider="google",
     )
+    request = _mock_request(cookies={config.session_cookie_name: token})
+    assert provider.get_user_id(request) is None
+
+
+def test_oidc_source_rejects_non_string_sub_claim() -> None:
+    config = _make_oidc_config()
+    provider = UnifiedAuthProvider(source="oidc", oidc_config=config)
+    token = jwt.encode(
+        {
+            "sub": 123,
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 3600,
+            "provider": "google",
+        },
+        _TEST_SECRET,
+        algorithm="HS256",
+    )
+
+    request = _mock_request(cookies={config.session_cookie_name: token})
+    assert provider.get_user_id(request) is None
+
+
+def test_oidc_source_rejects_non_string_grant_id_claim() -> None:
+    config = _make_oidc_config()
+    provider = UnifiedAuthProvider(source="oidc", oidc_config=config)
+    token = jwt.encode(
+        {
+            "sub": "alice@example.com",
+            "grant_id": 123,
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 3600,
+            "provider": "google",
+        },
+        _TEST_SECRET,
+        algorithm="HS256",
+    )
+
     request = _mock_request(cookies={config.session_cookie_name: token})
     assert provider.get_user_id(request) is None
 

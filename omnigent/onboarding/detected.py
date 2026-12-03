@@ -22,8 +22,10 @@ Two surfaces:
 
 from __future__ import annotations
 
+import logging
 import os
 
+from omnigent.errors import OmnigentError
 from omnigent.onboarding.ambient import DetectedProvider, detect_providers
 from omnigent.onboarding.configure_models import (
     build_cli_config_provider_entry,
@@ -38,12 +40,15 @@ from omnigent.onboarding.provider_config import (
     LOCAL_KIND,
     OPENAI_FAMILY,
     SUBSCRIPTION_KIND,
+    ProviderEntry,
     get_default_provider,
     load_providers,
     provider_families,
     set_default_provider,
 )
+from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
 
+_logger = logging.getLogger(__name__)
 # The families auto-default resolution walks, in a stable order. ``gemini``
 # is included so a detected-only GEMINI_API_KEY (the antigravity-sdk harness's
 # credential) auto-becomes the gemini-family default in the read-time merge,
@@ -155,6 +160,10 @@ def _synthesize_entry(det: DetectedProvider) -> dict[str, object] | None:
         env_var = det.source[1:] if det.source.startswith("$") else det.source
         api_key_ref = f"env:{env_var}"
         vendor = key_provider_endpoint(det.name)
+        # No pinned model by default — the spec / catalog default picks it;
+        # /model then shows "(no model pinned)" rather than a fabricated one.
+        # A companion gateway ``*_MODEL`` env var overrides it below.
+        default_model: str | None = None
         if vendor is not None:
             # A third-party OpenAI-compatible vendor (OpenRouter, …): its
             # OWN base_url + Chat wire, not api.openai.com.
@@ -166,17 +175,52 @@ def _synthesize_entry(det: DetectedProvider) -> dict[str, object] | None:
             # matching the interactive wizard / non-interactive onboarding /
             # ``provider_selection._read_credentials_from_env``). Without
             # this, an env key pointed at an OpenAI-compatible gateway (e.g.
-            # the Databricks AI gateway) is synthesized against
+            # the Databricks Unity Gateway) is synthesized against
             # ``api.openai.com`` and every request 401s — the credential is a
             # gateway token, not an OpenAI key. Scoped to the openai family's
             # canonical vendor (not a third-party endpoint, handled above).
-            if det.family == OPENAI_FAMILY and env_var == "OPENAI_API_KEY":
-                env_base_url = os.environ.get("OPENAI_BASE_URL")
-                if env_base_url:
-                    base_url = env_base_url
-        # No pinned model — the spec / catalog default picks it; /model then
-        # shows "(no model pinned)" rather than a fabricated one.
-        return build_key_provider_entry(det.family, base_url, api_key_ref, None, wire_api=wire_api)
+            if det.family == OPENAI_FAMILY and env_var in (
+                "OPENAI_API_KEY",
+                "OMNIGENT_OPENAI_API_KEY",
+            ):
+                env_base_url = getenv_nonempty_with_omnigent_prefix("OPENAI_BASE_URL")
+                if env_base_url is not None:
+                    base_url = env_base_url[1]
+            # An ``ANTHROPIC_API_KEY`` detection honors companion
+            # ``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_MODEL`` the same way: an
+            # Anthropic-compatible gateway (LiteLLM, …) issues a gateway-scoped
+            # key that 401s against ``api.anthropic.com`` and serves a non-default
+            # model, so both the endpoint and the model pin must ride the entry —
+            # else native Claude routes to the real API or launches model-less.
+            elif det.family == ANTHROPIC_FAMILY and env_var in (
+                "ANTHROPIC_API_KEY",
+                "OMNIGENT_ANTHROPIC_API_KEY",
+            ):
+                env_base_url = getenv_nonempty_with_omnigent_prefix("ANTHROPIC_BASE_URL")
+                if env_base_url is not None:
+                    base_url = env_base_url[1]
+                env_model = getenv_nonempty_with_omnigent_prefix("ANTHROPIC_MODEL")
+                if env_model is not None:
+                    default_model = env_model[1]
+        if det.family == GEMINI_FAMILY:
+            from omnigent.onboarding.gemini_gateway import (
+                GEMINI_BASE_URL_ENV,
+                validate_gemini_base_url,
+            )
+
+            endpoint = getenv_nonempty_with_omnigent_prefix(GEMINI_BASE_URL_ENV)
+            if endpoint is not None:
+                # Keep a gateway token paired with its endpoint when adopting it.
+                try:
+                    base_url = validate_gemini_base_url(endpoint[1])
+                except OmnigentError:
+                    _logger.debug(
+                        "Skipping detected Gemini key: GOOGLE_GEMINI_BASE_URL is invalid"
+                    )
+                    return None
+        return build_key_provider_entry(
+            det.family, base_url, api_key_ref, default_model, wire_api=wire_api
+        )
 
     if det.kind == "local":
         # A self-hosted OpenAI-compatible server (Ollama). ``det.source`` is
@@ -309,7 +353,7 @@ def effective_config_with_detected(
     # Explicit entries override synthesized ones of the same name.
     merged: dict[str, object] = {**synthesized, **explicit}
 
-    explicit_config = {"providers": explicit}
+    explicit_config: dict[str, object] = {"providers": explicit}
     merged_parsed = load_providers({"providers": merged})
     for family in _FAMILIES:
         # An explicit default for this family always wins — never overridden.
@@ -325,6 +369,37 @@ def effective_config_with_detected(
                 break
 
     return {**config, "providers": merged}
+
+
+def resolve_named_provider(name: str, explicit_config: dict[str, object]) -> ProviderEntry | None:
+    """Return the provider an ``executor.auth: {type: provider}`` names.
+
+    Explicit config wins, then ambient detections, then the local config
+    when the managed-sandbox overlay replaced the providers block. Launch
+    (``omnigent.runtime.workflow``) and the cost paths share this, so a
+    session is priced by the entry it was launched with. Detection runs only
+    when the name is not explicitly configured, which keeps the per-usage
+    pricing lookup free of ambient probes for ordinary named providers.
+
+    :param name: The provider name from ``executor.auth.name``, e.g.
+        ``"expensive-named"``.
+    :param explicit_config: The runtime-overlaid config mapping, i.e.
+        :func:`~omnigent.inference_config.load_runtime_inference_config`
+        output, so the lookup matches the launch resolver.
+    :returns: The named :class:`ProviderEntry`, or ``None`` when no explicit
+        or detected provider has that name.
+    """
+    entry = load_providers(explicit_config).get(name)
+    if entry is not None:
+        return entry
+    entry = load_providers(effective_config_with_detected(explicit_config)).get(name)
+    if entry is None and os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
+        # The managed-sandbox overlay replaces the local providers block, so an
+        # explicitly named provider from ~/.omnigent/config.yaml would vanish.
+        from omnigent.onboarding.provider_config import _load_config
+
+        entry = load_providers(effective_config_with_detected(_load_config())).get(name)
+    return entry
 
 
 def providers_to_adopt(

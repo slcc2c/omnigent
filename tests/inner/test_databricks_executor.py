@@ -1,16 +1,19 @@
 """Tests for DatabricksExecutor with a mock OpenAI client."""
 
 import asyncio
+import datetime as dt
 import json
 import sys
+import threading
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import databricks.sdk.config as _sdk_config_mod
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from omnigent.inner.databricks_executor import (
     DatabricksExecutor,
@@ -510,14 +513,16 @@ class TestDatabricksExecutorToolCalls(unittest.TestCase):
 
 class TestDatabricksExecutorErrors(unittest.TestCase):
     def test_empty_stream(self):
-        """Stream with no chunks yields a TurnComplete with empty text."""
+        """Stream with no chunks (no finish_reason, no content, no tool calls) is
+        a truncated turn that died mid-stream, so it surfaces an ExecutorError
+        rather than a silent empty TurnComplete (#1118)."""
 
         async def _t():
             executor = DatabricksExecutor(client=FakeClient([]))
             events = [e async for e in executor.run_turn([], [], "")]
             self.assertEqual(len(events), 1)
-            self.assertIsInstance(events[0], TurnComplete)
-            self.assertEqual(events[0].response, "")
+            self.assertIsInstance(events[0], ExecutorError)
+            self.assertEqual(events[0].message, "Stream ended without finish_reason")
 
         _run(_t())
 
@@ -572,17 +577,27 @@ class TestDatabricksExecutorConfig(unittest.TestCase):
         _run(_t())
 
     def test_default_model(self):
-        """When no model is specified, falls back to databricks-claude-sonnet-4-6."""
+        """Catalog default resolution does not block the event-loop thread."""
 
         async def _t():
             chunks = _make_text_stream("ok")
             client = FakeClient(chunks)
             executor = DatabricksExecutor(client=client)
+            event_loop_thread = threading.get_ident()
 
-            [e async for e in executor.run_turn([], [], "", config=ExecutorConfig())]
+            def _resolve_model(provider_name: str, *, family: str) -> SimpleNamespace:
+                self.assertNotEqual(threading.get_ident(), event_loop_thread)
+                self.assertEqual((provider_name, family), ("databricks", "claude"))
+                return SimpleNamespace(model_id="catalog-databricks-claude-default")
+
+            with patch(
+                "omnigent.models.model_catalog.resolve_catalog_model",
+                side_effect=_resolve_model,
+            ):
+                [e async for e in executor.run_turn([], [], "", config=ExecutorConfig())]
             self.assertEqual(
                 client.chat.completions.last_kwargs["model"],
-                "databricks-claude-sonnet-4-6",
+                "catalog-databricks-claude-default",
             )
 
         _run(_t())
@@ -699,6 +714,8 @@ from omnigent.inner.databricks_executor import (  # noqa: E402
     _read_databrickscfg,
     _read_databrickscfg_file_fallback,
     _read_databrickscfg_host,
+    databrickscfg_workspace_id_for_host,
+    databrickscfg_workspace_id_for_profile,
 )
 
 _AUTH_ENV_VARS: tuple[str, ...] = (
@@ -754,6 +771,7 @@ def pat_only_cfg(
     monkeypatch.setattr(
         "databricks.sdk.config.get_host_metadata",
         _raise_offline_host_metadata,
+        raising=False,
     )
     contents = textwrap.dedent(
         """
@@ -781,6 +799,27 @@ def test_read_databrickscfg_pat_profile_returns_token_verbatim(
     assert creds is not None
     assert creds.host == "https://example.cloud.databricks.com"
     assert creds.token == "dapi-fake-pat-token-for-unit-test"
+
+
+@pytest.mark.parametrize("reader", [_read_databrickscfg, _read_databrickscfg_file_fallback])
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "token = private-malformed-secret\n",
+        "[broken]\nhost = https://workspace.example\nprivate-malformed-secret\n",
+        "[broken]\nhost = https://workspace.example\nhost = private-malformed-secret\n",
+    ],
+)
+def test_ambient_credential_probe_handles_malformed_profile(
+    tmp_path, monkeypatch, clean_databricks_env, caplog, reader, contents
+):
+    profile = tmp_path / "databrickscfg"
+    profile.write_text(contents)
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile))
+
+    assert reader("broken") is None
+    assert "private-malformed-secret" not in caplog.text
+    assert not any(record.exc_info for record in caplog.records)
 
 
 def test_read_databrickscfg_missing_profile_falls_back_to_file_reader(
@@ -869,6 +908,68 @@ def test_read_databrickscfg_host_missing_named_profile_does_not_fallback(
     assert _read_databrickscfg_host("missing-profile") is None
 
 
+def test_databricks_gateway_host_ignores_env_override_for_explicit_profile(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+) -> None:
+    """An explicit profile's gateway host must match its ``--profile`` token.
+
+    ``databricks auth token --profile P`` mints a bearer for P's own workspace
+    and ignores ``DATABRICKS_HOST``. If the gateway base URL were resolved via
+    the SDK (which lets ``DATABRICKS_HOST`` override the profile host), the base
+    URL and the token would target different workspaces and the gateway rejects
+    the token. So the host must come from the profile section directly.
+    """
+    from omnigent.inner.databricks_executor import _databricks_gateway_host
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        textwrap.dedent(
+            """
+        [oss]
+        host = https://profile-workspace.cloud.databricks.com
+        auth_type = databricks-cli
+        """
+        ).lstrip()
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("DATABRICKS_HOST", "https://other-workspace.cloud.databricks.com")
+
+    assert _databricks_gateway_host("oss") == "https://profile-workspace.cloud.databricks.com"
+
+
+def test_databricks_gateway_host_missing_profile_falls_back_to_ambient(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+) -> None:
+    """A profile absent from the file falls back to the ambient/env chain.
+
+    Mirrors a spec authored with ``profile: P`` that now runs on a Databricks
+    App container with no matching section: there is no profile-pinned token to
+    diverge from, so ambient ``DATABRICKS_HOST`` is the right host.
+    """
+    from omnigent.inner.databricks_executor import _databricks_gateway_host
+
+    # Stub the SDK's host-metadata probe (a real HTTP GET with retries) so the
+    # ambient-credential resolution stays offline and fast.
+    monkeypatch.setattr(
+        "databricks.sdk.config.get_host_metadata",
+        _raise_offline_host_metadata,
+        raising=False,
+    )
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text("# no matching profile\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("DATABRICKS_HOST", "https://ambient-workspace.cloud.databricks.com")
+    monkeypatch.setenv("DATABRICKS_TOKEN", "dapi-ambient-token")
+
+    assert _databricks_gateway_host("missing-profile") == (
+        "https://ambient-workspace.cloud.databricks.com"
+    )
+
+
 def test_codex_executor_gateway_uses_host_only_oauth_profile(
     tmp_path: _Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -892,10 +993,6 @@ def test_codex_executor_gateway_uses_host_only_oauth_profile(
         ).lstrip()
     )
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
-    monkeypatch.setattr(
-        "omnigent.inner.codex_executor._read_databrickscfg",
-        lambda _profile: None,
-    )
 
     from omnigent.inner.codex_executor import CodexExecutor
 
@@ -1528,17 +1625,10 @@ def test_codex_executor_uses_cli_auth_command_not_env_token(
     def _counting_read(profile=None):
         nonlocal call_count
         call_count += 1
-        return type(
-            "Creds",
-            (),
-            {
-                "host": "https://host",
-                "token": f"tok-{call_count}",
-            },
-        )()
+        return "https://host"
 
     monkeypatch.setattr(
-        "omnigent.inner.codex_executor._read_databrickscfg",
+        "omnigent.inner.codex_executor._databricks_gateway_host",
         _counting_read,
     )
 
@@ -1716,6 +1806,556 @@ def test_resolve_auth_for_host_prefers_matching_profile(
     assert constructed == [{"profile": "my-ws"}]
 
 
+def test_resolve_auth_for_host_uses_profile_cli_when_sdk_is_ambiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI profiles mint by profile before the SDK, whose host lookup is ambiguous here."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[expired]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+        "[fresh]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+
+    attempts: list[tuple[str, object]] = []
+
+    def _ambiguous_sdk_config(**kwargs: str) -> object:
+        attempts.append(("sdk", kwargs))
+        raise ValueError(
+            "databricks-cli: expired and fresh match "
+            "https://example.databricks.com. Use --profile to specify which profile to use"
+        )
+
+    def _run_databricks(args: list[str], **kwargs: object) -> SimpleNamespace:
+        attempts.append(("cli", args))
+        assert "--host" not in args
+        profile = args[args.index("--profile") + 1]
+        if profile == "expired":
+            return SimpleNamespace(returncode=1, stdout="", stderr="expired")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"access_token": "fresh-token"}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(databricks_executor, "_sdk_config", _ambiguous_sdk_config)
+    monkeypatch.setattr(databricks_executor.shutil, "which", lambda name: "/usr/bin/databricks")
+    monkeypatch.setattr(databricks_executor.subprocess, "run", _run_databricks)
+
+    auth, host = databricks_executor._resolve_databricks_auth(
+        host="https://example.databricks.com"
+    )
+
+    assert auth.current_token() == "fresh-token"
+    assert auth.current_token() == "fresh-token"
+    assert host == "https://example.databricks.com"
+    assert attempts == [
+        (
+            "cli",
+            [
+                "/usr/bin/databricks",
+                "auth",
+                "token",
+                "--profile",
+                "expired",
+                "--output",
+                "json",
+            ],
+        ),
+        ("sdk", {"profile": "expired"}),
+        (
+            "cli",
+            [
+                "/usr/bin/databricks",
+                "auth",
+                "token",
+                "--profile",
+                "fresh",
+                "--output",
+                "json",
+            ],
+        ),
+    ]
+
+
+def _fake_profile_sources(
+    monkeypatch: pytest.MonkeyPatch, *, stale: set[str], sdk_tokens: dict[str, str]
+) -> list[tuple[str, str]]:
+    """Fake the SDK and the Databricks CLI per profile and record each attempt.
+
+    :param stale: Profiles whose CLI login has expired.
+    :param sdk_tokens: Profiles the SDK authenticates, mapped to their token.
+    :returns: The ``(source, profile)`` attempts, in order.
+    """
+    from omnigent.inner import databricks_executor
+
+    attempts: list[tuple[str, str]] = []
+
+    def _sdk(**kwargs: str) -> _StubSdkConfig:
+        attempts.append(("sdk", kwargs["profile"]))
+        if kwargs["profile"] not in sdk_tokens:
+            raise ValueError("default auth: cannot configure default credentials")
+        return _StubSdkConfig(
+            host="https://example.databricks.com", token=sdk_tokens[kwargs["profile"]]
+        )
+
+    def _cli(args: list[str], **kwargs: object) -> SimpleNamespace:
+        profile = args[args.index("--profile") + 1]
+        attempts.append(("cli", profile))
+        if profile in stale:
+            return SimpleNamespace(returncode=1, stdout="", stderr="refresh token is invalid")
+        return SimpleNamespace(
+            returncode=0, stdout=json.dumps({"access_token": f"{profile}-token"}), stderr=""
+        )
+
+    monkeypatch.setattr(databricks_executor, "_sdk_config", _sdk)
+    monkeypatch.setattr(databricks_executor.shutil, "which", lambda name: "/usr/bin/databricks")
+    monkeypatch.setattr(databricks_executor.subprocess, "run", _cli)
+    return attempts
+
+
+def test_resolve_auth_for_host_mints_cli_profiles_without_the_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A working ``databricks-cli`` profile never loads the SDK (~0.7 s to import)."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[ws]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setitem(sys.modules, "databricks.sdk.config", None)
+    attempts = _fake_profile_sources(monkeypatch, stale=set(), sdk_tokens={})
+
+    auth, host = databricks_executor._resolve_databricks_auth(
+        host="https://example.databricks.com"
+    )
+
+    assert auth.current_token() == "ws-token"
+    assert host == "https://example.databricks.com"
+    assert attempts == [("cli", "ws")]
+
+
+def test_cli_mint_reports_the_host_the_profile_configures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CLI mint returns the workspace URL an SDK mint would, not the caller's spelling."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[ws]\nhost = HTTPS://Example.databricks.com/\nauth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    attempts = _fake_profile_sources(monkeypatch, stale=set(), sdk_tokens={})
+
+    _auth, host = databricks_executor._resolve_databricks_auth(
+        host="https://example.databricks.com"
+    )
+
+    assert attempts == [("cli", "ws")]
+    assert host == "https://Example.databricks.com"
+
+
+def test_resolve_auth_for_host_tries_the_remembered_profile_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the server accepted a profile, later walks skip the stale login listed first."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[stale]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+        "[live]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    attempts = _fake_profile_sources(monkeypatch, stale={"stale"}, sdk_tokens={})
+
+    first, _ = databricks_executor._resolve_databricks_auth(host="https://example.databricks.com")
+    assert first.current_token() == "live-token"
+    assert attempts == [("cli", "stale"), ("sdk", "stale"), ("cli", "live")]
+    assert databricks_executor._remembered_profiles() == {}, "minting alone remembers nothing"
+
+    databricks_executor._remember_profile("https://example.databricks.com", "live")
+    attempts.clear()
+    later, _ = databricks_executor._resolve_databricks_auth(host="https://example.databricks.com")
+
+    assert later.current_token() == "live-token"
+    assert attempts == [("cli", "live")]
+
+    databricks_executor._forget_remembered_profile("https://example.databricks.com")
+    attempts.clear()
+    databricks_executor._resolve_databricks_auth(host="https://example.databricks.com")
+    assert attempts[0] == ("cli", "stale")
+
+
+def test_remembered_profile_matches_any_spelling_of_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host spellings that match the same profiles share one remembered entry."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[stale]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+        "[live]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    attempts = _fake_profile_sources(monkeypatch, stale={"stale"}, sdk_tokens={})
+
+    databricks_executor._remember_profile("https://Example.databricks.com/", "live")
+    databricks_executor._remember_profile("example.databricks.com", "live")
+    assert databricks_executor._remembered_profiles() == {"example.databricks.com": "live"}
+
+    databricks_executor._resolve_databricks_auth(host="HTTPS://EXAMPLE.databricks.com")
+    assert attempts == [("cli", "live")]
+
+    databricks_executor._forget_remembered_profile("example.databricks.com/")
+    assert databricks_executor._remembered_profiles() == {}
+
+
+def test_remembered_profile_keeps_the_identity_preference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A service principal is never remembered, and the env profile stays first."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[user]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+        "[sp]\nhost = https://example.databricks.com\n"
+        "client_id = svc-id\nclient_secret = svc-secret\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    attempts = _fake_profile_sources(
+        monkeypatch, stale={"user", "sp"}, sdk_tokens={"sp": "sp-token"}
+    )
+
+    databricks_executor._remember_profile("https://example.databricks.com", "sp")
+    assert databricks_executor._remembered_profiles() == {}
+
+    auth, _ = databricks_executor._resolve_databricks_auth(host="https://example.databricks.com")
+    assert auth.current_token() == "sp-token"
+    assert attempts[0] == ("cli", "user"), "the user's login must be retried first"
+
+    assert databricks_executor._prefer_remembered_profile(
+        ["env", "user", "other"], "other", set()
+    ) == ["other", "env", "user"]
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "env")
+    assert databricks_executor._prefer_remembered_profile(
+        ["env", "user", "other"], "other", set()
+    ) == ["env", "other", "user"]
+
+
+def test_resolve_auth_for_host_prefers_the_profile_pinned_to_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a host fronting several workspaces, the ``?o=`` target's profile mints first."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[other]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+        "workspace_id = 111\n"
+        "[unpinned]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+        "[target]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+        "workspace_id = 222\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    attempts = _fake_profile_sources(monkeypatch, stale={"target"}, sdk_tokens={})
+    host = "https://example.databricks.com"
+
+    # The last-accepted profile was for the other workspace; the target still wins.
+    databricks_executor._remember_profile(host, "other")
+    auth, _ = databricks_executor._resolve_databricks_auth(host=host, workspace_id="222")
+
+    # Nothing is dropped: an expired target login falls through to the rest.
+    assert attempts == [("cli", "target"), ("sdk", "target"), ("cli", "unpinned")]
+    assert auth.current_token() == "unpinned-token"
+
+    attempts.clear()
+    databricks_executor._resolve_databricks_auth(host=host)
+    assert attempts == [("cli", "other")], "without a target the order is unchanged"
+
+
+def test_workspace_preference_keeps_the_identity_preference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The env profile stays first and service principals stay behind user profiles."""
+    import configparser
+
+    from omnigent.inner import databricks_executor
+
+    config = configparser.ConfigParser()
+    config.read_dict(
+        {
+            "env": {"workspace_id": "111"},
+            "user": {"workspace_id": "111"},
+            "target": {"workspace_id": "222"},
+            "sp": {"workspace_id": "222"},
+        }
+    )
+    ordered = ["env", "user", "target", "sp"]
+    prefer = databricks_executor._prefer_profiles_for_workspace
+
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    assert prefer(ordered, config, "222", {"sp"}) == ["target", "env", "user", "sp"]
+    assert prefer(ordered, config, None, {"sp"}) == ordered
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "env")
+    assert prefer(ordered, config, "222", {"sp"}) == ["env", "target", "user", "sp"]
+
+
+def test_remembered_profiles_survive_a_corrupt_or_unwritable_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad memory file falls back to the default order and never fails the resolution."""
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[stale]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+        "[live]\nhost = https://example.databricks.com\nauth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    (tmp_path / databricks_executor._REMEMBERED_PROFILES_FILE).write_text("{not json")
+    attempts = _fake_profile_sources(monkeypatch, stale={"stale"}, sdk_tokens={})
+
+    auth, _ = databricks_executor._resolve_databricks_auth(host="https://example.databricks.com")
+    assert auth.current_token() == "live-token"
+    assert attempts[0] == ("cli", "stale")
+
+    def _read_only(path: Path, payload: object) -> None:
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr("omnigent.install_ledger.atomic_write_json", _read_only)
+    databricks_executor._remember_profile("https://example.databricks.com", "live")
+    assert databricks_executor._remembered_profiles() == {}
+
+
+def test_profile_cli_auth_config_caches_until_token_nears_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The profile CLI fallback does not re-shell for every auth header."""
+    from omnigent.inner import databricks_executor
+
+    calls = 0
+    timestamps = iter([1000.0, 1001.0, 1020.0])
+
+    def _run_databricks(args: list[str], **kwargs: object) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"access_token": f"token-{calls}", "expires_in": 100}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(databricks_executor.time, "time", lambda: next(timestamps))
+    monkeypatch.setattr(databricks_executor.shutil, "which", lambda name: "/usr/bin/databricks")
+    monkeypatch.setattr(databricks_executor.subprocess, "run", _run_databricks)
+
+    cfg = databricks_executor._DatabricksCliProfileAuthConfig(
+        profile="fresh",
+        host="https://example.databricks.com",
+    )
+
+    assert cfg.authenticate() == {"Authorization": "Bearer token-1"}
+    assert cfg.authenticate() == {"Authorization": "Bearer token-1"}
+    assert cfg.authenticate() == {"Authorization": "Bearer token-2"}
+    assert calls == 2
+
+
+_CLI_NOW = dt.datetime(2026, 10, 8, 12, 0, tzinfo=dt.UTC).timestamp()
+
+
+def _cli_expiry(timestamp: float) -> str:
+    """Format *timestamp* like the Databricks CLI's ``expiry``: RFC 3339, nanoseconds, ``Z``."""
+    return dt.datetime.fromtimestamp(timestamp, dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
+
+
+def test_profile_cli_auth_config_refreshes_at_absolute_expiry_not_stale_expires_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI's ``expires_in`` stays at the original TTL, so it must not outlive ``expiry``.
+
+    A host that cached such a token for a day kept presenting an expired bearer.
+    """
+    from omnigent.inner import databricks_executor
+
+    clock = _CLI_NOW
+    calls = 0
+
+    def _run_databricks(args: list[str], **kwargs: object) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        payload = {
+            "access_token": f"token-{calls}",
+            "token_type": "Bearer",
+            "expiry": _cli_expiry(clock + 3600),
+            "expires_in": 86400,
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(databricks_executor.time, "time", lambda: clock)
+    monkeypatch.setattr(databricks_executor.shutil, "which", lambda name: "/usr/bin/databricks")
+    monkeypatch.setattr(databricks_executor.subprocess, "run", _run_databricks)
+
+    cfg = databricks_executor._DatabricksCliProfileAuthConfig(
+        profile="fresh",
+        host="https://example.databricks.com",
+    )
+
+    assert cfg.authenticate() == {"Authorization": "Bearer token-1"}
+    clock = _CLI_NOW + 1800
+    assert cfg.authenticate() == {"Authorization": "Bearer token-1"}
+    assert calls == 1
+    # Past the real expiry, expires_in alone would still call the token valid for ~23 h.
+    clock = _CLI_NOW + 3600 + 1
+    assert cfg.authenticate() == {"Authorization": "Bearer token-2"}
+    assert calls == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_ttl"),
+    [
+        pytest.param(
+            {"expiry": _cli_expiry(_CLI_NOW + 3600), "expires_in": 86400},
+            3600.0,
+            id="absolute-expiry-beats-stale-expires-in",
+        ),
+        pytest.param(
+            {"expiry": _cli_expiry(_CLI_NOW + 86400), "expires_in": 600},
+            600.0,
+            id="shorter-expires-in-still-shortens",
+        ),
+        pytest.param({"expiry": _cli_expiry(_CLI_NOW + 3600)}, 3600.0, id="expiry-only"),
+        pytest.param({"expires_in": 100}, 100.0, id="expires-in-only"),
+        pytest.param({"expires_in": "100"}, 100.0, id="expires-in-only-numeric-string"),
+        pytest.param(
+            {"expiry": "not-a-timestamp", "expires_in": 100},
+            100.0,
+            id="unparseable-expiry-falls-back-to-expires-in",
+        ),
+        pytest.param(
+            {"expiry": _cli_expiry(_CLI_NOW + 3600), "expires_in": "soon"},
+            3600.0,
+            id="unparseable-expires-in-falls-back-to-expiry",
+        ),
+    ],
+)
+def test_cli_token_expires_at_uses_earliest_usable_expiry(
+    payload: dict[str, object], expected_ttl: float
+) -> None:
+    """``expiry`` wins over a stale ``expires_in``; either one alone is still honoured."""
+    from omnigent.inner import databricks_executor
+
+    expires_at = databricks_executor._databricks_cli_token_expires_at(payload, now=_CLI_NOW)
+
+    assert expires_at == pytest.approx(_CLI_NOW + expected_ttl, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"expiry": "not-a-timestamp"}, {"expires_in": "soon"}],
+    ids=["empty", "unparseable-expiry", "unparseable-expires-in"],
+)
+def test_cli_token_expires_at_defaults_without_a_usable_expiry(
+    payload: dict[str, object],
+) -> None:
+    """With neither field usable, the token is cached for the conservative default TTL."""
+    from omnigent.inner import databricks_executor
+
+    expires_at = databricks_executor._databricks_cli_token_expires_at(payload, now=_CLI_NOW)
+
+    assert expires_at == _CLI_NOW + databricks_executor._CLI_TOKEN_DEFAULT_TTL_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("expiry", "expected"),
+    [
+        pytest.param(
+            "2026-10-09T06:42:32.629044447Z",
+            dt.datetime(2026, 10, 9, 6, 42, 32, 629044, tzinfo=dt.UTC),
+            id="cli-nanoseconds-zulu",
+        ),
+        pytest.param(
+            "2026-10-09T06:42:32.5Z",
+            dt.datetime(2026, 10, 9, 6, 42, 32, 500000, tzinfo=dt.UTC),
+            id="trimmed-fraction",
+        ),
+        pytest.param(
+            "2026-10-09T06:42:32Z",
+            dt.datetime(2026, 10, 9, 6, 42, 32, tzinfo=dt.UTC),
+            id="whole-seconds",
+        ),
+        pytest.param(
+            "2026-10-08T23:42:32.629044447-07:00",
+            dt.datetime(2026, 10, 9, 6, 42, 32, 629044, tzinfo=dt.UTC),
+            id="non-utc-offset",
+        ),
+        pytest.param(
+            "2026-10-09T06:42:32",
+            dt.datetime(2026, 10, 9, 6, 42, 32, tzinfo=dt.UTC),
+            id="naive-is-utc",
+        ),
+    ],
+)
+def test_cli_token_expires_at_parses_cli_expiry_formats(
+    expiry: str, expected: dt.datetime
+) -> None:
+    """The CLI's nanosecond ``Z`` timestamps parse instead of silently hitting a fallback."""
+    from omnigent.inner import databricks_executor
+
+    # No expires_in, so a failed parse would surface as the default TTL, not the expiry.
+    expires_at = databricks_executor._databricks_cli_token_expires_at(
+        {"expiry": expiry}, now=_CLI_NOW
+    )
+
+    assert expires_at == pytest.approx(expected.timestamp(), abs=1e-6)
+
+
+def test_profile_cli_token_error_does_not_include_stdout_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-zero CLI exit never reports stdout, which may contain a token."""
+    from omnigent.inner import databricks_executor
+
+    def _run_databricks(args: list[str], **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            returncode=1,
+            stdout=json.dumps({"access_token": "secret-token"}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(databricks_executor.shutil, "which", lambda name: "/usr/bin/databricks")
+    monkeypatch.setattr(databricks_executor.subprocess, "run", _run_databricks)
+
+    with pytest.raises(ValueError) as exc:
+        databricks_executor._databricks_cli_profile_token("fresh")
+
+    assert "secret-token" not in str(exc.value)
+    assert str(exc.value) == "databricks auth token --profile fresh failed"
+
+
 def test_resolve_auth_for_host_falls_back_to_cli_when_no_profile_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1782,3 +2422,1023 @@ def test_profiles_for_host_missing_file_returns_empty(
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "absent"))
 
     assert _databrickscfg_profiles_for_host("https://example.databricks.com") == []
+
+
+def _write_sp_and_user_cfg(tmp_path: Path) -> Path:
+    """Write a cfg with an M2M SP section before the user's [DEFAULT] section.
+
+    Both point at the same workspace host — the layout where a naive
+    file-order walk selects the service principal over the user.
+
+    :param tmp_path: Temporary directory for the config file.
+    :returns: The path to the written config file.
+    """
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[sp]\n"
+        "host = https://example.databricks.com\n"
+        "client_id = svc-id\n"
+        "client_secret = svc-secret\n"
+        "[DEFAULT]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    return cfg_path
+
+
+def test_host_selection_order_prefers_user_profile_over_m2m_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A U2M user profile outranks an M2M SP that comes first in the file.
+
+    An SP's static client credentials always authenticate, so if it is
+    tried first it silently wins and the host registers under the wrong
+    identity (invisible to the SSO-signed-in app user).
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+        _order_profiles_by_identity_preference,
+    )
+
+    def _host_profile_selection_order(host: str) -> list[str]:
+        return _order_profiles_by_identity_preference(
+            *_databrickscfg_host_matches_and_sp_sections(host)
+        )
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(_write_sp_and_user_cfg(tmp_path)))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+
+    assert _host_profile_selection_order("https://example.databricks.com") == [
+        "DEFAULT",
+        "sp",
+    ]
+
+
+def test_host_selection_order_env_profile_wins_even_when_it_is_an_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DATABRICKS_CONFIG_PROFILE is an explicit choice — it goes first.
+
+    Explicit intent outranks the identity heuristic: a user who exports
+    the SP profile's name gets the SP, and one who exports DEFAULT gets
+    their own profile even when the SP is first in the file.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+        _order_profiles_by_identity_preference,
+    )
+
+    def _host_profile_selection_order(host: str) -> list[str]:
+        return _order_profiles_by_identity_preference(
+            *_databrickscfg_host_matches_and_sp_sections(host)
+        )
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(_write_sp_and_user_cfg(tmp_path)))
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "sp")
+    assert _host_profile_selection_order("https://example.databricks.com") == [
+        "sp",
+        "DEFAULT",
+    ]
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "DEFAULT")
+    assert _host_profile_selection_order("https://example.databricks.com") == [
+        "DEFAULT",
+        "sp",
+    ]
+
+
+def test_host_selection_order_env_profile_for_other_host_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An env profile pinned to a DIFFERENT workspace does not reorder.
+
+    The host= path resolves a specific workspace; a profile name that
+    doesn't match that host must not jump the queue (it isn't even a
+    candidate).
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+        _order_profiles_by_identity_preference,
+    )
+
+    def _host_profile_selection_order(host: str) -> list[str]:
+        return _order_profiles_by_identity_preference(
+            *_databrickscfg_host_matches_and_sp_sections(host)
+        )
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[sp]\n"
+        "host = https://example.databricks.com\n"
+        "client_id = svc-id\n"
+        "client_secret = svc-secret\n"
+        "[elsewhere]\n"
+        "host = https://other.databricks.com\n"
+        "auth_type = databricks-cli\n"
+        "[DEFAULT]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "elsewhere")
+
+    assert _host_profile_selection_order("https://example.databricks.com") == [
+        "DEFAULT",
+        "sp",
+    ]
+
+
+def test_host_selection_order_sp_only_config_still_offers_the_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An SP-only machine keeps working: the SP stays a candidate.
+
+    Deprioritising is not dropping — CI boxes whose only credential is a
+    service principal must still resolve auth for the host.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+        _order_profiles_by_identity_preference,
+    )
+
+    def _host_profile_selection_order(host: str) -> list[str]:
+        return _order_profiles_by_identity_preference(
+            *_databrickscfg_host_matches_and_sp_sections(host)
+        )
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[sp]\n"
+        "host = https://example.databricks.com\n"
+        "client_id = svc-id\n"
+        "client_secret = svc-secret\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+
+    assert _host_profile_selection_order("https://example.databricks.com") == ["sp"]
+
+
+def test_sp_sections_not_polluted_by_default_section_inheritance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[DEFAULT]'s auth_type must not leak into named SP sections.
+
+    ConfigParser inherits default-section keys into every section; a
+    [DEFAULT] carrying ``auth_type = databricks-cli`` would then make an
+    SP section (client_id/client_secret, no own auth_type) look like a
+    user profile and defeat the deprioritisation.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+    )
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(_write_sp_and_user_cfg(tmp_path)))
+
+    # The SP set (second element) classifies every section regardless of host.
+    _matches, sp_sections = _databrickscfg_host_matches_and_sp_sections(
+        "https://example.databricks.com"
+    )
+    assert sp_sections == {"sp"}
+
+
+def test_sp_section_with_explicit_user_auth_type_is_not_an_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A section with client creds but a user auth_type stays a user profile.
+
+    ``auth_type`` is the SDK's explicit selector; when it names an
+    interactive/user mode the stray client keys don't make it a machine
+    identity.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+    )
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[mixed]\n"
+        "host = https://example.databricks.com\n"
+        "client_id = stray-id\n"
+        "client_secret = stray-secret\n"
+        "auth_type = databricks-cli\n"
+        "[m2m]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = oauth-m2m\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+
+    _matches, sp_sections = _databrickscfg_host_matches_and_sp_sections(
+        "https://example.databricks.com"
+    )
+    assert sp_sections == {"m2m"}
+
+
+def test_azure_service_principal_fields_are_classified_as_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Azure SP (azure_client_id/secret, no explicit auth_type) is an SP.
+
+    The databricks-sdk configures an Azure service principal with
+    ``azure_client_id`` / ``azure_client_secret`` and often no explicit
+    ``auth_type``. If it were not classified as an SP it would land in the
+    "user" bucket and could keep precedence over a real user profile for the
+    same host — re-weakening the ordering.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+    )
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[azure-sp]\n"
+        "host = https://example.databricks.com\n"
+        "azure_client_id = azure-id\n"
+        "azure_client_secret = azure-secret\n"
+        "azure_tenant_id = tenant\n"
+        "[DEFAULT]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+
+    _matches, sp_sections = _databrickscfg_host_matches_and_sp_sections(
+        "https://example.databricks.com"
+    )
+    assert sp_sections == {"azure-sp"}
+
+
+def test_federated_oidc_machine_auth_types_are_classified_as_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Federated-OIDC machine flows are classified as SPs, not user profiles.
+
+    Machine flows like ``github-oidc`` / ``env-oidc`` carry no
+    client_secret pair, so the credential heuristic alone would miss them
+    and drop them in the "user" bucket — where they could outrank a real
+    U2M/PAT profile for the same host, the same mis-ranking this ordering
+    exists to prevent. They must be recognized by ``auth_type``.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+    )
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[gh-oidc]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = github-oidc\n"
+        "[env-oidc]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = env-oidc\n"
+        "[DEFAULT]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+
+    _matches, sp_sections = _databrickscfg_host_matches_and_sp_sections(
+        "https://example.databricks.com"
+    )
+    assert sp_sections == {"gh-oidc", "env-oidc"}
+
+
+def test_cloud_machine_auth_types_are_classified_as_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GCP service accounts, Azure MSI, and metadata-service are machine identities.
+
+    Like the federated-OIDC flows, these SDK machine ``auth_type``s carry
+    no client_secret pair, so the credential heuristic alone would miss
+    them and drop them in the "user" bucket — where a GCP service account
+    or Azure managed identity could outrank a real user profile for the
+    same host. They must be recognized by ``auth_type``.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+    )
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[gcp-sa]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = google-credentials\n"
+        "[gcp-id]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = google-id\n"
+        "[azure-mi]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = azure-msi\n"
+        "[metadata]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = metadata-service\n"
+        "[DEFAULT]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+
+    _matches, sp_sections = _databrickscfg_host_matches_and_sp_sections(
+        "https://example.databricks.com"
+    )
+    assert sp_sections == {"gcp-sa", "gcp-id", "azure-mi", "metadata"}
+
+
+def test_resolve_auth_for_host_prefers_user_over_gcp_service_account_first_in_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A GCP service account first in the file must not outrank the user.
+
+    ``google-credentials`` carries no client_secret pair, so before it was
+    added to the machine set it fell into the "user" bucket and a
+    first-in-file GCP service account still won — the exact wrong-identity
+    bug, unresolved for GCP. The user profile must win, and a stale-user
+    fallthrough to the service account must still warn.
+    """
+    from omnigent.inner import databricks_executor
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[gcp-sa]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = google-credentials\n"
+        "[DEFAULT]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+
+    def _fake_sdk_config(**kwargs: str) -> _StubSdkConfig:
+        token = "sa-token" if kwargs.get("profile") == "gcp-sa" else "user-token"
+        return _StubSdkConfig(host="https://example.databricks.com", token=token)
+
+    monkeypatch.setattr(databricks_executor, "_sdk_config", _fake_sdk_config)
+
+    # Healthy user wins over the first-in-file GCP service account.
+    auth, _host = databricks_executor._resolve_databricks_auth(
+        host="https://example.databricks.com"
+    )
+    assert auth.current_token() == "user-token"
+
+    # When the user profile fails, the fallthrough to the SA warns (naming it).
+    def _user_fails(**kwargs: str) -> _StubSdkConfig:
+        if kwargs.get("profile") == "gcp-sa":
+            return _StubSdkConfig(host="https://example.databricks.com", token="sa-token")
+        raise ValueError("DEFAULT: token expired")
+
+    monkeypatch.setattr(databricks_executor, "_sdk_config", _user_fails)
+    monkeypatch.setattr(databricks_executor.shutil, "which", lambda name: "/usr/bin/databricks")
+    monkeypatch.setattr(
+        databricks_executor.subprocess,
+        "run",
+        lambda args, **kw: SimpleNamespace(returncode=1, stdout="", stderr="expired"),
+    )
+    with caplog.at_level("WARNING", logger=databricks_executor.logger.name):
+        auth, _host = databricks_executor._resolve_databricks_auth(
+            host="https://example.databricks.com"
+        )
+    assert auth.current_token() == "sa-token"
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert any("service principal 'gcp-sa'" in m and "DEFAULT" in m for m in warnings), warnings
+
+
+def test_resolve_auth_for_host_env_profile_selects_sp_over_valid_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit DATABRICKS_CONFIG_PROFILE naming the SP wins end-to-end.
+
+    Ordering puts users ahead of SPs by default, but an explicit env
+    selection is intent and must win even when a valid user profile matches
+    the same host. The ordering unit test covers this; this asserts the
+    resolver actually mints the SP's token, not the user's.
+    """
+    from omnigent.inner import databricks_executor
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(_write_sp_and_user_cfg(tmp_path)))
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "sp")
+
+    def _fake_sdk_config(**kwargs: str) -> _StubSdkConfig:
+        token = "sp-token" if kwargs.get("profile") == "sp" else "user-token"
+        return _StubSdkConfig(host="https://example.databricks.com", token=token)
+
+    monkeypatch.setattr(databricks_executor, "_sdk_config", _fake_sdk_config)
+
+    auth, _host = databricks_executor._resolve_databricks_auth(
+        host="https://example.databricks.com"
+    )
+    assert auth.current_token() == "sp-token"
+
+
+def test_section_with_explicit_empty_host_does_not_inherit_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit empty ``host =`` overrides inheritance to no host.
+
+    Key-presence, not truthiness: a section that writes ``host =`` (empty)
+    has opted out of the workspace, so it must not fall back to [DEFAULT]'s
+    host and spuriously match — matching ConfigParser's own semantics.
+    """
+    from omnigent.inner.databricks_executor import (
+        _databrickscfg_host_matches_and_sp_sections,
+    )
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[blank-host]\n"
+        "host =\n"
+        "auth_type = databricks-cli\n"
+        "[inherits]\n"
+        "auth_type = databricks-cli\n"
+        "[DEFAULT]\n"
+        "host = https://example.databricks.com\n"
+        "auth_type = databricks-cli\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+
+    matches, _sp = _databrickscfg_host_matches_and_sp_sections("https://example.databricks.com")
+    # `inherits` (no host key) inherits DEFAULT's host and matches; DEFAULT
+    # itself matches; `blank-host` (explicit empty) opted out and does not.
+    assert "blank-host" not in matches
+    assert set(matches) == {"inherits", "DEFAULT"}
+
+
+def test_resolve_auth_for_host_selects_user_token_over_sp_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end through the host= path: the user's bearer wins, not the SP's."""
+    from omnigent.inner import databricks_executor
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(_write_sp_and_user_cfg(tmp_path)))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+
+    def _fake_sdk_config(**kwargs: str) -> _StubSdkConfig:
+        token = "sp-token" if kwargs.get("profile") == "sp" else "user-token"
+        return _StubSdkConfig(host="https://example.databricks.com", token=token)
+
+    monkeypatch.setattr(databricks_executor, "_sdk_config", _fake_sdk_config)
+
+    auth, host = databricks_executor._resolve_databricks_auth(
+        host="https://example.databricks.com"
+    )
+
+    assert auth.current_token() == "user-token"
+    assert host == "https://example.databricks.com"
+
+
+def test_resolve_auth_for_host_warns_when_stale_user_falls_through_to_sp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stale user profile that fails auth must warn before the SP wins.
+
+    Ordering deprioritizes the SP but does not drop it: if the preferred
+    user profile fails to authenticate (e.g. an expired OAuth grant) while
+    the SP's static creds still mint, the host would silently register
+    under the service principal again — the original wrong-identity bug,
+    just triggered by a stale token. The fallback must be loud so the user
+    is not left with an empty host picker without explanation.
+    """
+    from omnigent.inner import databricks_executor
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(_write_sp_and_user_cfg(tmp_path)))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+
+    def _fake_sdk_config(**kwargs: str) -> _StubSdkConfig:
+        # The user's [DEFAULT] OAuth grant is expired; only the SP mints.
+        if kwargs.get("profile") == "sp":
+            return _StubSdkConfig(host="https://example.databricks.com", token="sp-token")
+        raise ValueError("DEFAULT: token expired")
+
+    def _run_databricks(args: list[str], **kwargs: object) -> SimpleNamespace:
+        # The CLI fallback for the expired user profile also fails.
+        return SimpleNamespace(returncode=1, stdout="", stderr="expired")
+
+    monkeypatch.setattr(databricks_executor, "_sdk_config", _fake_sdk_config)
+    monkeypatch.setattr(databricks_executor.shutil, "which", lambda name: "/usr/bin/databricks")
+    monkeypatch.setattr(databricks_executor.subprocess, "run", _run_databricks)
+
+    with caplog.at_level("WARNING", logger=databricks_executor.logger.name):
+        auth, _host = databricks_executor._resolve_databricks_auth(
+            host="https://example.databricks.com"
+        )
+
+    # The SP is still used (SP-only reachability is preserved)...
+    assert auth.current_token() == "sp-token"
+    # ...but the fallback is announced, naming the SP and the failed user profile.
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert any("service principal 'sp'" in m and "DEFAULT" in m for m in warnings), warnings
+
+
+def test_stream_ended_without_finish_reason_with_content_completes() -> None:
+    """A truncated stream that still produced text surfaces that text as a
+    TurnComplete (not an error) — only the empty case is fatal (#1118)."""
+
+    async def _t() -> None:
+        # Content arrives, then the stream ends without a finish_reason.
+        chunks = [FakeStreamChunk(choices=[FakeStreamChoice(delta=FakeDelta(content="partial"))])]
+        executor = DatabricksExecutor(client=FakeClient(chunks))
+
+        events = [
+            e
+            async for e in executor.run_turn(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+                system_prompt="Be helpful.",
+                config=ExecutorConfig(model="databricks-kimi-k2-6"),
+            )
+        ]
+
+        assert not [e for e in events if isinstance(e, ExecutorError)]
+        turn_events = [e for e in events if isinstance(e, TurnComplete)]
+        assert len(turn_events) == 1
+        assert turn_events[0].response == "partial"
+
+    _run(_t())
+
+
+def test_databrickscfg_workspace_id_for_host_reads_matching_profile(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch, clean_databricks_env: None
+) -> None:
+    """The workspace id is read from the ~/.databrickscfg profile matching the host.
+
+    ``databricks auth login`` records the resolved workspace id per profile;
+    matching is scheme-insensitive and trailing-slash tolerant, so a bare-host
+    cfg entry matches an ``https://`` query.
+    """
+    cfg = tmp_path / "databrickscfg"
+    cfg.write_text(
+        textwrap.dedent(
+            """
+            [acme]
+            host = https://acme.databricks.com
+            workspace_id = 4242424242424242
+            auth_type = databricks-cli
+
+            [no-ws]
+            host = https://plain.databricks.com
+            auth_type = databricks-cli
+            """
+        ).lstrip()
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+
+    assert databrickscfg_workspace_id_for_host("https://acme.databricks.com") == "4242424242424242"
+    # A profile without the field, and an unknown host, both resolve to None.
+    assert databrickscfg_workspace_id_for_host("https://plain.databricks.com") is None
+    assert databrickscfg_workspace_id_for_host("https://other.databricks.com") is None
+
+
+def test_databrickscfg_workspace_id_for_profile_reads_exact_profile(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch, clean_databricks_env: None
+) -> None:
+    """Profile-based workspace lookup does not pick another matching host."""
+    cfg = tmp_path / "databrickscfg"
+    cfg.write_text(
+        textwrap.dedent(
+            """
+            [DEFAULT]
+            workspace_id = default-ws
+
+            [expired]
+            host = https://acme.databricks.com
+            workspace_id = workspace-a
+            auth_type = databricks-cli
+
+            [fresh]
+            host = https://acme.databricks.com
+            workspace_id = workspace-b
+            auth_type = databricks-cli
+            """
+        ).lstrip()
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+
+    assert databrickscfg_workspace_id_for_profile("fresh") == "workspace-b"
+    assert databrickscfg_workspace_id_for_profile("expired") == "workspace-a"
+    assert databrickscfg_workspace_id_for_profile("DEFAULT") == "default-ws"
+    assert databrickscfg_workspace_id_for_profile("missing") is None
+
+
+def test_databrickscfg_workspace_id_for_host_missing_file_returns_none(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch, clean_databricks_env: None
+) -> None:
+    """A missing ~/.databrickscfg never raises — it resolves to None."""
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "absent"))
+    assert databrickscfg_workspace_id_for_host("https://acme.databricks.com") is None
+
+
+@pytest.mark.parametrize(
+    "stale_headers",
+    [None, {}, {"Authorization": "Basic invalid"}, {"Authorization": "Bearer "}],
+    ids=["exception", "missing-header", "non-bearer", "empty-bearer"],
+)
+@pytest.mark.parametrize("credentials_repaired", [True, False], ids=["repaired", "unavailable"])
+def test_reused_token_source_re_resolves_when_cached_auth_goes_stale(
+    monkeypatch, stale_headers, credentials_repaired
+):
+    """A stale cached auth is replaced before retrying the mint."""
+    from omnigent.inner.databricks_executor import (
+        _DatabricksBearerAuth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    class _Cfg:
+        def __init__(self, token):
+            self.token = token
+            self.stale = False
+
+        def authenticate(self):
+            if self.stale:
+                if stale_headers is None:
+                    raise FileNotFoundError("baked CLI binary path was deleted")
+                return stale_headers
+            return {"Authorization": f"Bearer {self.token}"}
+
+    cfgs = []
+
+    def _fake_resolve(profile=None, *, host=None):
+        cfgs.append(_Cfg(f"tok-{len(cfgs) + 1}"))
+        cfgs[-1].stale = len(cfgs) > 1 and not credentials_repaired
+        return _DatabricksBearerAuth(cfgs[-1], profile_name=None), "https://ex.test"
+
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._resolve_databricks_auth", _fake_resolve
+    )
+
+    source = _ReusedDatabricksTokenSource()
+    assert source.current_token() == "tok-1"
+    assert source.current_token() == "tok-1"
+    assert len(cfgs) == 1, "happy-path mints must reuse the resolved auth"
+
+    cfgs[0].stale = True
+    refreshed = source.current_token()
+    assert refreshed == "tok-2" if credentials_repaired else not refreshed
+    assert len(cfgs) == 2
+    refreshed_again = source.current_token()
+    assert refreshed_again == "tok-2" if credentials_repaired else not refreshed_again
+    assert len(cfgs) == (2 if credentials_repaired else 3)
+
+
+@pytest.mark.parametrize(
+    ("initial_host", "next_host"),
+    [
+        (None, "https://workspace.example.test"),
+        ("https://old.example.test", "https://workspace.example.test"),
+        ("https://old.example.test", None),
+    ],
+    ids=["paired", "repaired", "removed"],
+)
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+def test_reused_token_source_follows_saved_workspace_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: _Path,
+    initial_host: str | None,
+    next_host: str | None,
+    available: bool,
+) -> None:
+    """Re-login changes the source even when the SDK config file is unchanged."""
+    from omnigent import cli_auth
+    from omnigent.inner.databricks_executor import (
+        DatabricksAuthError,
+        _DatabricksBearerAuth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    monkeypatch.setattr(cli_auth, "_token_file_path", lambda: tmp_path / "auth_tokens.json")
+    server = "https://server.example.test"
+    if initial_host is not None:
+        cli_auth.store_databricks_auth(server, initial_host)
+
+    class _Cfg:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": f"Bearer {self.token}"}
+
+    resolutions: list[str | None] = []
+
+    def _resolve(profile=None, *, host=None):
+        assert profile is None
+        resolutions.append(host)
+        if len(resolutions) > 1 and not available:
+            raise DatabricksAuthError("workspace credentials unavailable")
+        return _DatabricksBearerAuth(_Cfg(f"token-{len(resolutions)}")), host
+
+    monkeypatch.setattr("omnigent.inner.databricks_executor._resolve_databricks_auth", _resolve)
+    source = _ReusedDatabricksTokenSource(server)
+    assert source.current_token() == "token-1"
+    assert source.current_token() == "token-1"
+    assert resolutions == [initial_host]
+
+    if next_host is None:
+        cli_auth.clear_token(server)
+    else:
+        cli_auth.store_databricks_auth(server, next_host)
+
+    assert source.current_token() == ("token-2" if available else None)
+    assert resolutions == [initial_host, next_host]
+    if available:
+        assert source.current_token() == "token-2"
+        assert len(resolutions) == 2
+
+
+def test_reused_token_source_retries_resolution_after_failure(monkeypatch):
+    """A failed resolution is retried on the next mint."""
+    from omnigent.inner.databricks_executor import (
+        DatabricksAuthError,
+        _DatabricksBearerAuth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    class _Cfg:
+        def authenticate(self):
+            return {"Authorization": "Bearer tok-late"}
+
+    available = {"ok": False}
+
+    def _fake_resolve(profile=None, *, host=None):
+        if not available["ok"]:
+            raise DatabricksAuthError("not logged in")
+        return _DatabricksBearerAuth(_Cfg(), profile_name=None), "https://ex.test"
+
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._resolve_databricks_auth", _fake_resolve
+    )
+
+    source = _ReusedDatabricksTokenSource()
+    assert source.current_token() is None
+    available["ok"] = True
+    assert source.current_token() == "tok-late"
+
+
+def test_reused_token_source_logs_first_failure_until_resolution_succeeds(monkeypatch, caplog):
+    """Only the first failure after a success is logged; a recovery re-arms it."""
+    from omnigent.inner.databricks_executor import (
+        DatabricksAuthError,
+        _DatabricksBearerAuth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    class _Cfg:
+        def authenticate(self):
+            raise DatabricksAuthError("mint failed")
+
+    outcomes = iter(["not logged in", "profile DEFAULT not found", None, "not logged in"])
+
+    def _fake_resolve(profile=None, *, host=None):
+        cause = next(outcomes)
+        if cause is not None:
+            raise DatabricksAuthError(cause)
+        return _DatabricksBearerAuth(_Cfg(), profile_name=None), "https://ex.test"
+
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._resolve_databricks_auth", _fake_resolve
+    )
+
+    source = _ReusedDatabricksTokenSource()
+    with caplog.at_level("INFO", logger="omnigent.inner.databricks_executor"):
+        for _ in range(4):
+            assert source.current_token() is None
+
+    messages = [r.getMessage() for r in caplog.records if "SDK auth unavailable" in r.getMessage()]
+    assert messages == [
+        "Databricks SDK auth unavailable: DatabricksAuthError: not logged in",
+        "Databricks SDK auth unavailable: DatabricksAuthError: not logged in",
+    ]
+
+
+@pytest.mark.parametrize("config_file_env", ["absolute", "tilde"])
+def test_reused_token_source_picks_up_a_rotated_pat_profile(
+    config_file_env: str,
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+) -> None:
+    """A PAT profile rewritten on disk is served on the next mint, without a restart.
+
+    The profile is reached through a symlink and replaced atomically, the way a
+    credential agent rotates a short-lived token behind ``~/.databrickscfg``.
+    The ``tilde`` case sets ``DATABRICKS_CONFIG_FILE`` to a literal
+    ``~/.databrickscfg``, which the SDK expands.
+    """
+    from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+
+    write_profile, resolve = _rotating_pat_profile(tmp_path, monkeypatch)
+    if config_file_env == "tilde":
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "~/.databrickscfg")
+    resolutions: list[object] = []
+
+    def _counting_resolve(profile=None, *, host=None, workspace_id=None):
+        resolutions.append(None)
+        return resolve(profile, host=host, workspace_id=workspace_id)
+
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._resolve_databricks_auth", _counting_resolve
+    )
+
+    write_profile("tok-1")
+    source = _ReusedDatabricksTokenSource()
+    assert source.current_token() == "tok-1"
+    assert source.current_token() == "tok-1"
+    assert len(resolutions) == 1, "an unchanged profile must reuse the resolved auth"
+
+    write_profile("tok-2")
+    assert source.current_token() == "tok-2", "the source kept the token from the old profile"
+    assert source.current_token() == "tok-2"
+    assert len(resolutions) == 2
+
+
+def test_reused_token_source_without_a_config_file_resolves_once(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch, clean_databricks_env: None
+) -> None:
+    """Auth that needs no config file (e.g. env vars) keeps reusing its resolution."""
+    from omnigent.inner.databricks_executor import (
+        _DatabricksBearerAuth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "absent"))
+
+    class _Cfg:
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": "Bearer tok-env"}
+
+    resolutions: list[_Cfg] = []
+
+    def _fake_resolve(profile=None, *, host=None):
+        resolutions.append(_Cfg())
+        return _DatabricksBearerAuth(resolutions[-1], profile_name=None), "https://ex.test"
+
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._resolve_databricks_auth", _fake_resolve
+    )
+
+    source = _ReusedDatabricksTokenSource()
+    for _ in range(3):
+        assert source.current_token() == "tok-env"
+    assert len(resolutions) == 1
+
+
+def _rotating_pat_profile(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Callable[[str], None], Callable[..., object]]:
+    """Point the config file at a symlinked PAT profile that can be rotated.
+
+    :returns: ``(write_profile, resolve)`` — ``write_profile(token)`` atomically
+        replaces the profile, and ``resolve`` builds auth that reads the token
+        once at construction, like the SDK's PAT provider.
+    """
+    import configparser
+
+    from omnigent.inner.databricks_executor import _DatabricksBearerAuth
+
+    target = tmp_path / "credentials" / "databrickscfg"
+    target.parent.mkdir()
+    link = tmp_path / ".databrickscfg"
+    link.symlink_to(target)
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(link))
+
+    def _write_profile(token: str) -> None:
+        staged = target.with_name("databrickscfg.tmp")
+        staged.write_text(f"[DEFAULT]\nhost = https://ex.test\nauth_type = pat\ntoken = {token}\n")
+        staged.replace(target)
+
+    class _PatCfg:
+        def __init__(self) -> None:
+            parser = configparser.ConfigParser()
+            parser.read(link)
+            self._token = parser["DEFAULT"]["token"]
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": f"Bearer {self._token}"}
+
+    def _resolve(profile=None, *, host=None, workspace_id=None):
+        return _DatabricksBearerAuth(_PatCfg(), profile_name=None), "https://ex.test"
+
+    return _write_profile, _resolve
+
+
+def test_reused_token_source_keeps_a_late_old_resolution_stale(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch, clean_databricks_env: None
+) -> None:
+    """A resolution that finishes after a newer one never hides the rotation.
+
+    Mint A resolves the old profile; the profile rotates and mint B resolves
+    and publishes the new token; then A publishes. The old auth A installs
+    must still read as stale, so the next mint serves the rotated token.
+    """
+    from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+
+    write_profile, resolve = _rotating_pat_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr("omnigent.inner.databricks_executor._resolve_databricks_auth", resolve)
+    write_profile("tok-1")
+    source = _ReusedDatabricksTokenSource()
+    resolve_once = source._resolve
+    interleaved = {"done": False}
+
+    def _resolve_then_let_b_publish():
+        resolved = resolve_once()
+        if not interleaved["done"]:
+            interleaved["done"] = True
+            write_profile("tok-2")
+            assert source.current_token() == "tok-2"
+        return resolved
+
+    monkeypatch.setattr(source, "_resolve", _resolve_then_let_b_publish)
+
+    assert source.current_token() == "tok-1"
+    assert source.current_token() == "tok-2", "the late old resolution hid the rotation"
+
+
+def test_reused_token_source_adopt_keeps_the_resolution_time_config_file(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch, clean_databricks_env: None
+) -> None:
+    """Adopted auth resolved before a rotation is replaced on the next mint."""
+    from omnigent.inner.databricks_executor import (
+        _resolve_databricks_auth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    write_profile, resolve = _rotating_pat_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr("omnigent.inner.databricks_executor._discover_databricks_auth", resolve)
+    write_profile("tok-1")
+    verified, _host = _resolve_databricks_auth()
+    write_profile("tok-2")
+
+    source = _ReusedDatabricksTokenSource()
+    source.adopt(verified)
+    assert source.current_token() == "tok-2", "adopt marked the old auth as current"
+
+    current, _host = _resolve_databricks_auth()
+    source.adopt(current)
+    assert source.current_token() == "tok-2"
+    assert source._cached is not None and source._cached[0] is current, (
+        "auth adopted from the current file must be reused"
+    )
+
+
+def test_reused_token_source_adopt_keeps_resolution_time_workspace(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auth verified before re-login cannot be adopted for the new workspace."""
+    from omnigent import cli_auth
+    from omnigent.inner.databricks_executor import (
+        _DatabricksBearerAuth,
+        _resolve_databricks_auth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    monkeypatch.setattr(cli_auth, "_token_file_path", lambda: tmp_path / "auth_tokens.json")
+    server = "https://server.example.test"
+    old_host = "https://old.example.test"
+    new_host = "https://workspace.example.test"
+
+    class _Cfg:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": f"Bearer {self.token}"}
+
+    def _discover(profile=None, *, host=None, workspace_id=None):
+        token = "old-token" if host == old_host else "new-token"
+        return _DatabricksBearerAuth(_Cfg(token)), host
+
+    monkeypatch.setattr("omnigent.inner.databricks_executor._discover_databricks_auth", _discover)
+    cli_auth.store_databricks_auth(server, old_host)
+    verified, _ = _resolve_databricks_auth(host=old_host)
+    cli_auth.store_databricks_auth(server, new_host)
+
+    source = _ReusedDatabricksTokenSource(server)
+    source.adopt(verified)
+    assert source.current_token() == "new-token"
+
+    current, _ = _resolve_databricks_auth(host=new_host)
+    source.adopt(current)
+    assert source.current_token() == "new-token"
+    assert source._cached is not None and source._cached[0] is current
+
+
+def test_reused_token_source_re_resolves_adopted_auth_without_provenance(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch, clean_databricks_env: None
+) -> None:
+    """Auth built outside ``_resolve_databricks_auth`` is re-resolved on the next mint."""
+    from omnigent.inner.databricks_executor import (
+        _DatabricksBearerAuth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    write_profile, resolve = _rotating_pat_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr("omnigent.inner.databricks_executor._discover_databricks_auth", resolve)
+    write_profile("tok-1")
+
+    class _Cfg:
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": "Bearer tok-unknown"}
+
+    source = _ReusedDatabricksTokenSource()
+    source.adopt(_DatabricksBearerAuth(_Cfg(), profile_name=None))
+    assert source.current_token() == "tok-1"

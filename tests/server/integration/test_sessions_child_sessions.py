@@ -18,24 +18,32 @@ conversation row's ``agent_id`` column.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import re
 import tarfile
+import threading
 from dataclasses import dataclass
 from typing import Any, NoReturn
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import yaml
+from fastapi import FastAPI
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
+from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
-from omnigent.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from omnigent.server.routes.sessions import routes_events as routes_events_module
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
-from tests.server.helpers import build_agent_bundle, create_test_agent
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
 
 pytestmark = pytest.mark.asyncio
 
@@ -98,7 +106,7 @@ def _seed_child(
     ``agent_name`` fields in the summary are always ``None``.
 
     :param conv_store: Store for the child conversation.
-    :param parent_id: Parent conversation id, e.g. ``"conv_parent1"``.
+    :param parent_id: Parent conversation id, e.g. ``"0c4b962f26d3fb76dce69d9dade142f5"``.
     :param title: Sub-agent title in the canonical
         ``"{agent_type}:{session_name}"`` format,
         e.g. ``"researcher:auth"``.
@@ -121,8 +129,99 @@ async def test_child_sessions_404_for_nonexistent_session(
     client: httpx.AsyncClient,
 ) -> None:
     """Route returns 404 when the parent session does not exist."""
-    resp = await client.get("/v1/sessions/conv_nonexistent/child_sessions")
+    resp = await client.get("/v1/sessions/ad563e906854634c49e1a6fd2fbb31d4/child_sessions")
     assert resp.status_code == 404
+
+
+# ── Agent costs ──────────────────────────────────────────
+
+
+async def test_agent_costs_report_subtree_totals_and_ancestor_estimates(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    session = await _create_parent_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    codex = _seed_child(conv_store=store, parent_id=session["id"], title="codex:a")
+    grandchild = _seed_child(conv_store=store, parent_id=codex.id, title="codex:b")
+    free = _seed_child(conv_store=store, parent_id=session["id"], title="worker:c")
+    mirror = _seed_child(conv_store=store, parent_id=session["id"], title="Explore:d")
+    nested = _seed_child(conv_store=store, parent_id=mirror.id, title="Explore:e")
+    unpriced = _seed_child(conv_store=store, parent_id=session["id"], title="worker:f")
+    # The Claude root reports its nested sub-agent too; a sibling's claim is ignored.
+    store.set_session_usage(
+        session["id"],
+        {
+            "total_cost_usd": 1.0,
+            "subagent_costs_usd": {mirror.id: 0.25, nested.id: 0.1, codex.id: 9.0},
+        },
+    )
+    store.set_session_usage(
+        codex.id, {"total_cost_usd": 0.5, "subagent_costs_usd": {unpriced.id: 7.0}}
+    )
+    store.set_session_usage(grandchild.id, {"total_cost_usd": 0.25})
+    store.set_session_usage(free.id, {"total_cost_usd": 0.0})
+
+    resp = await client.get(f"/v1/sessions/{session['id']}/agent_costs")
+
+    assert resp.status_code == 200
+    rows = resp.json()["data"]
+    assert {row["id"]: (row["cost_usd"], row["estimated_cost_usd"]) for row in rows} == {
+        # Own and descendant spend; estimates are never added.
+        session["id"]: (1.75, None),
+        # A priced cost wins over any estimate.
+        codex.id: (0.75, None),
+        grandchild.id: (0.25, None),
+        # A known zero stays zero; nothing priced falls back to an ancestor's estimate,
+        # kept apart so a client reading only cost_usd never shows it as priced.
+        free.id: (0.0, None),
+        mirror.id: (None, 0.25),
+        nested.id: (None, 0.1),
+        unpriced.id: (None, None),
+    }
+    child_resp = await client.get(f"/v1/sessions/{codex.id}/agent_costs")
+    assert {row["id"] for row in child_resp.json()["data"]} == {codex.id, grandchild.id}
+    # The reporting ancestor may sit above the requested subtree.
+    mirror_resp = await client.get(f"/v1/sessions/{mirror.id}/agent_costs")
+    assert {row["id"]: row["estimated_cost_usd"] for row in mirror_resp.json()["data"]} == {
+        mirror.id: 0.25,
+        nested.id: 0.1,
+    }
+    missing = await client.get("/v1/sessions/ad563e906854634c49e1a6fd2fbb31d4/agent_costs")
+    assert missing.status_code == 404
+
+
+async def test_agent_costs_paginate_and_bound_the_tree_read(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes.sessions import routes_items
+
+    session = await _create_parent_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    for name in ("a", "b"):
+        _seed_child(conv_store=store, parent_id=session["id"], title=f"worker:{name}")
+    url = f"/v1/sessions/{session['id']}/agent_costs"
+
+    pages: list[dict[str, Any]] = []
+    after: str | None = None
+    while not pages or pages[-1]["has_more"]:
+        params = {"limit": 2, **({"after": after} if after else {})}
+        pages.append((await client.get(url, params=params)).json())
+        after = pages[-1]["last_id"]
+    assert [len(page["data"]) for page in pages] == [2, 1]
+    assert len({row["id"] for page in pages for row in page["data"]}) == 3
+    stale = await client.get(url, params={"after": "ad563e906854634c49e1a6fd2fbb31d4"})
+    assert (stale.status_code, stale.json()["error"]["code"]) == (400, "stale_cursor")
+
+    # A tree past the read cap reports no costs rather than reading it all, and a
+    # continuation across that growth restarts instead of ending early.
+    monkeypatch.setattr(routes_items, "_SPAWN_TREE_READ_CAP", 1)
+    capped = (await client.get(url)).json()
+    assert (capped["data"], capped["has_more"]) == ([], False)
+    grown = await client.get(url, params={"after": pages[0]["last_id"]})
+    assert (grown.status_code, grown.json()["error"]["code"]) == (400, "stale_cursor")
 
 
 # ── Empty ────────────────────────────────────────────────
@@ -217,6 +316,8 @@ async def test_child_sessions_returns_seeded_child_with_full_shape(
     # No outstanding elicitations → 0 (the index is empty for a freshly
     # seeded child that never published an elicitation_request).
     assert row["pending_elicitations_count"] == 0
+    # Set only by ``?descendants=true``; clients use it to tell the modes apart.
+    assert row["depth"] is None
 
 
 async def test_child_sessions_surfaces_durable_failure_error(
@@ -358,6 +459,171 @@ async def test_parent_session_snapshot_replays_child_pending_elicitation(
     assert prompts[0]["elicitation_id"] == "elicit_child_q1"
     assert prompts[0]["params"]["message"] == "Approve child command"
     assert prompts[0]["params"]["target_session_id"] == child.id
+
+
+async def test_session_snapshot_replays_only_visible_descendant_pending_elicitations(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A snapshot replays prompts from every visible sub-agent below the session.
+
+    Prompts are found by walking up from the pending sessions, so the walk
+    must stop where listing the sub-agent tree would: an archived sub-agent
+    hides its subtree, sessions beside or above the snapshotted one are not
+    its descendants, and neither are sessions in another tree. An
+    intermediate sub-agent with no prompt of its own still links its
+    descendants to the snapshotted session.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    session = await _create_parent_session(client, agent_name="snapshot-nested-pending")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    def seed(title: str, parent_id: str) -> Conversation:
+        return _seed_child(
+            conv_store=conv_store,
+            parent_id=parent_id,
+            title=title,
+            agent_id=session["agent_id"],
+        )
+
+    worker = seed("researcher:worker", session["id"])
+    worker_task = seed("researcher:worker-task", worker.id)
+    archived = seed("researcher:archived", session["id"])
+    archived_task = seed("researcher:archived-task", archived.id)
+    conv_store.update_conversation(archived.id, archived=True)
+    sibling = seed("researcher:sibling", session["id"])
+    quiet = seed("researcher:quiet", session["id"])
+    quiet_task = seed("researcher:quiet-task", quiet.id)
+    other = await _create_parent_session(client, agent_name="snapshot-other-tree")
+    other_task = _seed_child(
+        conv_store=conv_store,
+        parent_id=other["id"],
+        title="researcher:other-task",
+        agent_id=other["agent_id"],
+    )
+    for prompted in (
+        worker,
+        worker_task,
+        archived,
+        archived_task,
+        sibling,
+        quiet_task,
+        other_task,
+    ):
+        pending_elicitations.record_publish(
+            prompted.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": f"elicit_{prompted.id}",
+                "params": {"mode": "form", "message": f"Approve {prompted.title}"},
+            },
+        )
+
+    async def replayed(session_id: str) -> set[str]:
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        return {
+            prompt["params"]["target_session_id"]
+            for prompt in resp.json()["pending_elicitations"]
+            if "target_session_id" in prompt["params"]
+        }
+
+    assert await replayed(session["id"]) == {worker.id, worker_task.id, sibling.id, quiet_task.id}
+    assert await replayed(worker.id) == {worker_task.id}
+    assert await replayed(sibling.id) == set()
+    assert await replayed(worker_task.id) == set()
+    assert await replayed(quiet.id) == {quiet_task.id}
+    assert await replayed(other["id"]) == {other_task.id}
+
+
+async def test_late_ancestor_mirror_keeps_child_current_elicitation(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mirror that ran late on its thread must not revert or revive the parent card."""
+    from omnigent.runtime import pending_elicitations
+
+    session = await _create_parent_session(client, agent_name="late-ancestor-mirror")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    child = _seed_child(
+        conv_store=conv_store,
+        parent_id=session["id"],
+        title="kiro:approval",
+        agent_id=session["agent_id"],
+    )
+
+    def request(state: str) -> dict[str, Any]:
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_child_q1",
+            "params": {"mode": "form", "message": "Approve", "native_delivery": {"state": state}},
+        }
+
+    pending_elicitations.record_publish(child.id, request("ready"))
+    pending_elicitations.record_publish(child.id, request("sending"))
+    sessions_module._publish_elicitation_request_to_ancestors(
+        conv_store, child.id, request("sending")
+    )
+    sessions_module._publish_elicitation_request_to_ancestors(
+        conv_store, child.id, request("ready")
+    )
+    _, mirrored = pending_elicitations.lookup("elicit_child_q1", conversation_id=session["id"])
+    assert mirrored["params"]["native_delivery"] == {"state": "sending"}
+    assert mirrored["params"]["target_session_id"] == child.id
+
+    pending_elicitations.resolve(child.id, "elicit_child_q1")
+    sessions_module._publish_elicitation_resolved_to_ancestors(
+        conv_store, child.id, "elicit_child_q1"
+    )
+    sessions_module._publish_elicitation_request_to_ancestors(
+        conv_store, child.id, request("ready")
+    )
+    assert pending_elicitations.count_for(session["id"]) == 0
+
+    # A late resolved mirror must not clear a card the child asked again.
+    pending_elicitations.record_publish(child.id, request("ready"))
+    sessions_module._publish_elicitation_request_to_ancestors(
+        conv_store, child.id, request("ready")
+    )
+    sessions_module._publish_elicitation_resolved_to_ancestors(
+        conv_store, child.id, "elicit_child_q1"
+    )
+    assert pending_elicitations.count_for(session["id"]) == 1
+
+    # A resolution that lands while a request mirror is publishing still wins.
+    original_publish = session_stream.publish
+    entered, release = threading.Event(), threading.Event()
+
+    def paused_publish(conversation_id: str, event: dict[str, Any]) -> int:
+        if conversation_id == session["id"] and event["type"] == "response.elicitation_request":
+            entered.set()
+            assert release.wait(5)
+        return original_publish(conversation_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", paused_publish)
+    request_mirror = threading.Thread(
+        target=sessions_module._publish_elicitation_request_to_ancestors,
+        args=(conv_store, child.id, request("ready")),
+    )
+    request_mirror.start()
+    assert entered.wait(5)
+    pending_elicitations.resolve(child.id, "elicit_child_q1")
+    resolved_mirror = threading.Thread(
+        target=sessions_module._publish_elicitation_resolved_to_ancestors,
+        args=(conv_store, child.id, "elicit_child_q1"),
+    )
+    resolved_mirror.start()
+    resolved_mirror.join(0.2)
+    release.set()
+    request_mirror.join(5)
+    resolved_mirror.join(5)
+    assert pending_elicitations.count_for(session["id"]) == 0
 
 
 async def test_child_sessions_zero_pending_when_index_empty(
@@ -609,6 +875,111 @@ async def test_child_sessions_busy_reflects_relay_status_cache(
         assert row["busy"] is expected_busy
     finally:
         sessions_module._session_status_cache.pop(child.id, None)
+
+
+@pytest.mark.parametrize(
+    ("cached_status", "expected_task_status"),
+    [
+        ("running", "in_progress"),
+        ("waiting", "in_progress"),
+        ("idle", "completed"),
+        ("failed", "failed"),
+    ],
+)
+async def test_child_sessions_current_task_status_reflects_relay_status_cache(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    cached_status: str,
+    expected_task_status: str,
+) -> None:
+    """
+    ``current_task_status`` mirrors the child lifecycle cache.
+
+    The REST snapshot should use the same public task-status vocabulary as
+    live ``session.child_session.updated`` fan-out events: active children
+    are ``in_progress``, idle children are ``completed``, and failed children
+    are ``failed``.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param cached_status: Status value to inject into the cache.
+    :param expected_task_status: Expected ``current_task_status`` in the summary.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    child = _seed_child(
+        conv_store=conv_store,
+        parent_id=session["id"],
+        title="researcher:auth",
+        agent_id=session["agent_id"],
+    )
+
+    sessions_module._session_status_cache[child.id] = cached_status
+    try:
+        resp = await client.get(f"/v1/sessions/{session['id']}/child_sessions")
+        assert resp.status_code == 200
+        row = resp.json()["data"][0]
+        assert row["current_task_status"] == expected_task_status
+    finally:
+        sessions_module._session_status_cache.pop(child.id, None)
+
+
+async def test_child_status_edge_fans_out_to_parent_stream(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A child's status transition reaches the parent's stream from the server.
+
+    The runner only fans out ``session.child_session.updated`` for children
+    it registered in-process, so a child driven outside its parent's runner
+    (or after a runner restart) used to change status with no parent-stream
+    event at all, leaving the REPL badge and the web rail on ``Idle``. The
+    server sees every transition in the status cache, so it publishes the
+    child's current summary to the parent: ``running`` → busy /
+    ``in_progress``, ``idle`` → ``completed``, and a repeated identical edge
+    stays quiet.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    from omnigent.runtime import session_stream
+    from tests.server.helpers import start_session_stream_collector
+
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    child = _seed_child(
+        conv_store=conv_store,
+        parent_id=session["id"],
+        title="researcher:auth",
+        agent_id=session["agent_id"],
+    )
+    collector = await start_session_stream_collector(session["id"])
+    try:
+        sessions_module._publish_status(child.id, "running")
+        sessions_module._publish_status(child.id, "running")
+        sessions_module._publish_status(child.id, "idle")
+
+        updates: list[dict[str, Any]] = []
+        while len(updates) < 2:
+            event = await asyncio.wait_for(collector.queue.get(), timeout=5.0)
+            if event.get("type") == "session.child_session.updated":
+                updates.append(event)
+        assert [u["child_session_id"] for u in updates] == [child.id, child.id]
+        assert [u["conversation_id"] for u in updates] == [session["id"]] * 2
+        assert updates[0]["child"]["busy"] is True
+        assert updates[0]["child"]["current_task_status"] == "in_progress"
+        assert updates[1]["child"]["busy"] is False
+        assert updates[1]["child"]["current_task_status"] == "completed"
+        assert updates[1]["child"]["title"] == "researcher:auth"
+        await asyncio.sleep(0.2)
+        assert collector.queue.empty(), "a repeated identical edge must not fan out"
+    finally:
+        await collector.stop()
+        sessions_module._session_status_cache.pop(child.id, None)
+        session_stream.close(session["id"])
 
 
 async def test_child_sessions_truncates_long_message_preview(
@@ -1095,7 +1466,7 @@ def _bundle_with_harnessed_subagents(name: str, sub_agents: list[dict[str, Any]]
 
     ``tests.server.helpers.build_agent_bundle`` writes sub-agent configs
     without an ``executor`` block, so it can't express a native harness.
-    This minimal builder writes ``agents/<name>/config.yaml`` with the
+    This minimal builder writes ``agents/<dir>/config.yaml`` with the
     given ``harness`` so the create-session path can resolve a native
     sub-agent's harness from the parent bundle.
 
@@ -1219,6 +1590,23 @@ async def test_native_subagent_session_stamps_terminal_ui_labels(
             {"yolo": True},
             ["--dangerously-bypass-approvals-and-sandbox"],
         ),
+        (
+            "codex-native",
+            {"permission_mode": "approve-for-me"},
+            [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="auto_review"',
+            ],
+        ),
+        (
+            "cursor-native",
+            {"yolo": True},
+            ["--yolo"],
+        ),
     ],
 )
 async def test_native_subagent_yolo_args_derived_from_trusted_spec(
@@ -1228,18 +1616,10 @@ async def test_native_subagent_yolo_args_derived_from_trusted_spec(
     expected_args: list[str],
 ) -> None:
     """
-    A YOLO-declaring native worker bundle gets bypass ``terminal_launch_args``.
+    Named workers persist the permission arguments declared by their own spec.
 
-    The worker sub-agent's own bundle declares its full-bypass intent
-    (``permission_mode: bypassPermissions`` for claude-native,
-    ``yolo: true`` for codex-native). On a sub-agent create, the server
-    derives the matching flag list from that trusted, server-loaded spec
-    and persists it as the child session's ``terminal_launch_args`` —
-    which the runner appends to the claude / codex argv so the headless
-    worker can edit without stalling on an ApprovalCard.
-
-    A failure here means the translation seam regressed and the worker
-    would launch in its default prompting mode (and hang headless).
+    Explicit Codex automatic review must survive named sub-agent resolution
+    instead of falling back to the headless bypass default.
     """
     parent = await _create_parent_with_subagents(
         client,
@@ -1256,8 +1636,6 @@ async def test_native_subagent_yolo_args_derived_from_trusted_spec(
         },
     )
     assert resp.status_code == 201, resp.text
-    # The persisted child session carries exactly the YOLO bypass flags;
-    # an empty / None value would mean the worker launches prompting.
     assert resp.json()["terminal_launch_args"] == expected_args
 
 
@@ -1299,6 +1677,41 @@ async def test_native_subagent_yolo_args_reject_overlong_spec_value(
     error = resp.json()["error"]
     assert error["code"] == "invalid_input"
     assert "invalid terminal_launch_args in sub-agent spec" in error["message"]
+
+
+async def test_subagent_create_rejects_undeclared_name(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A ``sub_agent_name`` the parent's spec does not declare fails the create.
+
+    The downstream spec-swap sites are all guarded by ``if ... is not None``
+    with no ``else``: a name that resolves to nothing would leave the
+    parent's spec, workdir, harness and instructions in place and boot the
+    child as a full clone of the parent — silently escalating a worker to
+    the orchestrator's capability and instruction surface. The create route
+    must reject the undeclared name up front (404) so nothing is persisted,
+    mirroring normal ``sys_session_send`` dispatch and the AGENTSPEC.md
+    contract that unlisted names are rejected.
+    """
+    parent = await _create_parent_with_subagents(
+        client,
+        name="orch-undeclared-subagent",
+        sub_agents=[{"name": "impl", "harness": "claude-native"}],
+    )
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": parent["agent_id"],
+            "parent_session_id": parent["session_id"],
+            "title": "ghost:task",
+            "sub_agent_name": "does-not-exist",
+        },
+    )
+    assert resp.status_code == 404, resp.text
+    error = resp.json()["error"]
+    assert error["code"] == "not_found"
+    assert "does-not-exist" in error["message"]
 
 
 @pytest.mark.parametrize(
@@ -1436,7 +1849,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
         """
         Route the native child message to the fake runner.
 
-        :param session_id: Session being routed, e.g. ``"conv_child"``.
+        :param session_id: Session being routed, e.g. ``"ff5cac23d0beb79fad914046049f32ff"``.
         :param runner_router: Real runner router, unused.
         :returns: The fake runner client.
         """
@@ -1466,6 +1879,14 @@ async def test_native_subagent_message_uses_native_terminal_forward(
     message_body = message_resp.json()
     assert message_body["queued"] is True
     assert message_body["pending_id"].startswith("pending_")
+    forwarded_event = forwarded[1]["body"]
+    assert re.fullmatch(r"[0-9a-f]{32}", forwarded_event["delivery_attempt_id"])
+    assert isinstance(forwarded_event["input_enqueued_at_ms"], int)
+    assert forwarded_event["input_enqueued_at_ms"] > 0
+    from omnigent.runtime import get_agent_store
+
+    parent_agent = get_agent_store().get(parent["agent_id"])
+    assert parent_agent is not None
     assert forwarded == [
         {
             "path": f"/v1/sessions/{child['id']}/resources/terminals",
@@ -1473,6 +1894,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "terminal": expected_terminal,
                 "session_key": "main",
                 "ensure_native_terminal": True,
+                "persist_resource_event": True,
             },
         },
         {
@@ -1484,6 +1906,10 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "model": expected_model,
                 "harness": harness,
                 "agent_id": parent["agent_id"],
+                "agent_revision": parent_agent.bundle_location,
+                "pending_id": message_body["pending_id"],
+                "delivery_attempt_id": forwarded_event["delivery_attempt_id"],
+                "input_enqueued_at_ms": forwarded_event["input_enqueued_at_ms"],
             },
         },
     ]
@@ -1554,7 +1980,7 @@ async def test_multipart_create_with_parent_links_child(
     # The created agent identifiers prove the response contract the
     # runner's bundle-mode handle depends on; a missing/empty agent_id
     # would make sys_session_create fail loud on the runner side.
-    assert body["agent_id"].startswith("ag_")
+    assert len(body["agent_id"]) == 32
     assert body["agent_name"] == "bundle-child"
 
     snap = await client.get(f"/v1/sessions/{child_id}")
@@ -1571,6 +1997,47 @@ async def test_multipart_create_with_parent_links_child(
     assert child_id in listed_ids
 
 
+@pytest.mark.parametrize(
+    "harness,config,expected_args",
+    [
+        (
+            "codex-native",
+            {"yolo": True},
+            ["--dangerously-bypass-approvals-and-sandbox"],
+        ),
+        (
+            "claude-native",
+            {"permission_mode": "bypassPermissions"},
+            ["--permission-mode", "bypassPermissions"],
+        ),
+    ],
+)
+async def test_multipart_child_derives_native_bypass_args_from_uploaded_spec(
+    client: httpx.AsyncClient,
+    harness: str,
+    config: dict[str, Any],
+    expected_args: list[str],
+) -> None:
+    """A config-path child persists the uploaded agent's bypass stance."""
+    parent = await _create_parent_session(client, agent_name=f"bundle-yolo-parent-{harness}")
+    child_bundle = build_agent_bundle(
+        name=f"bundle-yolo-child-{harness}",
+        executor={"type": "omnigent", "config": {"harness": harness, **config}},
+        include_llm=False,
+    )
+
+    resp = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        files={"bundle": ("agent.tar.gz", child_bundle, "application/gzip")},
+    )
+
+    assert resp.status_code == 201, resp.text
+    child = await client.get(f"/v1/sessions/{resp.json()['session_id']}")
+    assert child.status_code == 200, child.text
+    assert child.json()["terminal_launch_args"] == expected_args
+
+
 async def test_multipart_create_with_unknown_parent_404s(
     client: httpx.AsyncClient,
 ) -> None:
@@ -1585,7 +2052,7 @@ async def test_multipart_create_with_unknown_parent_404s(
     bundle = build_agent_bundle(name="bundle-orphan")
     resp = await client.post(
         "/v1/sessions",
-        data={"metadata": json.dumps({"parent_session_id": "conv_missing"})},
+        data={"metadata": json.dumps({"parent_session_id": "5eca720dc2bc6cdc3a99028d7bd0f917"})},
         files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
     )
     assert resp.status_code == 404, resp.text
@@ -1615,6 +2082,208 @@ async def _create_native_child(client: httpx.AsyncClient, name: str) -> dict[str
     )
     assert child_resp.status_code == 201, child_resp.text
     return child_resp.json()
+
+
+@pytest.mark.parametrize(
+    "effort,reset_model", [("max", "default"), ("default", "off"), (None, "reset")]
+)
+async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    effort: str | None,
+    reset_model: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.codex_native.side_chat import (
+        CAP_SIDE_CHAT_SETTINGS,
+        EFFORT_RESET_LABEL,
+    )
+    from omnigent.server.routes._sessions.orchestration import _forward_codex_side_chat_turn
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    register_test_runner(app, "runner_parent", capabilities=[CAP_SIDE_CHAT_SETTINGS])
+    # The runner advertises a handshake but has no HTTP service in this test.
+    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
+
+    parent = await _create_parent_session(client, agent_name="side-settings")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent["id"], {"omnigent.wrapper": "codex-native-ui"})
+    store.update_conversation(
+        parent["id"],
+        model_override="gpt-5.5",
+        reported_model="gpt-5.6-luna",
+        reasoning_effort="high" if effort is not None else None,
+    )
+    store.set_runner_id(parent["id"], "runner_parent")
+    created = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert created.status_code == 202, created.text
+    child_id = created.json()["child_session_id"]
+    child = (await client.get(f"/v1/sessions/{child_id}")).json()
+    assert child["side_chat_settings_supported"] is True
+    assert child["model_override"] == "gpt-5.6-luna"
+    initial_runner = AsyncMock(spec=httpx.AsyncClient)
+    initial_runner.post.return_value = httpx.Response(202)
+    await _forward_codex_side_chat_turn(
+        store.get_conversation(child_id),
+        SessionEventInput(type="message", data={"content": "Untouched follow-up"}),
+        initial_runner,
+    )
+    assert initial_runner.post.call_args.kwargs["json"]["model_override"] == "gpt-5.6-luna"
+    assert child["reasoning_effort"] == ("high" if effort is not None else None)
+    store.update_conversation(parent["id"], model_override="gpt-5.6-luna", reasoning_effort="low")
+    parent_before = store.get_conversation(parent["id"])
+    assert parent_before is not None
+
+    async def no_terminal_change(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("A side-thread setting must not drive a terminal")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", no_terminal_change)
+    saved_effort = None if effort == "default" else effort
+    response = await client.patch(
+        f"/v1/sessions/{child['id']}",
+        json={
+            "model_override": "gpt-6-sol",
+            **({"reasoning_effort": effort} if effort is not None else {}),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["model_override"] == "gpt-6-sol"
+    assert response.json()["reasoning_effort"] == saved_effort
+    assert response.json()["side_chat_settings_supported"] is True
+    refused_reset = await client.patch(
+        f"/v1/sessions/{child_id}",
+        json={"model_override": reset_model, "reasoning_effort": "low"},
+    )
+    assert refused_reset.status_code == 400, refused_reset.text
+    assert "Choose a specific model" in refused_reset.text
+    after_reset = store.get_conversation(child_id)
+    assert after_reset.model_override == "gpt-6-sol"
+    assert after_reset.reasoning_effort == saved_effort
+    original_upsert = sqlalchemy_store._upsert_labels
+
+    def fail_label_write(*args: Any, **kwargs: Any) -> None:
+        original_upsert(*args, **kwargs)
+        raise RuntimeError("label persistence failed")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(sqlalchemy_store, "_upsert_labels", fail_label_write)
+        with pytest.raises(RuntimeError, match="label persistence failed"):
+            await client.patch(
+                f"/v1/sessions/{child_id}",
+                json={
+                    "model_override": "gpt-5.5",
+                    "reasoning_effort": "low" if effort == "default" else "default",
+                },
+            )
+    after_failure = store.get_conversation(child_id)
+    assert after_failure.model_override == after_reset.model_override
+    assert after_failure.reasoning_effort == after_reset.reasoning_effort
+    assert after_failure.labels == after_reset.labels
+    assert after_failure.labels.get(EFFORT_RESET_LABEL) == (
+        "true" if effort == "default" else "false" if effort is not None else None
+    )
+    repeated = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert repeated.json()["child_session_id"] == child_id
+    saved = store.get_conversation(child["id"])
+    assert saved is not None
+    forwarded = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v1/sessions/{child['parent_session_id']}/events"
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(capture), base_url="http://runner"
+    ) as runner:
+        await _forward_codex_side_chat_turn(
+            saved,
+            SessionEventInput(
+                type="message",
+                data={
+                    "content": [{"type": "input_text", "text": "Follow up"}],
+                },
+            ),
+            runner,
+        )
+    assert forwarded == [
+        {
+            "type": "message",
+            "content": [{"type": "input_text", "text": "Follow up"}],
+            "codex_side_thread_id": "thread-side",
+            "model_override": "gpt-6-sol",
+            **({"reasoning_effort": saved_effort} if effort is not None else {}),
+        }
+    ]
+    parent_after = store.get_conversation(child["parent_session_id"])
+    assert parent_after is not None
+    assert parent_after.model_override == parent_before.model_override
+    assert parent_after.reasoning_effort == parent_before.reasoning_effort
+
+
+async def test_fork_of_a_closed_codex_side_chat_accepts_messages(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forking a side chat whose tab was closed continues it as an open session."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
+    parent = await _create_parent_session(client, agent_name="side-fork")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent["id"], {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(parent["id"], "runner_parent")
+    created = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert created.status_code == 202, created.text
+    child_id = created.json()["child_session_id"]
+    # Closing the side chat's tab stops it, which seals the child.
+    stopped = await client.post(f"/v1/sessions/{child_id}/events", json={"type": "stop_session"})
+    assert stopped.status_code == 202, stopped.text
+    child = (await client.get(f"/v1/sessions/{child_id}")).json()
+    assert child["labels"][CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+
+    forked = await client.post(f"/v1/sessions/{child_id}/fork", json={})
+
+    assert forked.status_code == 201, forked.text
+    fork = (await client.get(f"/v1/sessions/{forked.json()['id']}")).json()
+    assert fork["parent_session_id"] is None
+    assert CLOSED_LABEL_KEY not in fork["labels"]
+    sent = await client.post(
+        f"/v1/sessions/{fork['id']}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "Go on"}]},
+        },
+    )
+    # No runner is bound here, so the send gets as far as runner routing.
+    assert sent.status_code == 503, sent.text
+    assert sent.json()["error"]["code"] == "runner_unavailable"
+    child_after = (await client.get(f"/v1/sessions/{child_id}")).json()
+    assert child_after["labels"][CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
 
 
 async def test_subagent_idle_forward_recovers_via_parent_when_child_runner_stale(
@@ -1662,6 +2331,51 @@ async def test_subagent_idle_forward_recovers_via_parent_when_child_runner_stale
     assert recovered_for == [child["id"]]
 
 
+async def test_subagent_background_task_count_still_delivers_to_parent(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lingering background shell must not strand the parent orchestrator.
+
+    Regression for the parent-orchestrator hang. The ``Stop`` turn-end edge
+    carries the background-shell count, and the terminal-delivery branch fires
+    only for ``idle``/``failed`` — so the edge has to stay ``idle`` and let the
+    count ride alongside. (It used to be relabeled to ``waiting`` for the
+    spinner's sake, which skipped delivery and made the parent wait forever;
+    the spinner now stays lit off the count instead.)
+    """
+    child = await _create_native_child(client, name="orch-bg-waiting")
+
+    async def _forward_none(*_args: Any, **_kwargs: Any) -> None:
+        """Force the direct forward to miss so delivery takes the recovery path."""
+        return
+
+    recovered_for: list[str] = []
+
+    async def _recover_spy(child_conv: Any, *_args: Any, **_kwargs: Any) -> Any:
+        recovered_for.append(child_conv.id)
+        return sessions_module._RunnerForwardResult(status_code=202, body="")
+
+    monkeypatch.setattr(sessions_module, "_forward_session_change_to_runner", _forward_none)
+    monkeypatch.setattr(
+        sessions_module, "_recover_subagent_status_forward_via_parent", _recover_spy
+    )
+
+    resp = await client.post(
+        f"/v1/sessions/{child['id']}/events",
+        json={
+            "type": "external_session_status",
+            "data": {"status": "idle", "background_task_count": 1},
+        },
+    )
+
+    # A positive count does not suppress delivery: the terminal-status branch
+    # ran for THIS child (recovery invoked, 202 Accepted) rather than silently
+    # skipping and stranding the parent.
+    assert resp.status_code == 202, resp.text
+    assert recovered_for == [child["id"]]
+
+
 async def test_subagent_idle_forward_503s_when_recovery_also_fails(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -1693,3 +2407,783 @@ async def test_subagent_idle_forward_503s_when_recovery_also_fails(
     )
 
     assert resp.status_code == 503, resp.text
+
+
+# ── message-send stale-runner heal (issue #3067) ─────────────────────────────
+
+
+async def test_subagent_message_heals_stale_runner_binding_via_parent(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Sending a message to a sub-agent with a stale runner_id succeeds when the
+    parent has a live replacement runner.
+
+    Regression for #3067: the message-send path previously returned a permanent
+    503 for any sub-agent whose runner had idle-timed-out, even while the
+    parent's replacement runner was healthy.  After the fix the path calls
+    ``_heal_subagent_runner_binding_via_parent``, which rebinds the child's DB
+    row to the parent's live runner and returns the runner client, allowing
+    normal message dispatch to proceed.
+    """
+    child = await _create_native_child(client, name="msg-heal-ok")
+
+    forwarded: list[dict[str, Any]] = []
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        forwarded.append({"path": request.url.path, "body": json.loads(request.content)})
+        return httpx.Response(204)
+
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler),
+        base_url="http://runner",
+    )
+
+    # _get_runner_client returns None on the first call (the child's stale
+    # runner_id resolves nothing) and the fake runner on subsequent calls
+    # (the heal resolved the parent's live runner).
+    call_count = 0
+
+    async def _runner_client_stub(
+        _session_id: str,
+        _runner_router: object,
+    ) -> httpx.AsyncClient | None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return None
+        return fake_runner
+
+    healed_for: list[str] = []
+
+    async def _heal_spy(child_conv: Any, *_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        healed_for.append(child_conv.id)
+        return fake_runner
+
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", _runner_client_stub)
+    monkeypatch.setattr(
+        routes_events_module, "_heal_subagent_runner_binding_via_parent", _heal_spy
+    )
+
+    async def _no_init(*_a: Any, **_k: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(routes_events_module, "_ensure_runner_session_initialized", _no_init)
+
+    resp = await client.post(
+        f"/v1/sessions/{child['id']}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code in {200, 202}, resp.text
+    assert healed_for == [child["id"]], "heal was not invoked for the stale child"
+
+
+async def test_subagent_message_503s_when_heal_finds_no_live_ancestor(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    When both the child's runner and the parent runner are unavailable, the
+    message-send path still returns 503 — recovery must not silently pick an
+    unrelated runner.
+    """
+    child = await _create_native_child(client, name="msg-heal-no-ancestor")
+
+    async def _runner_none(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _heal_none(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", _runner_none)
+    monkeypatch.setattr(
+        routes_events_module, "_heal_subagent_runner_binding_via_parent", _heal_none
+    )
+
+    resp = await client.post(
+        f"/v1/sessions/{child['id']}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+
+
+@pytest.mark.parametrize("event_type", ["message", "retry_session"])
+@pytest.mark.parametrize("closed", [False, True])
+async def test_side_chat_recovers_on_parent_runner(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    event_type: str,
+    closed: bool,
+) -> None:
+    """A lost or closed native side chat resumes in place without changing its history."""
+    from omnigent.server.routes._sessions import orchestration
+
+    child = await _create_native_child(client, name="side-chat-resume")
+    store = SqlAlchemyConversationStore(db_uri)
+    labels = {
+        "omnigent.wrapper": "codex-native-ui-subagent",
+        "omnigent.codex_native.agent_nickname": "Side chat",
+        "omnigent.codex_native.subagent_thread_id": "thread_side",
+    }
+    if closed:
+        labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
+    store.set_labels(child["id"], labels)
+    store.replace_runner_id(child["id"], "runner_old")
+    store.replace_runner_id(child["parent_session_id"], "runner_live")
+    register_test_runner(app, "runner_live", capabilities=[CAP_CODEX_SIDE_CHAT_RESUME])
+    snapshot = await client.get(f"/v1/sessions/{child['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert (snapshot.json()["labels"].get(CLOSED_LABEL_KEY) == CLOSED_LABEL_VALUE) == closed
+    parent = store.get_conversation(child["parent_session_id"])
+    store.append(
+        child["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id="side_history",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "Remember this"}]
+                ),
+            )
+        ],
+    )
+    before = store.list_items(child["id"]).data
+    forwarded: list[dict[str, Any]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v1/sessions/{parent.id}/events"
+        payload = json.loads(request.content)
+        forwarded.append(payload)
+        return httpx.Response(200, json={"resumed": True})
+
+    async with httpx.AsyncClient(
+        base_url="http://runner", transport=httpx.MockTransport(capture)
+    ) as runner:
+        ensure = AsyncMock(return_value=(runner, parent))
+        monkeypatch.setattr(orchestration, "ensure_runner_connected", ensure)
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(
+            routes_events_module, "_get_runner_client", AsyncMock(return_value=runner)
+        )
+        monkeypatch.setattr(
+            routes_events_module,
+            "_ensure_runner_session_initialized",
+            AsyncMock(return_value=False),
+        )
+        monkeypatch.setattr(routes_events_module, "_ensure_runner_relay_ready", AsyncMock())
+        response = await client.post(
+            f"/v1/sessions/{child['id']}/events",
+            json={
+                "type": event_type,
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
+                if event_type == "message"
+                else {},
+            },
+        )
+
+    assert response.status_code == 202, response.text
+    assert forwarded[0] == {"type": "codex_side_chat_resume", "codex_side_session_id": child["id"]}
+    assert len(forwarded) == (2 if event_type == "message" else 1)
+    if event_type == "message":
+        assert forwarded[1]["codex_side_thread_id"] == "thread_side"
+        assert forwarded[1]["content"][0]["text"] == "Continue"
+    recovered = store.get_conversation(child["id"])
+    assert recovered.runner_id == "runner_live"
+    assert CLOSED_LABEL_KEY not in recovered.labels
+    assert store.list_items(child["id"]).data == before
+    assert store.get_conversation(parent.id).runner_id == "runner_live"
+
+
+@pytest.mark.parametrize("event_type", ["message", "retry_session"])
+async def test_side_chat_recovery_failure_preserves_closed_history(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    event_type: str,
+) -> None:
+    """An unavailable parent leaves closed chats retryable without consuming input."""
+    child = await _create_native_child(client, name="side-chat-unavailable")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(
+        child["id"],
+        {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.agent_nickname": "Side chat",
+            "omnigent.codex_native.subagent_thread_id": "thread_side",
+            CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE,
+        },
+    )
+    conv = store.get_conversation(child["id"])
+    monkeypatch.setattr(
+        routes_events_module,
+        "_recover_side_chat_runner_via_source",
+        AsyncMock(return_value=(None, conv)),
+    )
+    response = await client.post(
+        f"/v1/sessions/{child['id']}/events",
+        json={
+            "type": event_type,
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
+            if event_type == "message"
+            else {},
+        },
+    )
+
+    assert response.status_code == 503, response.text
+    assert store.get_conversation(child["id"]).labels[CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+    assert store.list_items(child["id"]).data == []
+
+
+async def test_non_subagent_session_not_healed_via_parent(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A top-level session with host_id=None (e.g. CLI-launched) is never treated
+    as a recoverable sub-agent child — the heal path is guarded to
+    ``kind == "sub_agent"`` only.
+    """
+    # Create a plain top-level session (no parent).
+    agent = await create_test_agent(client, name="msg-heal-toplevel")
+    session_resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"]},
+    )
+    assert session_resp.status_code == 201, session_resp.text
+    session_id = session_resp.json()["id"]
+
+    heal_called: list[bool] = []
+
+    async def _heal_spy(*_args: Any, **_kwargs: Any) -> None:
+        heal_called.append(True)
+        return
+
+    async def _runner_none(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", _runner_none)
+    monkeypatch.setattr(
+        routes_events_module, "_heal_subagent_runner_binding_via_parent", _heal_spy
+    )
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    assert not heal_called, "heal must not run for a top-level session"
+
+
+@pytest.mark.parametrize("recovery_path", ["heal", "refresh"])
+async def test_sdk_subagent_recovery_skips_session_init(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    recovery_path: str,
+) -> None:
+    """
+    For SDK (non-native) sub-agents, message-send after heal must NOT call
+    ``_ensure_runner_session_initialized``.
+
+    SDK sub-agent sessions are loaded in-process by the runner on startup; the
+    parent's live runner already holds the child's session state. Calling
+    ``_ensure_runner_session_initialized`` would be a spurious timeout at best.
+    This test pins the contract: the heal path sets
+    ``_runner_needs_session_init = False`` for non-native harnesses.
+    """
+    parent = await _create_parent_with_subagents(
+        client,
+        name="msg-heal-sdk-no-init",
+        sub_agents=[{"name": "impl", "harness": "claude-sdk"}],
+    )
+    child_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": parent["agent_id"],
+            "parent_session_id": parent["session_id"],
+            "title": "impl:task-sdk",
+            "sub_agent_name": "impl",
+        },
+    )
+    assert child_resp.status_code == 201, child_resp.text
+    child = child_resp.json()
+
+    forwarded: list[dict[str, Any]] = []
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        forwarded.append({"path": request.url.path})
+        return httpx.Response(204)
+
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler),
+        base_url="http://runner",
+    )
+
+    heal_attempted = False
+
+    async def _heal_spy(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient | None:
+        nonlocal heal_attempted
+        heal_attempted = True
+        return fake_runner if recovery_path == "heal" else None
+
+    init_called: list[bool] = []
+
+    async def _init_spy(*_a: Any, **_k: Any) -> bool:
+        init_called.append(True)
+        return False
+
+    async def _runner_after_heal(*_a: Any, **_k: Any) -> httpx.AsyncClient | None:
+        return fake_runner if heal_attempted else None
+
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", _runner_after_heal)
+    monkeypatch.setattr(
+        routes_events_module, "_heal_subagent_runner_binding_via_parent", _heal_spy
+    )
+    monkeypatch.setattr(routes_events_module, "_ensure_runner_session_initialized", _init_spy)
+
+    resp = await client.post(
+        f"/v1/sessions/{child['id']}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code in {200, 202}, resp.text
+    assert heal_attempted
+    assert not init_called, (
+        "_ensure_runner_session_initialized must not be called for recovered SDK sub-agents"
+    )
+
+
+# ── Promotion (forking a child) ───────────────────────────
+
+
+async def test_fork_of_child_promotes_it_into_the_sidebar(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Forking a sub-agent yields a session the sidebar lists.
+
+    This is the promotion path end to end. The sidebar asks for
+    ``kind="default"``, which is derived from parent-nullness, so the
+    fork only surfaces there if the copy is genuinely parentless — and
+    the source has to stay put, since promotion copies rather than
+    moves the child out of its parent's tree.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    parent = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    child = _seed_child(
+        conv_store=conv_store,
+        parent_id=parent["id"],
+        title="researcher:auth",
+        agent_id=parent["agent_id"],
+    )
+
+    resp = await client.post(f"/v1/sessions/{child.id}/fork", json={"title": "Promoted"})
+    assert resp.status_code == 201, f"promoting a sub-agent failed: {resp.text}"
+    promoted = resp.json()
+
+    assert promoted["id"] != child.id, "promotion must produce a new session"
+    assert promoted["parent_session_id"] is None, (
+        f"promoted session must have no parent, got {promoted['parent_session_id']!r}"
+    )
+    assert promoted["kind"] == "default", (
+        f"promoted session must not read as a sub-agent, got {promoted['kind']!r}"
+    )
+
+    # The sidebar's own query (default kind) must now include it.
+    listing = await client.get("/v1/sessions")
+    assert listing.status_code == 200, listing.text
+    listed = {row["id"] for row in listing.json()["data"]}
+    assert promoted["id"] in listed, (
+        f"promoted session {promoted['id']} missing from the sidebar list {listed}"
+    )
+    assert child.id not in listed, "the source child must stay out of the sidebar"
+
+    # The source keeps its place under the parent, and the promoted copy
+    # never joins it there.
+    children = await client.get(f"/v1/sessions/{parent['id']}/child_sessions")
+    assert children.status_code == 200, children.text
+    child_ids = {row["id"] for row in children.json()["data"]}
+    assert child_ids == {child.id}, (
+        f"parent's children must be exactly the untouched source, got {child_ids}"
+    )
+
+
+@pytest.mark.parametrize("runner_state", ["current", "old", "offline"])
+async def test_side_chat_settings_support_follows_parent_runner_handshake(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_state: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
+
+    registry = app.state.tunnel_registry
+    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
+    supported = runner_state == "current"
+    if runner_state != "offline":
+        register_test_runner(
+            app,
+            "runner_parent",
+            capabilities=[CAP_SIDE_CHAT_SETTINGS, CAP_CODEX_SIDE_CHAT_RESUME] if supported else [],
+        )
+    register_test_runner(
+        app,
+        "runner_stale",
+        capabilities=[] if supported else [CAP_SIDE_CHAT_SETTINGS, CAP_CODEX_SIDE_CHAT_RESUME],
+    )
+    parent = await _create_parent_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent["id"], {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(parent["id"], "runner_parent")
+    child = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {
+                "thread_id": "side-thread",
+                "agent_nickname": "Side chat",
+            },
+        },
+    )
+    assert child.status_code == 202, child.text
+    child_id = child.json()["child_session_id"]
+    store.set_runner_id(child_id, "runner_stale")
+    response = await client.get(f"/v1/sessions/{child_id}")
+    assert response.status_code == 200, response.text
+    assert response.json()["side_chat_settings_supported"] is supported
+    resume_label = "omnigent.codex_native.side_chat_resume"
+    assert response.json()["labels"][resume_label] == str(supported).lower()
+    assert resume_label not in store.get_conversation(child_id).labels
+    assert (await client.get(f"/v1/sessions/{parent['id']}")).json()[
+        "side_chat_settings_supported"
+    ] is False
+    host_id = "98b5b7bc904d461ab181cd077af84445"
+    store.set_host_id(parent["id"], host_id, workspace="/workspace")
+    host = app.state.host_registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="test-host"),
+        owner=None,
+    )
+    unsupported_host = await client.get(f"/v1/sessions/{child_id}")
+    assert unsupported_host.json()["labels"][resume_label] == str(supported).lower()
+    host.hello.capabilities.append(CAP_CODEX_SIDE_CHAT_RESUME)
+    host_fallback = await client.get(f"/v1/sessions/{child_id}")
+    assert host_fallback.json()["labels"][resume_label] == str(runner_state != "old").lower()
+    if supported:
+        registry.deregister("runner_parent", retire=False)
+        assert (await client.get(f"/v1/sessions/{child_id}")).json()[
+            "side_chat_settings_supported"
+        ] is False
+        register_test_runner(app, "runner_parent")
+    refused = await client.patch(f"/v1/sessions/{child_id}", json={"reasoning_effort": "low"})
+    assert refused.status_code == 503, refused.text
+    assert store.get_conversation(child_id).reasoning_effort is None
+    register_test_runner(
+        app, "runner_parent", capabilities=[CAP_SIDE_CHAT_SETTINGS, CAP_CODEX_SIDE_CHAT_RESUME]
+    )
+    recovered = await client.patch(f"/v1/sessions/{child_id}", json={"reasoning_effort": "low"})
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["side_chat_settings_supported"] is True
+    assert recovered.json()["labels"][resume_label] == "true"
+    assert recovered.json()["reasoning_effort"] == "low"
+
+
+# ── ?descendants=true ────────────────────────────────────
+
+
+def _seed_tree(conv_store: SqlAlchemyConversationStore, root_id: str) -> dict[str, str]:
+    """Seed ``root → a, b``; ``a → a1 → a2 → a3`` and return name → id.
+
+    :param conv_store: Store for the child conversations.
+    :param root_id: Top-level session the tree hangs off.
+    :returns: Ids of the seeded sub-agents by short name.
+    """
+    ids: dict[str, str] = {"root": root_id}
+    for name, parent in [("a", "root"), ("b", "root"), ("a1", "a"), ("a2", "a1"), ("a3", "a2")]:
+        ids[name] = _seed_child(
+            conv_store=conv_store, parent_id=ids[parent], title=f"worker:{name}"
+        ).id
+    return ids
+
+
+async def _walk_levels(
+    client: httpx.AsyncClient, session_id: str, max_depth: int, limit: int = 20
+) -> list[tuple[str, str]]:
+    """Walk the tree one ``child_sessions`` call per node, like older clients.
+
+    :param client: The test HTTP client.
+    :param session_id: Session to walk below.
+    :param max_depth: Levels to walk.
+    :param limit: Children read per node, as the per-level page size.
+    :returns: ``(id, parent_session_id)`` in breadth-first order.
+    """
+    rows: list[tuple[str, str]] = []
+    frontier = [session_id]
+    for _ in range(max_depth):
+        next_frontier: list[str] = []
+        for node in frontier:
+            resp = await client.get(f"/v1/sessions/{node}/child_sessions", params={"limit": limit})
+            assert resp.status_code == 200
+            for row in resp.json()["data"]:
+                rows.append((row["id"], row["parent_session_id"]))
+                next_frontier.append(row["id"])
+        frontier = next_frontier
+    return rows
+
+
+async def test_child_sessions_descendants_returns_the_subtree_in_walk_order(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """One request returns what a per-level walk would, in the same order.
+
+    Failure means the CLI tree, which switches to this request, shows a
+    different hierarchy or order than before.
+    """
+    session = await _create_parent_session(client)
+    ids = _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+
+    resp = await client.get(
+        f"/v1/sessions/{session['id']}/child_sessions", params={"descendants": "true"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+
+    rows = [(row["id"], row["parent_session_id"]) for row in body["data"]]
+    assert rows == await _walk_levels(client, session["id"], 3)
+    depths = {row["id"]: row["depth"] for row in body["data"]}
+    # a3 is four levels down, past the default depth of 3.
+    assert depths == {ids["a"]: 1, ids["b"]: 1, ids["a1"]: 2, ids["a2"]: 3}
+    assert body["has_more"] is False
+    assert body["first_id"] == body["data"][0]["id"]
+    assert body["last_id"] == body["data"][-1]["id"]
+
+
+async def test_child_sessions_descendants_from_a_sub_agent_excludes_its_siblings(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Asking below a sub-agent returns only that sub-agent's subtree."""
+    session = await _create_parent_session(client)
+    ids = _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+
+    resp = await client.get(
+        f"/v1/sessions/{ids['a']}/child_sessions", params={"descendants": "true"}
+    )
+    assert resp.status_code == 200
+
+    rows = [(row["id"], row["parent_session_id"], row["depth"]) for row in resp.json()["data"]]
+    assert rows == [(ids["a1"], ids["a"], 1), (ids["a2"], ids["a1"], 2), (ids["a3"], ids["a2"], 3)]
+
+
+async def test_child_sessions_descendants_honours_max_depth_and_limit(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """``max_depth`` stops the walk; ``limit`` cuts it and reports ``has_more``."""
+    session = await _create_parent_session(client)
+    ids = _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    shallow = (await client.get(url, params={"descendants": "true", "max_depth": 1})).json()
+    assert {row["id"] for row in shallow["data"]} == {ids["a"], ids["b"]}
+    assert shallow["has_more"] is False
+
+    deep = (await client.get(url, params={"descendants": "true", "max_depth": 10})).json()
+    assert ids["a3"] in {row["id"] for row in deep["data"]}
+
+    cut = (await client.get(url, params={"descendants": "true", "limit": 2})).json()
+    assert len(cut["data"]) == 2
+    assert cut["has_more"] is True
+
+
+async def test_child_sessions_descendants_pages_with_after(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """``after=<last_id>`` continues a cut-off subtree with no repeats or gaps."""
+    session = await _create_parent_session(client)
+    _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+    whole = (await client.get(url, params={"descendants": "true"})).json()["data"]
+
+    paged: list[dict[str, Any]] = []
+    params: dict[str, Any] = {"descendants": "true", "limit": 2}
+    for _ in range(10):
+        page = (await client.get(url, params=params)).json()
+        paged.extend(page["data"])
+        if not page["has_more"]:
+            break
+        params["after"] = page["last_id"]
+
+    assert [row["id"] for row in paged] == [row["id"] for row in whole]
+
+
+async def test_child_sessions_descendants_rejects_a_cursor_outside_the_subtree(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    session = await _create_parent_session(client)
+    _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+
+    resp = await client.get(
+        f"/v1/sessions/{session['id']}/child_sessions",
+        params={"descendants": "true", "after": "ad563e906854634c49e1a6fd2fbb31d4"},
+    )
+
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "stale_cursor"
+
+
+async def test_child_sessions_descendants_too_big_answers_one_level(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spawn tree past the read cap gets the plain one-level listing, which
+    clients already walk, instead of a partial tree."""
+    from omnigent.server.routes.sessions import routes_items
+
+    monkeypatch.setattr(routes_items, "_SPAWN_TREE_READ_CAP", 2)
+    session = await _create_parent_session(client)
+    ids = _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    capped = (await client.get(url, params={"descendants": "true"})).json()
+    plain = (await client.get(url)).json()
+
+    assert capped == plain
+    assert {row["id"] for row in capped["data"]} == {ids["a"], ids["b"]}
+    assert all(row["depth"] is None for row in capped["data"])
+
+
+async def test_child_sessions_descendants_ignores_other_trees(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Sub-agents of another session never show up in this session's subtree."""
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    first = await _create_parent_session(client, agent_name="agent-one")
+    second = await _create_parent_session(client, agent_name="agent-two")
+    mine = _seed_child(conv_store=conv_store, parent_id=first["id"], title="worker:mine")
+    _seed_child(conv_store=conv_store, parent_id=second["id"], title="worker:theirs")
+
+    resp = await client.get(
+        f"/v1/sessions/{first['id']}/child_sessions", params={"descendants": "true"}
+    )
+
+    assert [row["id"] for row in resp.json()["data"]] == [mine.id]
+
+
+async def test_child_sessions_descendants_hides_archived_branches_like_a_walk(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An archived sub-agent and everything below it are left out, as a
+    per-level walk (which lists unarchived children only) leaves them out."""
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    ids = _seed_tree(conv_store, session["id"])
+    conv_store.update_conversation(ids["a1"], archived=True)
+
+    resp = await client.get(
+        f"/v1/sessions/{session['id']}/child_sessions", params={"descendants": "true"}
+    )
+    rows = [(row["id"], row["parent_session_id"]) for row in resp.json()["data"]]
+
+    assert sorted(rows) == sorted(await _walk_levels(client, session["id"], 3))
+    assert {ids["a1"], ids["a2"]}.isdisjoint(row_id for row_id, _ in rows)
+
+
+async def test_child_sessions_descendants_cursor_fails_once_the_tree_outgrows_one_read(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tree that grows past the read cap between pages makes the cursor
+    stale rather than reading it as a one-level cursor, so clients restart."""
+    from omnigent.server.routes.sessions import routes_items
+
+    session = await _create_parent_session(client)
+    _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+    first = (await client.get(url, params={"descendants": "true", "limit": 2})).json()
+    assert first["has_more"] is True
+
+    monkeypatch.setattr(routes_items, "_SPAWN_TREE_READ_CAP", 2)
+    resp = await client.get(
+        url, params={"descendants": "true", "limit": 2, "after": first["last_id"]}
+    )
+
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "stale_cursor"
+
+
+async def test_child_sessions_descendants_breaks_timestamp_ties_like_a_walk(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Siblings created in the same second come back in the order the store's
+    one-level listing returns them (insertion order on SQLite, id elsewhere),
+    so a per-parent limit keeps the same child and branch as the walk.
+
+    Failure means the SDK's ``child_sessions_tree(limit=...)`` selects a
+    different sub-agent once it switches to ``descendants=true``.
+    """
+    from omnigent_client._sessions import _limit_children_per_parent
+    from sqlalchemy import update
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlConversation
+
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    def seed(parent_id: str, name: str) -> str:
+        return _seed_child(conv_store=conv_store, parent_id=parent_id, title=f"worker:{name}").id
+
+    siblings = [seed(session["id"], f"s{i}") for i in range(6)]
+    # Keep adding until id order and insertion order disagree, so the test
+    # cannot pass by an id tie-break that happens to match insertion order.
+    while sorted(siblings) == siblings or sorted(siblings, reverse=True) == siblings:
+        siblings.append(seed(session["id"], f"s{len(siblings)}"))
+    for sibling in siblings:
+        seed(sibling, f"{sibling[:6]}-child")
+    with conv_store._conv_engine.begin() as conn:
+        conn.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id.in_(siblings))
+            .values(created_at=1_700_000_000)
+        )
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    body = (await client.get(url, params={"descendants": "true"})).json()
+    rows = [(row["id"], row["parent_session_id"]) for row in body["data"]]
+    assert rows == await _walk_levels(client, session["id"], 3)
+
+    kept = _limit_children_per_parent(body["data"], session["id"], 1)
+    walked = await _walk_levels(client, session["id"], 3, limit=1)
+    assert [(row["id"], row["parent_id"]) for row in kept] == walked

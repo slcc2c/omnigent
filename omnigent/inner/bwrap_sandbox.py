@@ -18,12 +18,14 @@ Default view inside the sandbox:
   ``/etc/ld.so.cache``, ``/etc/ld.so.conf``,
   ``/etc/ld.so.conf.d``, ``/etc/ssl``, ``/etc/ca-certificates``,
   ``/etc/pki``) bound read-only via ``--ro-bind-try``.
-- Fresh ``/proc``, ``/dev``, and ``/tmp``.
+- Fresh ``/proc`` (or a bind from vetted outer sandboxes; see
+  :func:`_should_bind_host_proc`), ``/dev``, and ``/tmp``.
 - Cwd bind-mounted read-only by default; explicit
   ``write_paths: ["."]`` flips it to read-write. Top-level
   dotfiles / dotdirs in cwd are tmpfs-masked unless their name is
   in :data:`_DEFAULT_CWD_ALLOW_HIDDEN` (``.venv`` by default) or
-  :attr:`OSEnvSandboxSpec.cwd_allow_hidden`.
+  :attr:`OSEnvSandboxSpec.cwd_allow_hidden`; the explicit ``"*"``
+  entry allows every dotpath in trusted roots.
 - The per-helper scratch tmpdir created by
   :func:`omnigent.inner.sandbox.create_private_tmpdir` is
   bind-mounted read-write and surfaced via ``$TMPDIR``.
@@ -63,11 +65,13 @@ import errno
 import logging
 import os
 import shutil
+import stat
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
-from ._cwd_scan import scan_cwd_mask_entries
+from ._cwd_scan import MaskedEntry, MaskKind, merge_scan_roots, scan_cwd_mask_entries
 from ._seccomp import (
     SCMP_CMP_EQ,
     SCMP_CMP_GE,
@@ -78,10 +82,12 @@ from ._seccomp import (
     apply_seccomp_filter,
     scmp_act_errno,
 )
-from .datamodel import OSEnvSandboxSpec, OSEnvSpec
+from .datamodel import HostWritePathSpec, OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    HOST_SANDBOX_BACKEND_ENV,
     SandboxBackend,
     SandboxPolicy,
+    _check_relative_grant_containment,
     register_backend,
 )
 
@@ -128,14 +134,17 @@ _DEFAULT_ETC_FILES = (
 )
 
 # Read-only directory binds for the multi-file /etc subtrees — linker
-# search paths and TLS trust stores. Bound as directories so adding /
-# updating cert bundles on the host stays transparent inside the
-# sandbox.
+# search paths, TLS trust stores, and the update-alternatives symlink
+# hub (so generic names like awk/python3/editor resolve through
+# /etc/alternatives to their real binaries under the mounted /usr).
+# Bound as directories so host-side changes stay transparent inside
+# the sandbox.
 _DEFAULT_ETC_DIRS = (
     "/etc/ld.so.conf.d",
     "/etc/ssl",
     "/etc/ca-certificates",
     "/etc/pki",
+    "/etc/alternatives",
 )
 
 # Linux ``CLONE_NEW*`` flag bits. Any of these set in arg 0 of
@@ -173,6 +182,68 @@ _ALLOWED_SOCKET_FAMILIES = (
     2,  # AF_INET  — IPv4
     10,  # AF_INET6 — IPv6
 )
+
+
+# ---------------------------------------------------------------------------
+# Nested-sandbox /proc handling
+# ---------------------------------------------------------------------------
+
+# Vetted outer sandboxes; see _should_bind_host_proc for isolation requirements.
+_PROC_BIND_HOST_BACKENDS: frozenset[str] = frozenset({"lakebox", "phoenix-kubernetes"})
+
+# Marker directory the Lakebox runtime seeds inside every
+# microVM. Used to autodetect lakebox when the launcher hasn't declared the
+# backend via :data:`HOST_SANDBOX_BACKEND_ENV`.
+_LAKEBOX_MARKER = Path("/run/lakebox")
+
+
+def _detect_host_sandbox_backend() -> str | None:
+    """
+    Identify the outer sandbox backend this host process runs under.
+
+    Prefers the explicit ``OMNIGENT_HOST_SANDBOX_BACKEND`` env var (set by
+    the launcher that provisioned this host); otherwise falls back to
+    lakebox autodetection via the :data:`_LAKEBOX_MARKER` directory. Runs
+    in the host/parent process — never inside the agent's sandbox — so the
+    signals it reads cannot be forged from within the sandbox.
+
+    :returns: Lower-cased backend name (e.g. ``"lakebox"``), or ``None``
+        when the host is not running under a recognised outer sandbox.
+    """
+    declared = os.environ.get(HOST_SANDBOX_BACKEND_ENV)
+    if declared and declared.strip():
+        return declared.strip().lower()
+    try:
+        if _LAKEBOX_MARKER.is_dir():
+            return "lakebox"
+    except OSError:
+        # A stat() failure on the marker (permissions, a racing unmount)
+        # is not fatal: fall through to "no recognised backend" and keep
+        # the fresh-proc default rather than the proc-bind downgrade.
+        _LOGGER.debug("lakebox marker probe failed for %s", _LAKEBOX_MARKER, exc_info=True)
+    return None
+
+
+def _should_bind_host_proc() -> bool:
+    """
+    Whether the bwrap wrap should bind the existing ``/proc`` instead of
+    mounting a fresh procfs.
+
+    ``True`` only when the host runs under an outer sandbox backend in
+    :data:`_PROC_BIND_HOST_BACKENDS`. On every other host
+    the fresh-proc mount is kept, so ordinary hosts — and their fail-closed
+    behaviour when a fresh procfs mount is denied — are unchanged.
+
+    Binding outer ``/proc`` exposes its world-readable process metadata.
+    The user namespace still blocks ptrace-gated files, and ``--unshare-pid``
+    contains signalling, but callers must still provide an isolated,
+    single-tenant outer PID namespace. Phoenix must disable ``hostPID`` and
+    ``shareProcessNamespace``.
+
+    :returns: ``True`` to emit ``--bind /proc /proc``; ``False`` to emit
+        ``--proc /proc``.
+    """
+    return _detect_host_sandbox_backend() in _PROC_BIND_HOST_BACKENDS
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +301,12 @@ class BwrapSandboxBackend(SandboxBackend):
                 "Configure os_env.sandbox.type='none' on other OSes."
             )
         if shutil.which("bwrap") is None:
+            if any(grant.copy_on_write for grant in sandbox_spec.write_path_specs):
+                from omnigent.sandbox.copy_on_write import copy_on_write_startup_error
+
+                raise copy_on_write_startup_error(
+                    "bwrap was not found on PATH; install Bubblewrap 0.11+"
+                )
             raise OSError(
                 "linux_bwrap sandbox requires the 'bwrap' binary on PATH. "
                 "Install bubblewrap (e.g. `apt install bubblewrap` or "
@@ -239,28 +316,61 @@ class BwrapSandboxBackend(SandboxBackend):
 
         read_roots: list[Path] | None = None
         if sandbox_spec.read_paths is not None:
-            read_roots = [_resolve_root(cwd, root) for root in sandbox_spec.read_paths]
+            read_roots = [_resolve_grant(cwd, root) for root in sandbox_spec.read_paths]
 
         # Bwrap-specific default: cwd is RO unless the spec opts in.
         # Empty default honors the "no surprise writes" contract from
         # the design plan — agents that need an editable project tree
         # opt in via ``write_paths: ["."]``.
-        write_paths_config = (
-            sandbox_spec.write_paths if sandbox_spec.write_paths is not None else []
-        )
-        write_roots = [_resolve_root(cwd, root) for root in write_paths_config]
-
-        write_files: list[Path] = []
-        if sandbox_spec.write_files is not None:
-            write_files.extend(_resolve_root(cwd, path) for path in sandbox_spec.write_files)
+        resolved_grants = [
+            (_resolve_grant(cwd, grant.path), grant) for grant in sandbox_spec.write_path_specs
+        ]
+        authored_roots = {
+            path for path, grant in resolved_grants if not isinstance(grant, HostWritePathSpec)
+        }
+        # A host grant for a directory the spec already grants keeps the authored mode,
+        # e.g. copy_on_write; host grants inside a copy_on_write root still fail below.
+        write_grants = [
+            (path, grant.copy_on_write)
+            for path, grant in resolved_grants
+            if not (isinstance(grant, HostWritePathSpec) and path in authored_roots)
+        ]
+        write_roots = [path for path, _ in write_grants]
+        write_files = [_resolve_grant(cwd, path) for path in sandbox_spec.write_files or []]
+        copy_on_write_roots = sorted({path for path, disposable in write_grants if disposable})
+        for root in copy_on_write_roots:
+            if not root.is_dir():
+                raise ValueError(f"copy_on_write requires an existing directory: {root}")
+            for other, disposable in write_grants:
+                if not disposable and (other == root or root in other.parents):
+                    raise ValueError(
+                        f"Persistent write path {other} overlaps copy_on_write path {root}"
+                    )
+            if any(other != root and other in root.parents for other in copy_on_write_roots):
+                raise ValueError("Nested copy_on_write paths are not supported")
+            for file in write_files:
+                if file == root or root in file.parents:
+                    raise ValueError("write_files cannot override a copy_on_write path")
 
         cwd_allow_hidden = (
             list(sandbox_spec.cwd_allow_hidden)
             if sandbox_spec.cwd_allow_hidden is not None
             else list(_DEFAULT_CWD_ALLOW_HIDDEN)
         )
+        if ".git" in cwd_allow_hidden or "*" in cwd_allow_hidden:
+            _LOGGER.warning(
+                "linux_bwrap: cwd_allow_hidden grants the agent access to .git "
+                "in sandbox roots; audit whether the agent actually needs it."
+            )
+
+        mask_paths = (
+            [_resolve_root(cwd, path) for path in sandbox_spec.mask_paths]
+            if sandbox_spec.mask_paths
+            else None
+        )
 
         return SandboxPolicy(
+            copy_on_write_roots=copy_on_write_roots or None,
             backend_type=self.type_name,
             active=True,
             read_roots=read_roots,
@@ -270,12 +380,57 @@ class BwrapSandboxBackend(SandboxBackend):
             cwd_allow_hidden=cwd_allow_hidden,
             cwd_hidden_scan_max_entries=sandbox_spec.cwd_hidden_scan_max_entries,
             cwd_hidden_scan_overflow=sandbox_spec.cwd_hidden_scan_overflow,
+            cwd_hidden_scan_recursive=sandbox_spec.cwd_hidden_scan_recursive,
+            mask_paths=mask_paths,
             env_passthrough=(
                 list(sandbox_spec.env_passthrough)
                 if sandbox_spec.env_passthrough is not None
                 else None
             ),
             credential_proxy=sandbox_spec.credential_proxy,
+            git_ssh=sandbox_spec.git_ssh,
+            tcp_egress=sandbox_spec.tcp_egress,
+        )
+
+    def launch_fingerprint(
+        self,
+        argv: list[str],
+        policy: SandboxPolicy,
+        cwd: Path,
+        chdir: Path | None = None,
+    ) -> object:
+        """Return mask and bind identities, including regular-file mask change times.
+
+        A mount stays on the entry it covered, so a masked entry, granted
+        root or intervening mask ancestor replaced on the host must force
+        a relaunch. Framework scratch roots are per-launch and excluded.
+        """
+        del chdir
+        cwd_resolved = cwd.resolve(strict=False)
+        masks = _dotfile_and_symlink_mask_args(
+            cwd_resolved,
+            policy.cwd_allow_hidden if policy.cwd_allow_hidden is not None else [],
+            policy,
+            argv=argv,
+        )
+        masks += _socket_mask_args(policy)
+        skip = set(policy.mask_scan_skip_roots or [])
+        granted = [
+            cwd_resolved,
+            *(policy.read_roots or []),
+            *(root for root in policy.write_roots if root not in skip),
+            *policy.write_files,
+            *_default_readonly_bind_sources(),
+        ]
+        roots = [_path_identity(root, follow_symlinks=True) for root in granted]
+        interpreter_binds = _ensure_executable_visible(argv, cwd_resolved)
+        interpreter_binds += _interpreter_reexpose_after_mask(argv, _tmpfs_mask_dirs(masks))
+        return (
+            masks,
+            _mount_target_identities(masks, granted),
+            roots,
+            interpreter_binds,
+            _mount_target_identities(interpreter_binds, granted),
         )
 
     def wrap_launcher_argv(
@@ -330,23 +485,23 @@ class BwrapSandboxBackend(SandboxBackend):
         ``SandboxPolicy.spawn_env_allowlist`` prune in
         :func:`omnigent.inner.sandbox.run_launcher`.
         """
+        policy = self.prepare_launcher_policy(policy)
+        if policy.tcp_egress and policy.tcp_egress_socket_path is None:
+            raise ValueError("tcp_egress requires its parent broker before sandbox launch")
         cwd_resolved = cwd.resolve(strict=False)
         chdir_target = chdir.resolve(strict=False) if chdir is not None else cwd_resolved
         bwrap_args: list[str] = ["bwrap"]
 
-        for path in _DEFAULT_RO_DIRS:
-            bwrap_args += ["--ro-bind-try", path, path]
-        for path in _DEFAULT_ETC_FILES:
-            bwrap_args += ["--ro-bind-try", path, path]
-        for path in _DEFAULT_ETC_DIRS:
+        for path in _default_readonly_bind_sources():
             bwrap_args += ["--ro-bind-try", path, path]
 
-        # /proc, /dev (filtered by bwrap to a safe minimal device set),
-        # and a private /tmp so the agent's writes there don't pollute
-        # the host.
+        # Fresh procfs by default; bind outer /proc where nested sandboxes deny
+        # the mount. Bwrap supplies a minimal /dev and private /tmp.
+        if policy.bind_host_proc:
+            bwrap_args += ["--bind", "/proc", "/proc"]
+        else:
+            bwrap_args += ["--proc", "/proc"]
         bwrap_args += [
-            "--proc",
-            "/proc",
             "--dev",
             "/dev",
             "--tmpfs",
@@ -367,6 +522,19 @@ class BwrapSandboxBackend(SandboxBackend):
         if target is not None:
             bwrap_args += _ensure_executable_visible([target], cwd_resolved)
 
+        # Extra read roots beyond the default toolchain bind set. These
+        # mounts precede write grants because bwrap resolves overlaps by
+        # letting the last mount win.
+        if policy.read_roots is not None:
+            for root in policy.read_roots:
+                # Read roots only expand visibility; they never restrict an
+                # overlapping cwd or explicit write grant.
+                if _is_same_path(root, cwd_resolved) or any(
+                    _is_same_path(root, write_root) for write_root in policy.write_roots
+                ):
+                    continue
+                bwrap_args += ["--ro-bind-try", str(root), str(root)]
+
         # cwd bind: writable iff a write_root resolves to cwd.
         cwd_writable = any(_is_same_path(root, cwd_resolved) for root in policy.write_roots)
         bwrap_args += [
@@ -375,8 +543,8 @@ class BwrapSandboxBackend(SandboxBackend):
             str(cwd_resolved),
         ]
 
-        # Additional write roots — typically the per-helper scratch
-        # tmpdir. We skip cwd here because it was bound above.
+        # Additional write roots; cwd was bound above.
+        self.prepare_launcher_filesystem(policy, cwd_resolved)
         for root in policy.write_roots:
             if _is_same_path(root, cwd_resolved):
                 continue
@@ -389,14 +557,9 @@ class BwrapSandboxBackend(SandboxBackend):
         for fpath in policy.write_files:
             bwrap_args += ["--bind-try", str(fpath), str(fpath)]
 
-        # Extra read roots beyond the default toolchain bind set.
-        if policy.read_roots is not None:
-            for root in policy.read_roots:
-                bwrap_args += ["--ro-bind-try", str(root), str(root)]
-
-        # Mask dotfiles anywhere under cwd OR under any ``read_paths``
-        # root that aren't on the allowlist, plus any symlink (at any
-        # depth) whose target escapes the sandbox mount set
+        # Mask dotfiles anywhere under cwd OR under any ``read_paths`` /
+        # ``write_paths`` root that aren't on the allowlist, plus any
+        # symlink (at any depth) whose target escapes the sandbox mount set
         # (host-relative dereference defense). The walker prunes at
         # masked dot-directories so ``.git/objects`` etc. don't count
         # toward the cap.
@@ -409,14 +572,33 @@ class BwrapSandboxBackend(SandboxBackend):
         # the host's ``.aws/`` content. Emitting the mask last keeps
         # the deny-wins guarantee on Linux regardless of how many
         # broader binds the policy stacks underneath.
-        bwrap_args.extend(
-            _dotfile_and_symlink_mask_args(
-                cwd_resolved,
-                policy.cwd_allow_hidden if policy.cwd_allow_hidden is not None else [],
-                policy,
-                argv=argv,
-            )
+        mask_args = _dotfile_and_symlink_mask_args(
+            cwd_resolved,
+            policy.cwd_allow_hidden if policy.cwd_allow_hidden is not None else [],
+            policy,
+            argv=argv,
         )
+        bwrap_args.extend(mask_args)
+
+        # Re-expose the helper interpreter (and target) if the dotfile
+        # mask above hid it. This happens when cwd is an ancestor of an
+        # interpreter that lives under a hidden dir (e.g. a uv-tool
+        # install under ``~/.local``): the cwd bind nominally covers it
+        # so no explicit bind was emitted, but the ``--tmpfs`` mask —
+        # emitted last to win over broad binds — then hides it. These
+        # binds come AFTER the mask so they win right back, scoped to
+        # exactly the interpreter subtree.
+        masked_dirs = _tmpfs_mask_dirs(mask_args)
+        reexpose = _interpreter_reexpose_after_mask(argv, masked_dirs)
+        if target is not None:
+            reexpose += _interpreter_reexpose_after_mask([target], masked_dirs)
+        seen_reexpose: set[tuple[str, str]] = set()
+        for i in range(0, len(reexpose) - 2, 3):
+            key = (reexpose[i + 1], reexpose[i + 2])
+            if key in seen_reexpose:
+                continue
+            seen_reexpose.add(key)
+            bwrap_args.extend(reexpose[i : i + 3])
 
         # AF_UNIX control-socket masks. A denied socket
         # (e.g. the managed tmux control socket) lives inside a bound
@@ -429,8 +611,7 @@ class BwrapSandboxBackend(SandboxBackend):
         # mask only exists inside the helper's mount namespace. Emitted
         # AFTER the write-root binds so it is the last mount and wins
         # (same deny-wins ordering as the dotfile mask above).
-        for sock in policy.deny_unix_socket_paths or []:
-            bwrap_args += ["--bind-try", "/dev/null", str(sock)]
+        bwrap_args.extend(_socket_mask_args(policy))
 
         # Set $TMPDIR (and friends) to the first write_root that lives
         # under the system temp dir — the parent's
@@ -445,7 +626,12 @@ class BwrapSandboxBackend(SandboxBackend):
         # Isolate the network namespace when networking is disabled OR
         # when egress rules are active (hard enforcement — the helper
         # has no direct internet; only the relay->proxy path works).
-        if not policy.allow_network or policy.egress_relay_port is not None:
+        if (
+            not policy.allow_network
+            or policy.egress_relay_port is not None
+            or policy.git_ssh_socket_path is not None
+            or policy.tcp_egress_socket_path is not None
+        ):
             bwrap_args.append("--unshare-net")
 
         # Namespacing + lifecycle hardening.
@@ -466,8 +652,55 @@ class BwrapSandboxBackend(SandboxBackend):
             str(chdir_target),
             "--",
         ]
+        if policy.credential_source_paths:
+            bind_flags = {"--bind", "--bind-try", "--ro-bind", "--ro-bind-try"}
+            for index, argument in enumerate(bwrap_args[:-2]):
+                if argument not in bind_flags:
+                    continue
+                mounted_source = Path(bwrap_args[index + 1]).resolve()
+                if any(
+                    path.is_relative_to(mounted_source) for path in policy.credential_source_paths
+                ):
+                    raise ValueError("credential source must stay outside sandbox-visible mounts")
         bwrap_args.extend(argv)
+        if policy.copy_on_write_roots:
+            from omnigent.sandbox.copy_on_write import wrap_shared_namespace
+
+            return wrap_shared_namespace(bwrap_args, policy)
         return bwrap_args
+
+    def prepare_launcher_policy(self, policy: SandboxPolicy) -> SandboxPolicy:
+        """Resolve the proc mount on the machine building the bwrap argv."""
+        if policy.bind_host_proc is not None:
+            return policy
+        return replace(policy, bind_host_proc=_should_bind_host_proc())
+
+    def prepare_launcher_filesystem(self, policy: SandboxPolicy, cwd: Path) -> None:
+        """Create missing approved write roots so their bind identities are stable."""
+        for root in policy.write_roots:
+            if _is_same_path(root, cwd):
+                continue
+            if not root.exists():
+                try:
+                    root.mkdir(parents=True, exist_ok=True)
+                    created_mode = root.stat().st_mode & 0o777
+                except OSError as exc:
+                    _LOGGER.warning(
+                        "linux_bwrap: write_paths root %s does not exist on "
+                        "the host and could not be created (%s); the write "
+                        "grant for this path will have no effect",
+                        root,
+                        exc,
+                    )
+                else:
+                    _LOGGER.warning(
+                        "linux_bwrap: write_paths root %s did not exist on "
+                        "the host, created it (permissions %s) so the "
+                        "granted write access takes effect instead of "
+                        "silently binding to nothing",
+                        root,
+                        oct(created_mode),
+                    )
 
     def activate(self, policy: SandboxPolicy) -> None:
         """
@@ -693,6 +926,19 @@ def _resolve_root(cwd: Path, root: str) -> Path:
     return path.resolve(strict=False)
 
 
+def _resolve_grant(cwd: Path, root: str) -> Path:
+    """
+    Resolve a read or write grant against *cwd* and reject a relative
+    grant whose target leaves *cwd* through a symlink.
+
+    Mask paths use :func:`_resolve_root` directly: a mask only denies
+    access, so a symlink there must not block the launch.
+    """
+    resolved = _resolve_root(cwd, root)
+    _check_relative_grant_containment(cwd, root)
+    return resolved
+
+
 def _is_same_path(a: Path, b: Path) -> bool:
     """
     Return whether two paths reference the same filesystem location
@@ -744,17 +990,38 @@ def _ensure_executable_visible(argv: list[str], cwd: Path) -> list[str]:
         cwd bind. Never includes a destination already covered by
         :data:`_DEFAULT_RO_DIRS` or by *cwd*.
     """
+    return _interpreter_chain_binds(argv, [Path(p) for p in _DEFAULT_RO_DIRS] + [cwd])
+
+
+def _interpreter_chain_binds(argv: Sequence[str], covered_prefixes: list[Path]) -> list[str]:
+    """
+    Walk ``argv[0]``'s symlink chain and return the ``--ro-bind-try``
+    args needed to reach each hop, skipping destinations already
+    covered by *covered_prefixes*.
+
+    Factored out of :func:`_ensure_executable_visible` so the post-mask
+    interpreter re-expose (:func:`_interpreter_reexpose_after_mask`) can
+    reuse the exact same walk with a NARROWER covered set — the default
+    mounts only, without cwd. cwd "covers" the interpreter only until
+    the dotfile masker ``--tmpfs``-masks a hidden ancestor dir under it
+    (e.g. a uv-tool install at ``~/.local/share/uv/tools/.../python``);
+    re-running the walk against the default mounts alone yields the
+    binds needed to punch the interpreter back through that mask.
+
+    :param argv: Helper argv. Only ``argv[0]`` is inspected.
+    :param covered_prefixes: Paths whose descendants need no explicit
+        bind (already visible inside the sandbox).
+    :returns: Extra bwrap args (possibly empty), as ``--ro-bind-try
+        <src> <dst>`` triples.
+    """
     if not argv:
         return []
-
-    covered_prefixes = [Path(p) for p in _DEFAULT_RO_DIRS]
-    covered_prefixes.append(cwd)
 
     extra: list[str] = []
     seen_dest: set[Path] = set()
 
     def _emit(src: Path, dst: Path) -> None:
-        if dst in seen_dest:
+        if dst in seen_dest or dst == dst.parent or src == src.parent:
             return
         # The destination is the literal path bwrap/the kernel will
         # traverse. Skip when that literal lives under a default mount.
@@ -767,6 +1034,8 @@ def _ensure_executable_visible(argv: list[str], cwd: Path) -> list[str]:
         """Bind ``literal``'s parent and grandparent at their literal
         paths, sourcing from each path's realpath so intermediate
         directory-symlinks resolve correctly inside the sandbox."""
+        if any(_is_within(literal, root, resolve=False) for root in covered_prefixes):
+            return
         parent_literal = literal.parent
         parent_real = Path(os.path.realpath(str(parent_literal)))
         _emit(parent_real, parent_literal)
@@ -797,6 +1066,147 @@ def _ensure_executable_visible(argv: list[str], cwd: Path) -> list[str]:
             current = Path(os.path.normpath(str(current.parent / link)))
 
     return extra
+
+
+_BIND_FLAGS = frozenset(
+    {"--bind", "--bind-try", "--ro-bind", "--ro-bind-try", "--dev-bind", "--dev-bind-try"}
+)
+
+
+def _default_readonly_bind_sources() -> tuple[str, ...]:
+    """Share the persistent default mounts between launch and reuse validation."""
+    return (*_DEFAULT_RO_DIRS, *_DEFAULT_ETC_FILES, *_DEFAULT_ETC_DIRS)
+
+
+def _socket_mask_args(policy: SandboxPolicy) -> list[str]:
+    """Return explicit socket masks shared by launch and fingerprint calculation."""
+    return [
+        arg
+        for path in policy.deny_unix_socket_paths or []
+        for arg in ("--bind-try", "/dev/null", str(path))
+    ]
+
+
+def _mount_target_identities(
+    argv: Sequence[str], bound_roots: Sequence[str | Path]
+) -> list[tuple[int, int, int | None] | None]:
+    """Return mount identities and destination ancestors up to their bound root.
+
+    Destinations are not followed (a mask covers the entry itself); bind
+    sources are, since bwrap mounts what a symlinked source points at.
+    """
+    targets: list[tuple[str, bool]] = []
+    for i, token in enumerate(argv[:-1]):
+        if token == "--tmpfs":
+            targets.append((argv[i + 1], False))
+        elif token in _BIND_FLAGS and i + 2 < len(argv):
+            targets += [(argv[i + 1], True), (argv[i + 2], False)]
+    identities = [
+        _path_identity(target, follow_symlinks=follow, track_file_changes=not follow)
+        for target, follow in targets
+    ]
+    roots = {Path(root) for root in bound_roots}
+    ancestors: dict[Path, None] = {}
+    for target, follow in targets:
+        path = Path(target)
+        if follow or path in roots:
+            continue
+        for index, parent in enumerate(path.parents):
+            if parent in roots:
+                ancestors.update(dict.fromkeys(path.parents[: index + 1]))
+                break
+    # A symlink ancestor and its referent can each be replaced independently.
+    identities.extend(
+        _path_identity(parent, follow_symlinks=follow)
+        for parent in ancestors
+        for follow in (False, True)
+    )
+    return identities
+
+
+def _path_identity(
+    path: str | Path, *, follow_symlinks: bool, track_file_changes: bool = False
+) -> tuple[int, int, int | None] | None:
+    """Track entry identity and optional regular-file mask changes, or missing paths."""
+    try:
+        info = os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError:
+        return None
+    changed = info.st_ctime_ns if track_file_changes and stat.S_ISREG(info.st_mode) else None
+    return info.st_dev, info.st_ino, changed
+
+
+def _tmpfs_mask_dirs(mask_args: Sequence[str]) -> list[Path]:
+    """
+    Extract the directory destinations from dotfile-mask args.
+
+    The masker emits directory masks as ``--tmpfs <dir>`` and
+    file/symlink masks as ``--bind-try /dev/null <file>``. Only the
+    ``--tmpfs`` dirs can be an ancestor that hides the interpreter, so
+    those are what the re-expose pass needs to reason about.
+
+    :param mask_args: The bwrap args produced by
+        :func:`_dotfile_and_symlink_mask_args`.
+    :returns: The ``--tmpfs`` destination paths, in emit order.
+    """
+    dirs: list[Path] = []
+    i = 0
+    while i < len(mask_args):
+        token = mask_args[i]
+        if token == "--tmpfs" and i + 1 < len(mask_args):
+            dirs.append(Path(mask_args[i + 1]))
+            i += 2
+        elif token == "--bind-try":
+            i += 3
+        else:
+            i += 1
+    return dirs
+
+
+def _interpreter_reexpose_after_mask(
+    argv: Sequence[str], masked_dirs: Sequence[Path]
+) -> list[str]:
+    """
+    Re-expose the helper interpreter chain ON TOP of dotfile masks.
+
+    :func:`_ensure_executable_visible` skips explicit binds for an
+    interpreter that cwd nominally covers. When cwd is an ancestor of
+    the interpreter and the interpreter lives under a hidden dir (e.g. a
+    ``uv tool``-installed omnigent at
+    ``~/.local/share/uv/tools/omnigent/bin/python``), the dotfile masker
+    ``--tmpfs``-masks that dir — and, being emitted last, the mask wins
+    over the cwd bind, so the interpreter vanishes and bwrap's
+    ``execvp`` fails with ``ENOENT``.
+
+    This recomputes the interpreter binds WITHOUT the cwd-coverage skip
+    (only the always-present default mounts count as covered) and keeps
+    only the ones that land STRICTLY inside a masked dir. Emitted after
+    the mask, they layer over it and reach exactly the interpreter
+    subtree — never the masked dir itself (which would re-expose the
+    whole ``.local`` and defeat the mask) and never paths the mask never
+    touched (which would be redundant with the cwd bind).
+
+    :param argv: Helper argv; only ``argv[0]`` is inspected.
+    :param masked_dirs: Directory paths the dotfile masker ``--tmpfs``-ed
+        (from :func:`_tmpfs_mask_dirs`).
+    :returns: Extra ``--ro-bind-try`` triples, or empty when nothing the
+        interpreter needs was masked.
+    """
+    if not argv or not masked_dirs:
+        return []
+    binds = _interpreter_chain_binds(argv, [Path(p) for p in _DEFAULT_RO_DIRS])
+    out: list[str] = []
+    for i in range(0, len(binds) - 2, 3):
+        flag, src, dst = binds[i], binds[i + 1], binds[i + 2]
+        dst_path = Path(dst)
+        # Strictly inside a masked dir: within it, but not the dir
+        # itself (equal would re-expose the whole masked dotdir).
+        if any(
+            _is_within(dst_path, m, resolve=False) and not _is_within(m, dst_path, resolve=False)
+            for m in masked_dirs
+        ):
+            out.extend([flag, src, dst])
+    return out
 
 
 def _is_within(path: Path, root: Path, *, resolve: bool = True) -> bool:
@@ -924,8 +1334,8 @@ def _dotfile_and_symlink_mask_args(
 ) -> list[str]:
     """
     Build the bwrap mount args needed to mask dotfile / escaping
-    entries the helper must not see, across BOTH cwd and every
-    spec-supplied ``read_paths`` root.
+    entries the helper must not see, across cwd and every spec-supplied
+    ``read_paths`` / ``write_paths`` root.
 
     Thin emitter over :func:`omnigent.inner._cwd_scan.scan_cwd_mask_entries`:
     the shared walker decides *which* paths to mask (dotfiles by
@@ -946,12 +1356,15 @@ def _dotfile_and_symlink_mask_args(
       may vanish between the scan and the ``bwrap`` exec; the
       ``-try`` variant silently skips the mount instead of aborting.
 
-    S5 (security): the walk covers each ``read_paths`` root in
-    addition to ``cwd`` so a broad grant like ``read_paths: ["~/"]``
-    does NOT leave ``~/.aws``, ``~/.ssh``, ``~/.config/gcloud`` etc.
-    readable just because the dotfile masker used to be cwd-only.
-    Roots that live under ``cwd`` are skipped — the cwd pass already
-    covered them. Per-path dedup runs across both passes.
+    S5 (security): the walk covers each ``read_paths`` AND
+    ``write_paths`` root in addition to ``cwd`` so a broad grant like
+    ``read_paths: ["~/"]`` — or a ``write_paths`` dir outside cwd — does
+    NOT leave ``~/.aws``, ``~/.ssh``, ``~/.config/gcloud`` etc. readable
+    (or writable) just because the dotfile masker used to be cwd-only.
+    :func:`omnigent.inner._cwd_scan.merge_scan_roots` folds both grant
+    lists into one deduplicated set: roots under ``cwd`` are dropped (the
+    cwd pass covered them) and a root nested under another kept root is
+    walked once. Per-path dedup runs across all passes.
 
     See :mod:`omnigent.inner._cwd_scan` for the masking-decision
     semantics, walk-cap behaviour, and the
@@ -983,16 +1396,23 @@ def _dotfile_and_symlink_mask_args(
         safe_roots=safe_roots,
         max_entries=policy.cwd_hidden_scan_max_entries,
         overflow=policy.cwd_hidden_scan_overflow,
+        recursive=policy.cwd_hidden_scan_recursive,
         logger_name=__name__,
     )
     for entry in entries:
         seen_mask_paths.add(str(entry.path))
-    # Extend the mask to every read_paths root that the cwd scan
-    # didn't already cover (skip roots that live under cwd — those
-    # were walked in the cwd pass).
-    for root in policy.read_roots or []:
-        if _is_within(root, cwd):
-            continue
+    # Extend the mask to every read_paths AND write_paths root that the
+    # cwd scan didn't already cover. ``merge_scan_roots`` folds both
+    # grant lists into one deduplicated, ancestor-first set (dropping
+    # roots under cwd and roots nested under another kept root) so an
+    # overlapping or doubly-granted path is walked once, not per-lever.
+    for root in merge_scan_roots(
+        cwd,
+        policy.read_roots,
+        policy.write_roots,
+        recursive=policy.cwd_hidden_scan_recursive,
+        skip_roots=policy.mask_scan_skip_roots,
+    ):
         try:
             extra = scan_cwd_mask_entries(
                 root,
@@ -1000,18 +1420,19 @@ def _dotfile_and_symlink_mask_args(
                 safe_roots=safe_roots,
                 max_entries=policy.cwd_hidden_scan_max_entries,
                 overflow=policy.cwd_hidden_scan_overflow,
+                recursive=policy.cwd_hidden_scan_recursive,
                 logger_name=__name__,
-                scope_label="read_paths",
+                scope_label="read_paths/write_paths",
             )
         except OSError as err:
-            # Re-raise with read_paths-specific advice, forwarding the
+            # Re-raise with grant-specific advice, forwarding the
             # walker's own message verbatim — it already names the
             # overflowed root (passed as the walk's scope) and the
             # unfinished directories, so we don't want to drop that
             # detail by rewriting the text from scratch.
             raise OSError(
-                f"dotfile mask scan overflowed while walking read_paths root "
-                f"{root}. Narrow the grant or tune the scan limits. {err}"
+                f"dotfile mask scan overflowed while walking read_paths/write_paths "
+                f"root {root}. Narrow the grant or tune the scan limits. {err}"
             ) from err
         for entry in extra:
             key = str(entry.path)
@@ -1019,6 +1440,19 @@ def _dotfile_and_symlink_mask_args(
                 continue
             seen_mask_paths.add(key)
             entries.append(entry)
+    # Explicit operator-declared masks: hide these regardless of name
+    # or depth, on top of the dotfile walk. Kind is decided by a stat
+    # so a directory tmpfs-masks and a file /dev/null-masks; a missing
+    # path is dropped by the re-stat below. ``is_dir`` follows symlinks
+    # (unlike the walker's ``follow_symlinks=False``), so a symlink to a
+    # directory tmpfs-masks at the link location.
+    for mask_path in policy.mask_paths or []:
+        key = str(mask_path)
+        if key in seen_mask_paths:
+            continue
+        seen_mask_paths.add(key)
+        kind: MaskKind = "dir" if mask_path.is_dir() else "file"
+        entries.append(MaskedEntry(path=mask_path, kind=kind))
     args: list[str] = []
     for entry in entries:
         # Re-stat just before emitting: a mask overlays onto an EXISTING
@@ -1028,6 +1462,15 @@ def _dotfile_and_symlink_mask_args(
         # target is safe — persistent host dotfiles still exist and are
         # still masked.
         if not _path_exists_lstat(entry.path):
+            continue
+        # Symlinks are skipped: bwrap resolves a mount destination through
+        # the final symlink, so both mask shapes abort the whole namespace
+        # ("Can't create file at <link>" / "Can't mount tmpfs on <link>")
+        # and kill the launcher at spawn. Skipping is safe because the mount
+        # namespace already confines symlink resolution — the link is
+        # followed inside the sandbox view, where an escaping target is
+        # either unmounted or independently masked.
+        if entry.path.is_symlink():
             continue
         if entry.kind == "dir":
             args.extend(["--tmpfs", str(entry.path)])

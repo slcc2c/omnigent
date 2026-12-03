@@ -1017,11 +1017,18 @@ def _proxied_http_probe_no_auth(target_url: str) -> str:
     )
 
 
+@pytest.mark.parametrize(
+    ("relaunch_when_stale", "source_update"),
+    [(False, "changed"), (True, "changed"), (True, "removed")],
+    ids=["changed-direct", "changed-reusable", "removed-reusable"],
+)
 def test_credential_proxy_swap_on_access_injects_basic_without_sandbox_secret(
     tmp_path: Path,
     active_sandbox_spec_factory: Callable[..., OSEnvSandboxSpec],
     sandbox_pythonpath_env: None,
     monkeypatch: pytest.MonkeyPatch,
+    relaunch_when_stale: bool,
+    source_update: str,
 ) -> None:
     """
     Swap-on-access (the default): the proxy injects Basic auth on a bare request.
@@ -1033,10 +1040,14 @@ def test_credential_proxy_swap_on_access_injects_basic_without_sandbox_secret(
     bound host on the way out. We assert both halves: the upstream
     received the real Basic credential AND the sandbox env never held the
     real secret or any ``oa_cred_*`` placeholder.
+
+    A file read warms the helper before the source changes or disappears.
+    Reusable clients resolve it again; direct clients keep startup-only values.
     """
     import base64
 
-    real_secret = "gho_real_git_token_5k1"
+    real_secret = "example-credential-first"
+    replacement_secret = "example-credential-second"
     monkeypatch.setenv("OA_TEST_GIT_SECRET", real_secret)
     upstream = _CapturingUpstream()
     spec = active_sandbox_spec_factory(
@@ -1054,10 +1065,23 @@ def test_credential_proxy_swap_on_access_injects_basic_without_sandbox_secret(
         ),
     )
     os_env = create_os_environment(
-        OSEnvSpec(type="caller_process", cwd=str(tmp_path), sandbox=spec)
+        OSEnvSpec(type="caller_process", cwd=str(tmp_path), sandbox=spec),
+        relaunch_when_stale=relaunch_when_stale,
     )
     probe = _proxied_http_probe_no_auth(f"http://127.0.0.1:{upstream.port}/probe")
+    (tmp_path / "note.txt").write_text("warm helper")
     try:
+        assert run_async(os_env.read("note.txt"))["content"] == "warm helper"
+        assert upstream.captured == []
+        if source_update == "changed":
+            monkeypatch.setenv("OA_TEST_GIT_SECRET", replacement_secret)
+        else:
+            monkeypatch.delenv("OA_TEST_GIT_SECRET")
+        if relaunch_when_stale and source_update == "removed":
+            with pytest.raises(ValueError, match="missing or empty"):
+                run_async(os_env.shell(_python_probe_argv(probe)))
+            assert upstream.captured == []
+            return
         result = run_async(os_env.shell(_python_probe_argv(probe)))
         # Dump every credential-shaped env var the sandbox can see.
         sandbox_env = run_async(
@@ -1071,7 +1095,8 @@ def test_credential_proxy_swap_on_access_injects_basic_without_sandbox_secret(
         f"Probe failed. stdout={result.get('stdout')!r} stderr={result.get('stderr')!r}"
     )
     assert "STATUS 200" in result["stdout"], f"Did not reach upstream: {result['stdout']!r}"
-    expected = "Basic " + base64.b64encode(f"x-access-token:{real_secret}".encode()).decode()
+    expected_secret = replacement_secret if relaunch_when_stale else real_secret
+    expected = "Basic " + base64.b64encode(f"x-access-token:{expected_secret}".encode()).decode()
     # The proxy synthesized the Authorization header from nothing the
     # client sent — if injection regressed, captured would be [None]
     # (the bare request) instead of the real Basic credential.
@@ -1084,6 +1109,7 @@ def test_credential_proxy_swap_on_access_injects_basic_without_sandbox_secret(
     assert real_secret not in sandbox_env["stdout"], (
         f"real secret leaked into the sandbox env: {sandbox_env['stdout']!r}"
     )
+    assert replacement_secret not in sandbox_env["stdout"]
     assert SYNTHETIC_CREDENTIAL_PREFIX not in sandbox_env["stdout"], (
         f"a synthetic placeholder was injected for a swap-on-access entry: "
         f"{sandbox_env['stdout']!r}"
@@ -1152,6 +1178,129 @@ def test_credential_proxy_https_bearer_swaps_injected_env_token(
         f"Sandbox JIRA_TOKEN should be a synthetic placeholder, got {injected!r}"
     )
     assert real_secret not in injected
+
+
+class _FakeDatabricksConfig:
+    """Stand-in SDK ``Config`` exposing a ``host`` + a static token."""
+
+    def __init__(self, host: str, token: str) -> None:
+        self.host = host
+        self._token = token
+
+    def authenticate(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._token}"}
+
+
+def _databricks_cfg_probe(target_url: str) -> str:
+    """
+    Build a probe that authenticates using the materialized Databricks config.
+
+    It reads the placeholder token from ``DATABRICKS_CONFIG_FILE`` (the
+    file the parent materialized into the sandbox), sends it as a Bearer
+    header through ``HTTP_PROXY`` to *target_url*, and prints
+    ``STATUS <code>``. This mirrors how the ``databricks`` CLI would emit
+    ``Authorization: Bearer <placeholder>`` from its config file.
+
+    :param target_url: Absolute http URL of the local upstream.
+    :returns: Python source for use with :func:`_python_probe_argv`.
+    """
+    return "\n".join(
+        [
+            "import os, base64, http.client, configparser",
+            "from urllib.parse import urlparse",
+            "cfg = configparser.ConfigParser()",
+            "cfg.read(os.environ['DATABRICKS_CONFIG_FILE'])",
+            "token = cfg['prof']['token']",
+            "p = urlparse(os.environ['HTTP_PROXY'])",
+            "headers = {'Connection': 'close', 'Authorization': 'Bearer ' + token}",
+            "if p.username and p.password:",
+            "    creds = f'{p.username}:{p.password}'.encode()",
+            "    headers['Proxy-Authorization'] = 'Basic ' + base64.b64encode(creds).decode()",
+            "conn = http.client.HTTPConnection(p.hostname, p.port, timeout=30)",
+            f"conn.request('GET', '{target_url}', headers=headers)",
+            "resp = conn.getresponse()",
+            "print('STATUS', resp.status)",
+            "conn.close()",
+        ]
+    )
+
+
+def test_credential_proxy_databricks_cli_materializes_cfg_and_swaps(
+    tmp_path: Path,
+    active_sandbox_spec_factory: Callable[..., OSEnvSandboxSpec],
+    sandbox_pythonpath_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    databricks_cli: placeholder cfg is materialized and the proxy swaps the token.
+
+    Full path: a ``databricks_cli`` policy resolves the (faked) profile to
+    a local upstream host + real token, materializes a placeholder-only
+    Databricks config and points ``DATABRICKS_CONFIG_FILE`` at it. The
+    operator lists the workspace host in ``egress_rules`` (same as every
+    other credential-proxy type — the proxy does NOT widen egress on its
+    own). The probe reads the placeholder token from that cfg and sends it
+    as a Bearer through the proxy; the upstream must receive the REAL
+    token. We assert:
+
+    - the upstream got the real token (swap fired via the refreshing
+      provider);
+    - the sandbox cfg holds only the ``oa_cred_*`` placeholder, never the
+      real token.
+    """
+    from omnigent.inner.datamodel import DatabricksProfileBinding, DatabricksProxySpec
+
+    real_token = "dbx-real-oauth-token-7c2"
+    upstream = _CapturingUpstream()
+    host_url = f"http://127.0.0.1:{upstream.port}"
+    monkeypatch.setattr(
+        "omnigent.inner.credential_proxy._databricks_config",
+        lambda _profile: _FakeDatabricksConfig(host_url, real_token),
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.credential_proxy._databricks_authenticate",
+        lambda config: config.authenticate()["Authorization"].removeprefix("Bearer "),
+    )
+
+    spec = active_sandbox_spec_factory(
+        # The operator must list the workspace host explicitly — the
+        # credential proxy does not auto-add it (consistent with the
+        # other credential-proxy types).
+        egress_rules=["* 127.0.0.1/**"],
+        egress_allow_private_destinations=True,
+        credential_proxy=CredentialProxySpec(
+            entries=[],
+            databricks=DatabricksProxySpec(profiles=[DatabricksProfileBinding(profile="prof")]),
+        ),
+    )
+    os_env = create_os_environment(
+        OSEnvSpec(type="caller_process", cwd=str(tmp_path), sandbox=spec)
+    )
+    probe = _databricks_cfg_probe(f"{host_url}/probe")
+    try:
+        result = run_async(os_env.shell(_python_probe_argv(probe)))
+        cfg_dump = run_async(os_env.shell('cat "$DATABRICKS_CONFIG_FILE"'))
+    finally:
+        os_env.close()
+        upstream.close()
+
+    assert result["exit_code"] == 0, (
+        f"Probe failed. stdout={result.get('stdout')!r} stderr={result.get('stderr')!r}"
+    )
+    assert "STATUS 200" in result["stdout"], (
+        f"Did not reach upstream (the workspace host listed in egress_rules "
+        f"must make 127.0.0.1 reachable): {result['stdout']!r}"
+    )
+    assert upstream.captured == [f"Bearer {real_token}"], (
+        "Upstream MUST receive the real token after the proxy swap. "
+        f"Captured: {upstream.captured!r}."
+    )
+    # The materialized cfg carries only the placeholder — never the real token.
+    assert f"host = {host_url}" in cfg_dump["stdout"]
+    assert SYNTHETIC_CREDENTIAL_PREFIX in cfg_dump["stdout"]
+    assert real_token not in cfg_dump["stdout"], (
+        f"real token leaked into the sandbox Databricks config: {cfg_dump['stdout']!r}"
+    )
 
 
 # Module guard so the helpers don't trigger lint warnings about

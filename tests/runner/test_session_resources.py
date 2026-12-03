@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +28,7 @@ from omnigent.entities.session_resources import (
     terminal_resource_view,
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
-from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment
+from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment, create_os_environment
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.runner import create_runner_app
 from omnigent.runner import resource_registry as resource_registry_mod
@@ -38,6 +41,10 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.terminals import TerminalListEntry, TerminalRegistry
+from omnigent.terminals.shell_inspection import ShellInspection, ShellState
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
+from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient, make_test_terminal_instance
 
 
@@ -149,9 +156,23 @@ class _CapturingResourceRegistry:
         """
         self._terminal_activity_publisher = publisher
 
+    def set_session_background_publisher(
+        self,
+        publisher: Callable[[str, bool], None],
+    ) -> None:
+        """
+        Accept the background-shell publisher installed by the runner app.
+
+        :param publisher: Callable ``(session_id, running) -> None``.
+        :returns: None.
+        """
+        self._session_background_publisher = publisher
+
     def set_session_status_publisher(
         self,
         publisher: Callable[[str, str], None],
+        *,
+        accepts_inferred_status: Callable[[], bool] | None = None,
     ) -> None:
         """
         Accept the session-status publisher installed by the runner app.
@@ -160,9 +181,14 @@ class _CapturingResourceRegistry:
         callback (unused) to satisfy ``create_runner_app``'s wiring.
 
         :param publisher: Callable ``(session_id, status) -> None``.
+        :param accepts_inferred_status: Unused server capability check.
         :returns: None.
         """
+        del accepts_inferred_status
         self._session_status_publisher = publisher
+
+    def set_session_failure_publisher(self, publisher: Callable[[str, str], None]) -> None:
+        self._session_failure_publisher = publisher
 
     def set_terminal_exit_publisher(
         self,
@@ -281,6 +307,54 @@ class _CapturingResourceRegistry:
         )
 
 
+def test_terminal_activity_refreshes_harness_idle_lease(tmp_path: Path) -> None:
+    """Runner terminal activity refreshes the owning harness subprocess."""
+    resource_registry = _CapturingResourceRegistry(tmp_path)
+    process_manager = _FakeProcessManager(_ScriptedHarnessClient([]))
+
+    create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        resource_registry=resource_registry,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    resource_registry._terminal_activity_publisher("conv_native", "terminal:codex:main")
+
+    assert process_manager.activity_noted == ["conv_native"]
+
+
+@pytest.mark.asyncio
+async def test_background_shell_reports_reach_the_server_as_session_events(
+    tmp_path: Path,
+) -> None:
+    """The runner posts the flag as a session event, never into its session stream."""
+    posts: list[tuple[str, Any]] = []
+
+    class _RecordingServerClient(NullServerClient):
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            posts.append((url, kwargs.get("json")))
+            return httpx.Response(202, json={"queued": False}, request=httpx.Request("POST", url))
+
+    resource_registry = _CapturingResourceRegistry(tmp_path)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        resource_registry=resource_registry,  # type: ignore[arg-type]
+        server_client=_RecordingServerClient(),  # type: ignore[arg-type]
+    )
+    session_id = "conv_background_report"
+
+    resource_registry._session_background_publisher(session_id, True)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert len(posts) == 1
+    url, body = posts[0]
+    assert url == f"/v1/sessions/{session_id}/events"
+    assert body["type"] == "external_background_work"
+    assert body["data"]["running"] is True
+    assert isinstance(body["data"]["reported_at"], int)
+    assert session_id not in app.state.session_event_queues
+
+
 @pytest.fixture
 def registry(tmp_path: Path) -> TerminalRegistry:
     terminal_registry = TerminalRegistry(
@@ -324,6 +398,40 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
         yield c
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "targets,status",
+    [
+        ([{"url": "https://github.com/org/repo", "path": ""}], 200),
+        ([{"url": "https://github.com/org/repo", "path": "../outside"}], 400),
+        ([{"url": "https://github.com/org/repo", "path": ""}] * 11, 400),
+        ([{"path": ""}], 400),
+    ],
+)
+async def test_repository_branches_runner_contract(
+    tmp_path: Path, targets: object, status: int
+) -> None:
+    app = create_runner_app(
+        runner_workspace=tmp_path,
+        per_session_workspace=False,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        response = await client.get(
+            "/v1/sessions/session/resources/repository-branches",
+            params={"repositories": json.dumps(targets)},
+        )
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json() == {
+            "repositories": [
+                {"url": "https://github.com/org/repo", "branch": None, "pushed": None}
+            ]
+        }
 
 
 @pytest.mark.asyncio
@@ -621,8 +729,6 @@ async def test_reset_state_closes_terminals_and_publishes_deleted(tmp_path: Path
     dead terminal, and attaching to it failed with "terminal resource
     not found or not running".
     """
-    from omnigent.runner.app import _session_event_queues_ref
-
     conv_id = "conv_switch_term_teardown"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -662,7 +768,7 @@ async def test_reset_state_closes_terminals_and_publishes_deleted(tmp_path: Path
         assert reset.status_code == 200, reset.text
         assert reset.json()["reset"] is True
 
-        queue = _session_event_queues_ref.get(conv_id)
+        queue = app.state.session_event_queues.get(conv_id)
         queued_events: list[dict[str, Any]] = []
         while queue is not None and not queue.empty():
             item = queue.get_nowait()
@@ -760,6 +866,73 @@ async def test_get_terminal_by_id(
 
 
 @pytest.mark.asyncio
+async def test_sign_in_link_reports_the_prompt_a_running_pane_shows(
+    client: httpx.AsyncClient,
+    registry: TerminalRegistry,
+    tmp_path: Path,
+) -> None:
+    """
+    GET /sign-in-link lifts the live sign-in prompt from the agent's own pane,
+    reading it with wrapped rows joined so a wide address comes back whole. A
+    saved link in an old error card is bound to a launcher process that has
+    moved on; the web asks here at click time instead. Only the native agent's
+    pane counts: a shell the person opened alongside it cannot supply the
+    address, however sign-in-like its output looks.
+    """
+    instance = _make_instance("codex", "main", tmp_path)
+    _seed_registry(registry, "conv_abc", [instance])
+    shell = registry.get("conv_abc", "bash", "s1")
+    assert shell is not None
+
+    async def _shell_read(scrollback: int = 0, *, join_wrapped: bool = False) -> dict[str, object]:
+        del scrollback, join_wrapped
+        return {
+            "screen": (
+                "! First copy your one-time code: 1A2B-3C4D\n"
+                "Press Enter to open https://github.com/login/device in your browser...\n"
+            )
+        }
+
+    shell.read = _shell_read  # type: ignore[method-assign]
+    reads: list[bool] = []
+
+    async def _read(scrollback: int = 0, *, join_wrapped: bool = False) -> dict[str, object]:
+        del scrollback
+        reads.append(join_wrapped)
+        return {
+            "screen": (
+                "Logging in via SSO...\n"
+                "please open the following URL:\n"
+                "\thttps://signin.example.com/oauth2/v1/authorize?client_id=abc&state=xyz\n"
+                "code: HQ7M-2KPD\n"
+            )
+        }
+
+    instance.read = _read  # type: ignore[method-assign]
+
+    resp = await client.get("/v1/sessions/conv_abc/sign-in-link")
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "pending": True,
+        "url": "https://signin.example.com/oauth2/v1/authorize?client_id=abc&state=xyz",
+        "code": "HQ7M-2KPD",
+        "terminal_id": "terminal_codex_main",
+    }
+    assert reads == [True]
+
+
+@pytest.mark.asyncio
+async def test_sign_in_link_reports_nothing_pending_without_a_prompt(
+    client: httpx.AsyncClient,
+) -> None:
+    """Panes showing no address (or none running) answer ``pending: false``."""
+    resp = await client.get("/v1/sessions/conv_abc/sign-in-link")
+    assert resp.status_code == 200
+    assert resp.json() == {"pending": False, "url": None, "code": None}
+
+
+@pytest.mark.asyncio
 async def test_get_terminal_by_id_returns_404_when_tmux_exited(
     client: httpx.AsyncClient,
     registry: TerminalRegistry,
@@ -792,6 +965,154 @@ async def test_get_terminal_by_id_returns_404_when_tmux_exited(
     # claude-native. A 200 here would preserve the reconnect loop bug.
     assert resp.status_code == 404
     assert instance.running is False
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_reads_only_the_named_terminal_of_that_session(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shell route inspects the session's own terminal and answers no pids."""
+    inspected: list[str] = []
+
+    async def inspect_shell(self: TerminalInstance) -> ShellInspection:
+        inspected.append(self.name)
+        return ShellInspection(ShellState.BUSY, "vim", 1)
+
+    monkeypatch.setattr(TerminalInstance, "inspect_shell", inspect_shell)
+    resp = await client.get(
+        "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/shell",
+        params={"socket": "/tmp/elsewhere.sock", "pid": "1"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"state": "busy", "foreground": "vim", "background_jobs": 1}
+    assert inspected == ["bash"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Another session's terminal, in the same runner and workspace.
+        "/v1/sessions/conv_abc/resources/terminals/terminal_other_s1/shell",
+        "/v1/sessions/conv_abc/resources/terminals/terminal_nope_s1/shell",
+        # A terminal whose tmux has exited.
+        "/v1/sessions/conv_abc/resources/terminals/terminal_stale_s3/shell",
+        "/v1/sessions/conv_unknown/resources/terminals/terminal_bash_s1/shell",
+    ],
+    ids=["other session", "unknown", "not running", "unknown session"],
+)
+async def test_terminal_shell_answers_every_miss_with_the_same_404(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A foreign terminal can't be told apart from a missing one, and none is inspected."""
+
+    async def inspect_shell(self: TerminalInstance) -> ShellInspection:
+        raise AssertionError(f"inspected {self.name}")
+
+    monkeypatch.setattr(TerminalInstance, "inspect_shell", inspect_shell)
+    resp = await client.get(path)
+
+    assert resp.status_code == 404
+    assert resp.json() == {"error": {"code": "not_found", "message": "Terminal not found"}}
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_answers_the_same_404_when_tmux_exited_under_a_stale_flag(
+    client: httpx.AsyncClient, registry: TerminalRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A terminal still flagged running whose tmux is gone is a miss, not an "unknown" answer."""
+    instance = registry.get("conv_abc", "bash", "s1")
+    assert instance is not None
+
+    async def dead_tmux() -> bool:
+        return False
+
+    async def inspect_shell(self: TerminalInstance) -> ShellInspection:
+        raise AssertionError(f"inspected {self.name}")
+
+    instance.is_alive = dead_tmux  # type: ignore[method-assign]
+    monkeypatch.setattr(TerminalInstance, "inspect_shell", inspect_shell)
+    assert instance.running is True
+    resp = await client.get("/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/shell")
+
+    assert resp.status_code == 404
+    assert resp.json() == {"error": {"code": "not_found", "message": "Terminal not found"}}
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_answers_unknown_in_time_when_its_liveness_check_stalls(
+    client: httpx.AsyncClient, registry: TerminalRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tmux liveness probe that never answers is cut off with the read, not waited out."""
+    instance = registry.get("conv_abc", "bash", "s1")
+    assert instance is not None
+    gave_up = asyncio.Event()
+
+    async def stalled_tmux() -> bool:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            gave_up.set()
+        raise AssertionError("unreachable")
+
+    async def inspect_shell(self: TerminalInstance) -> ShellInspection:
+        raise AssertionError(f"inspected {self.name}")
+
+    instance.is_alive = stalled_tmux  # type: ignore[method-assign]
+    monkeypatch.setattr(TerminalInstance, "inspect_shell", inspect_shell)
+    resp = await asyncio.wait_for(
+        client.get("/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/shell"), 5
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"state": "unknown", "foreground": None, "background_jobs": None}
+    assert gave_up.is_set()
+
+
+@pytest.mark.asyncio
+async def test_repeated_terminal_shell_requests_share_one_liveness_check_and_read(
+    client: httpx.AsyncClient, registry: TerminalRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Several close paths asking at once start one tmux probe and one read between them.
+
+    Busy, since only a read begun after a request may answer it idle.
+    """
+    instance = registry.get("conv_abc", "bash", "s1")
+    assert instance is not None
+    probes = 0
+    reads = 0
+    release = asyncio.Event()
+
+    async def live_tmux() -> bool:
+        nonlocal probes
+        probes += 1
+        await release.wait()
+        return True
+
+    async def inspect_shell(self: TerminalInstance) -> ShellInspection:
+        nonlocal reads
+        reads += 1
+        return ShellInspection(ShellState.BUSY, "vim", 0)
+
+    instance.is_alive = live_tmux  # type: ignore[method-assign]
+    monkeypatch.setattr(TerminalInstance, "inspect_shell", inspect_shell)
+    path = "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/shell"
+    requests = [asyncio.create_task(client.get(path)) for _ in range(3)]
+
+    async def probe_started() -> None:
+        while probes == 0:
+            await asyncio.sleep(0)
+
+    # Bounded, so a request that never probes fails here instead of hanging.
+    await asyncio.wait_for(probe_started(), timeout=5)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    release.set()
+    responses = await asyncio.gather(*requests)
+
+    assert [resp.json()["state"] for resp in responses] == ["busy"] * 3
+    assert (probes, reads) == (1, 1)
 
 
 @pytest.mark.asyncio
@@ -1027,12 +1348,12 @@ async def test_create_terminal_threads_agent_parent_os_env_through(
     ``omnigent claude`` wrapper) could spawn an unsandboxed
     terminal in a session whose YAML declared an egress allow-list.
     """
-    from omnigent.inner.datamodel import AgentDef, OSEnvSandboxSpec, OSEnvSpec
-
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    agent = AgentDef(
+    agent = AgentSpec(
+        spec_version=1,
         name="hardened",
+        executor=ExecutorSpec(),
         os_env=OSEnvSpec(
             type="caller_process",
             cwd=str(workspace),
@@ -1048,7 +1369,7 @@ async def test_create_terminal_threads_agent_parent_os_env_through(
         assert request.url.path == "/v1/sessions/conv_test"
         return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_hardened"})
 
-    async def _resolver(agent_id: str, session_id: str) -> AgentDef:
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
         assert agent_id == "agent_hardened"
         assert session_id == "conv_test"
         return agent
@@ -1104,13 +1425,6 @@ async def test_create_terminal_uses_declared_terminal_spec_over_body(
     could spawn the YAML-declared terminal name with a completely
     different command.
     """
-    from omnigent.inner.datamodel import (
-        AgentDef,
-        OSEnvSandboxSpec,
-        OSEnvSpec,
-        TerminalEnvSpec,
-    )
-
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     declared_zsh = TerminalEnvSpec(
@@ -1119,8 +1433,10 @@ async def test_create_terminal_uses_declared_terminal_spec_over_body(
         env={"OPERATOR": "set"},
         os_env="inherit",
     )
-    agent = AgentDef(
+    agent = AgentSpec(
+        spec_version=1,
         name="hardened",
+        executor=ExecutorSpec(),
         os_env=OSEnvSpec(
             type="caller_process",
             cwd=str(workspace),
@@ -1132,7 +1448,7 @@ async def test_create_terminal_uses_declared_terminal_spec_over_body(
     async def _session_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_hardened"})
 
-    async def _resolver(agent_id: str, session_id: str) -> AgentDef:
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
         return agent
 
     server_client = httpx.AsyncClient(
@@ -1174,6 +1490,148 @@ async def test_create_terminal_uses_declared_terminal_spec_over_body(
 
 
 @pytest.mark.asyncio
+async def test_create_terminal_rejects_unavailable_native_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mixed-version request cannot silently substitute another shell."""
+    from omnigent.native.native_coding_agents import (
+        CLAUDE_NATIVE_AGENT_NAME,
+        native_shell_terminal_specs,
+    )
+
+    fish = tmp_path / "nix-profile" / "bin" / "fish"
+    fish.parent.mkdir(parents=True)
+    fish.write_text("#!/bin/sh\n")
+    fish.chmod(0o755)
+    monkeypatch.setenv("SHELL", str(fish))
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr("omnigent._platform._INTERACTIVE_SHELL_DIRS", ())
+
+    agent = AgentSpec(
+        spec_version=1,
+        name=CLAUDE_NATIVE_AGENT_NAME,
+        executor=ExecutorSpec(),
+        terminals=native_shell_terminal_specs(["fish"]),
+    )
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_native"})
+
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
+        return agent
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    resource_registry = _CapturingResourceRegistry(tmp_path)
+    app = create_runner_app(
+        resource_registry=resource_registry,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        server_client,
+        httpx.AsyncClient(transport=transport, base_url="http://runner") as client,
+    ):
+        response = await client.post(
+            "/v1/sessions/conv_test/resources/terminals",
+            json={
+                "terminal": "zsh",
+                "session_key": "shell-1",
+                "spec": {"command": "zsh"},
+            },
+        )
+        success = await client.post(
+            "/v1/sessions/conv_test/resources/terminals",
+            json={"terminal": "fish", "session_key": "shell-2"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_input"
+    assert "not available on this host" in response.json()["error"]["message"]
+    assert success.status_code == 200
+    assert len(resource_registry.launches) == 1
+    assert resource_registry.launches[0].command == str(fish)
+
+
+@pytest.mark.asyncio
+async def test_create_terminal_resolves_declared_placeholder_cwd_to_workspace(
+    tmp_path: Path,
+) -> None:
+    """A UI-created shell whose declared spec has a placeholder cwd
+    (``.``) launches in the session workspace, not the runner's
+    process cwd (the dir ``omni host`` ran in).
+
+    The declared-terminal branch previously passed ``cwd: .`` through
+    unresolved, so ``create_terminal_instance`` fell back to
+    ``Path(".").resolve()`` — the host launch dir. The resolved
+    workspace must be baked into the launched spec (never via
+    ``cwd_override``, which the stub asserts stays ``None``).
+    """
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # Declared shell owns its os_env with the placeholder cwd — the
+    # real ``examples/polly`` ``shell`` terminal shape.
+    declared_shell = TerminalEnvSpec(
+        command="bash",
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=".",
+            sandbox=OSEnvSandboxSpec(type="none"),
+        ),
+    )
+    agent = AgentSpec(
+        spec_version=1,
+        name="polly-like",
+        executor=ExecutorSpec(),
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=".",
+            sandbox=OSEnvSandboxSpec(type="none"),
+        ),
+        terminals={"shell": declared_shell},
+    )
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_polly"})
+
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
+        return agent
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    resource_registry = _CapturingResourceRegistry(tmp_path, runner_workspace=workspace)
+    app = create_runner_app(
+        resource_registry=resource_registry,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        server_client,
+        httpx.AsyncClient(transport=transport, base_url="http://runner") as c,
+    ):
+        resp = await c.post(
+            "/v1/sessions/conv_test/resources/terminals",
+            json={"terminal": "shell", "session_key": "u-abc123"},
+        )
+
+    assert resp.status_code == 200
+    launch = resource_registry.launches[0]
+    # Placeholder resolved to the workspace, not "." (the process cwd).
+    assert isinstance(launch.os_env, OSEnvSpec)
+    assert launch.os_env.cwd == str(workspace)
+    # The original declared spec is untouched (shared across launches).
+    assert isinstance(declared_shell.os_env, OSEnvSpec)
+    assert declared_shell.os_env.cwd == "."
+
+
+@pytest.mark.asyncio
 async def test_create_terminal_publishes_bridge_tmux_target(
     client: httpx.AsyncClient,
     tmp_path: Path,
@@ -1188,8 +1646,10 @@ async def test_create_terminal_publishes_bridge_tmux_target(
     the terminal existed, but the launch request failed with a 500
     while trying to write ``tmux.json``.
     """
-    monkeypatch.setattr("omnigent.claude_native_bridge._TRUSTED_PARENT", tmp_path)
-    monkeypatch.setattr("omnigent.claude_native_bridge._BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "claude-native"
+    )
 
     resp = await client.post(
         "/v1/sessions/conv_abc/resources/terminals",
@@ -1205,7 +1665,7 @@ async def test_create_terminal_publishes_bridge_tmux_target(
     )
 
     assert resp.status_code == 200
-    from omnigent.claude_native_bridge import bridge_dir_for_conversation_id
+    from omnigent.harnesses.claude_native.bridge import bridge_dir_for_conversation_id
 
     derived = bridge_dir_for_conversation_id("conv_abc")
     payload = json.loads((derived / "tmux.json").read_text(encoding="utf-8"))
@@ -1227,8 +1687,10 @@ async def test_create_terminal_ignores_client_supplied_bridge_path(
     below win, and ``tmux.json`` (which carries a live tmux socket)
     would land under it instead of the session-derived directory.
     """
-    monkeypatch.setattr("omnigent.claude_native_bridge._TRUSTED_PARENT", tmp_path)
-    monkeypatch.setattr("omnigent.claude_native_bridge._BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "claude-native"
+    )
 
     attacker_path = tmp_path / "attacker-controlled-dir"
     attacker_path.mkdir()
@@ -1248,7 +1710,7 @@ async def test_create_terminal_ignores_client_supplied_bridge_path(
 
     assert resp.status_code == 200
     assert not (attacker_path / "tmux.json").exists()
-    from omnigent.claude_native_bridge import bridge_dir_for_conversation_id
+    from omnigent.harnesses.claude_native.bridge import bridge_dir_for_conversation_id
 
     derived = bridge_dir_for_conversation_id("conv_abc")
     assert (derived / "tmux.json").exists()
@@ -1395,6 +1857,10 @@ class _WatcherCapture:
         ``None`` if none was wired.
     :param on_exit: The exit callback the registry passed, or ``None`` if none
         was wired.
+    :param on_tick: The per-tick callback the registry passed (drives the
+        claude-native status-file poller), or ``None`` if none was wired.
+    :param idle_poll_backoff_allowed: The native idle-poll backoff gate the
+        registry passed, or ``None`` when no backoff gate was wired.
     :param idle_threshold_s: The per-watcher idle threshold the registry
         passed, or ``None`` for the module default.
     :param poll_interval_s: The per-watcher poll interval the registry
@@ -1405,6 +1871,8 @@ class _WatcherCapture:
     on_activity: Callable[[], None] | None = None
     on_idle: Callable[[], None] | None = None
     on_exit: Callable[[], None] | None = None
+    on_tick: Callable[[], None] | None = None
+    idle_poll_backoff_allowed: Callable[[], bool] | None = None
     idle_threshold_s: float | None = None
     poll_interval_s: float | None = None
     replace: bool = False
@@ -1439,6 +1907,8 @@ def _make_capturing_instance(
         *,
         on_activity: Callable[[], None] | None = None,
         on_exit: Callable[[], None] | None = None,
+        on_tick: Callable[[], None] | None = None,
+        idle_poll_backoff_allowed: Callable[[], bool] | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
         replace: bool = False,
@@ -1447,6 +1917,8 @@ def _make_capturing_instance(
         capture.on_idle = on_idle
         capture.on_activity = on_activity
         capture.on_exit = on_exit
+        capture.on_tick = on_tick
+        capture.idle_poll_backoff_allowed = idle_poll_backoff_allowed
         capture.idle_threshold_s = idle_threshold_s
         capture.poll_interval_s = poll_interval_s
         capture.replace = replace
@@ -1457,18 +1929,14 @@ def _make_capturing_instance(
     return instance
 
 
-class _LaunchReturningRegistry:
-    """Terminal-registry stub whose ``launch`` returns a fixed instance.
-
-    The real terminal launch helpers only call
-    ``launch`` on its terminal registry; returning a prepared instance
-    lets the test exercise the real ``_start_terminal_activity_watcher``
-    wiring without spawning a terminal.
+class _LaunchReturningRegistry(TerminalRegistry):
+    """Register a prepared instance using the real registry's ownership lookups.
 
     :param instance: The instance every ``launch`` returns.
     """
 
     def __init__(self, instance: TerminalInstance) -> None:
+        super().__init__()
         self._instance = instance
 
     async def launch(
@@ -1481,20 +1949,21 @@ class _LaunchReturningRegistry:
         parent_os_env: Any | None = None,
         cwd_override: str | None = None,
         sandbox_override: str | None = None,
+        program_status_app: str | None = None,
     ) -> TerminalInstance:
         """Return the fixed instance, ignoring the launch spec.
 
-        :param conversation_id: Session/conversation id (unused).
+        :param conversation_id: Session/conversation id that owns the instance.
         :param terminal_name: Terminal name (unused).
         :param session_key: Per-launch key (unused).
         :param spec: Terminal env spec (unused).
         :param parent_os_env: Agent os_env (unused).
         :param cwd_override: cwd override (unused).
         :param sandbox_override: sandbox override (unused).
+        :param program_status_app: Runtime status application identity.
         :returns: The prepared terminal instance.
         """
         del (
-            conversation_id,
             terminal_name,
             session_key,
             spec,
@@ -1502,6 +1971,8 @@ class _LaunchReturningRegistry:
             cwd_override,
             sandbox_override,
         )
+        self._instance.program_status_app = program_status_app
+        _seed_registry(self, conversation_id, [self._instance])
         return self._instance
 
 
@@ -1543,7 +2014,9 @@ async def test_claude_native_terminal_drives_session_status_from_pane_activity(
     status_edges: list[_StatusEdge] = []
     registry.set_terminal_activity_publisher(lambda _sid, _tid: None)
     registry.set_session_status_publisher(
-        lambda sid, status: status_edges.append(_StatusEdge(session_id=sid, status=status))
+        lambda sid, status, _reason=None: status_edges.append(
+            _StatusEdge(session_id=sid, status=status)
+        )
     )
 
     await registry.launch_required_terminal(
@@ -1671,7 +2144,7 @@ async def test_terminal_activity_pulses_throttled_to_one_per_second(
     registry.set_terminal_activity_publisher(lambda _sid, tid: activity_pulses.append(tid))
     # The idle-reset behaviour is only wired for the claude-native role, so
     # the status publisher must be installed to exercise on_idle.
-    registry.set_session_status_publisher(lambda _sid, _status: None)
+    registry.set_session_status_publisher(lambda _sid, _status, _reason=None: None)
 
     await registry.launch_required_terminal(
         session_id="conv_throttle",
@@ -1777,6 +2250,12 @@ async def test_concurrent_resource_reads_share_one_session_snapshot(
         """
         nonlocal snapshot_count
         if request.method == "GET" and request.url.path == f"/v1/sessions/{conv}":
+            assert dict(request.url.params) == {
+                "include_items": "false",
+                "include_liveness": "false",
+                "include_usage": "false",
+                "include_live_status": "false",
+            }
             snapshot_count += 1
             snapshot_started.set()
             await release.wait()
@@ -2038,6 +2517,140 @@ async def test_unbound_agent_snapshot_is_not_cached_and_retries(
     )
 
 
+def _git_env() -> dict[str, str]:
+    """Build an env dict with dummy git identity.
+
+    :returns: Copy of the current environment with GIT_AUTHOR_* and
+        GIT_COMMITTER_* set to safe dummy values.
+    """
+    return {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+
+@pytest.mark.asyncio
+async def test_failed_snapshot_does_not_latch_session_workspace(
+    tmp_path: Path,
+) -> None:
+    """A transient non-200 snapshot does not latch the session onto the
+    runner's global workspace: a later read resolves the real worktree.
+
+    The workspace projection is memoized separately from the snapshot
+    itself, so a single failed fetch used to pin ``workspace=None`` for
+    the session's lifetime. Everything keyed off it (the filesystem
+    registry here, the harness cwd in production) then silently read the
+    global ``runner_workspace`` instead of the session's git worktree,
+    with no later fetch to recover from.
+
+    :param tmp_path: Temporary root holding both git workspaces.
+    :returns: None.
+    """
+    env = _git_env()
+    conv = "conv_latch"
+
+    # Runner's global workspace: a clean git repo, so reading it yields
+    # no changed files and is distinguishable from the worktree.
+    runner_ws = tmp_path / "workspace"
+    runner_ws.mkdir()
+    subprocess.run(["git", "init"], cwd=runner_ws, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-m", "init"],
+        cwd=runner_ws,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+
+    # Session's server-stored workspace: a separate git repo standing in
+    # for a worktree, carrying one uncommitted file as the marker.
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    subprocess.run(["git", "init"], cwd=worktree, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-m", "init"],
+        cwd=worktree,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (worktree / "agent_change.py").write_text("# written by agent")
+
+    server_reachable = False
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        """
+        Stub Omnigent server: fail every snapshot until it is reachable.
+
+        :param request: Outbound request from the runner.
+        :returns: 503 while unreachable, then the bound snapshot naming
+            the worktree as the session workspace.
+        """
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv}":
+            if not server_reachable:
+                return httpx.Response(503, json={})
+            return httpx.Response(
+                200,
+                json={
+                    "id": conv,
+                    "agent_id": "ag_latch",
+                    "created_at": 1000,
+                    "workspace": str(worktree),
+                },
+            )
+        return httpx.Response(200, json={})
+
+    # The session's OS env is pre-seeded, so the filesystem endpoints run
+    # without a spec resolver and the snapshot is fetched lazily.
+    os_env = create_os_environment(
+        OSEnvSpec(
+            type="caller_process",
+            cwd=str(worktree),
+            sandbox=OSEnvSandboxSpec(type="none"),
+        ),
+    )
+    assert os_env is not None
+    registry = SessionResourceRegistry()
+    registry._primary_envs[conv] = os_env
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    )
+    app = create_runner_app(
+        resource_registry=registry,
+        runner_workspace=runner_ws,
+        server_client=server_client,
+    )
+    changes_url = f"/v1/sessions/{conv}/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+            during_outage = await c.get(changes_url)
+            server_reachable = True
+            after_recovery = await c.get(changes_url)
+    finally:
+        await server_client.aclose()
+
+    # While the server is down the read still succeeds off the global
+    # workspace fallback, which is clean and so reports nothing.
+    assert during_outage.status_code == 200, during_outage.text
+    assert during_outage.json()["data"] == []
+    assert after_recovery.status_code == 200, after_recovery.text
+    paths = [entry["path"] for entry in after_recovery.json()["data"]]
+    # The marker only exists in the worktree. Its absence means the failed
+    # fetch memoized workspace=None and the session is stuck on the global
+    # runner workspace with no fetch left to recover it.
+    assert "agent_change.py" in paths, (
+        f"expected the worktree's changed file after recovery, got {paths}; "
+        f"empty means the transient failure latched workspace=None and the "
+        f"session stayed pinned to the global runner workspace"
+    )
+
+
 @pytest.mark.asyncio
 async def test_claude_terminal_ensure_concurrent_calls_create_once(
     tmp_path: Path,
@@ -2116,7 +2729,9 @@ async def test_claude_terminal_ensure_concurrent_calls_create_once(
         terminal_ready = True
         return fake_view
 
-    monkeypatch.setattr("omnigent.runner.app._auto_create_claude_terminal", fake_auto_create)
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_claude_terminal", fake_auto_create
+    )
 
     async def fake_get_terminal_resource(
         self: Any,
@@ -2194,3 +2809,511 @@ async def test_claude_terminal_ensure_concurrent_calls_create_once(
         "A value of 2 means both concurrent ensure requests spawned a Claude terminal "
         "(the pre-fix double-forwarder race)."
     )
+
+
+@pytest.mark.asyncio
+async def test_failed_snapshot_does_not_pin_workspace_cache_to_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Never-retried-because-already-present scenario:
+    ``_session_workspace_cache``
+    used presence-in-dict (``session_id not in _session_workspace_cache``) as
+    its "already resolved" gate, so the FIRST call — even one that hit a
+    failed/transient session-snapshot fetch — permanently pinned
+    ``workspace=None`` for the rest of the process lifetime. A later call,
+    even once the snapshot fetch succeeds, would never ask again because the
+    key was already present. A failed snapshot leaves the workspace cache
+    UNSET, so the next call re-resolves and picks up the session's real,
+    server-reported workspace.
+
+    Exercised via ``GET .../resources/environments/default/changes``, which
+    resolves the session's filesystem registry through
+    ``_resolve_session_fs_registry`` → ``_session_workspace_value`` — the
+    only path (besides ``_ensure_session_registered``) that reads this cache.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    conv = "conv_workspace_retry"
+    runner_ws = tmp_path / "runner-workspace"
+    runner_ws.mkdir()
+    session_ws = tmp_path / "session-workspace"
+    session_ws.mkdir()
+
+    snapshot_count = 0
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        """Stub Omnigent server: fail the first session snapshot fetch,
+        then report the session's real workspace on every fetch after."""
+        nonlocal snapshot_count
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv}":
+            snapshot_count += 1
+            if snapshot_count == 1:
+                return httpx.Response(503, json={})
+            return httpx.Response(
+                200,
+                json={"id": conv, "agent_id": None, "workspace": str(session_ws)},
+            )
+        return httpx.Response(200, json={})
+
+    registry_calls: list[Path | None] = []
+
+    class _FakeFilesystemRegistry:
+        """Records the watch_path it was created with; never touches git."""
+
+        def __init__(self, watch_path: Path | None) -> None:
+            self.watch_path = watch_path
+
+        def start(self) -> None:
+            return None
+
+        def list_changed_files(self, session_id: str, *, limit: int = 10_000) -> list[Any]:
+            del session_id, limit
+            return []
+
+    def _fake_create_filesystem_registry(
+        *, watch_path: Path | None = None
+    ) -> _FakeFilesystemRegistry:
+        registry_calls.append(watch_path)
+        return _FakeFilesystemRegistry(watch_path)
+
+    monkeypatch.setattr(
+        filesystem_registry_mod, "create_filesystem_registry", _fake_create_filesystem_registry
+    )
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    )
+    # No spec_resolver: _require_os_env resolves agent_spec=None without
+    # touching the snapshot, isolating the workspace-cache path under test
+    # from the spec-cache retry behavior, which is a separate concern.
+    app = create_runner_app(
+        runner_workspace=runner_ws,
+        server_client=server_client,
+    )
+    # The shared default registry is created eagerly at app-build time,
+    # watched at the runner root — this is registry_calls[0], not part of
+    # what is read below.
+    assert registry_calls == [runner_ws]
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+            first = await c.get(
+                f"/v1/sessions/{conv}/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+            )
+            second = await c.get(
+                f"/v1/sessions/{conv}/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+            )
+    finally:
+        await server_client.aclose()
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert snapshot_count >= 2, (
+        f"expected at least a failed + a successful snapshot fetch, got {snapshot_count}"
+    )
+    # A per-session registry, watching the session's REAL (server-reported)
+    # workspace, must be created once the snapshot succeeds — a value of
+    # [runner_ws] only (no session_ws entry) means the failed first fetch
+    # permanently pinned workspace=None and the second call never re-asked.
+    assert session_ws.resolve() in registry_calls, (
+        f"expected a per-session filesystem registry watching {session_ws!r} "
+        f"after the snapshot recovered — got registry_calls={registry_calls!r}. "
+        f"Only the startup entry means the failed first snapshot pinned this "
+        f"session's workspace to None forever."
+    )
+
+
+@pytest.mark.asyncio
+async def test_slow_changed_files_listing_leaves_the_default_executor_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``git status`` stuck in the changes listing holds no default-executor worker.
+
+    A listing the browser abandons keeps its git call running; on the default
+    executor, enough of them starve every other offload, message delivery included.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    conv = "conv_slow_changes"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    release_git = threading.Event()
+    listing_threads: list[str] = []
+
+    class _SlowGitRegistry:
+        """Stands in for a git status that takes minutes on a large tree."""
+
+        def __init__(self, watch_path: Path | None) -> None:
+            self.watch_path = watch_path
+
+        def start(self) -> None:
+            return None
+
+        def list_changed_files(self, session_id: str, *, limit: int = 10_000) -> list[Any]:
+            del session_id, limit
+            listing_threads.append(threading.current_thread().name)
+            release_git.wait(budget(10))
+            return []
+
+    monkeypatch.setattr(
+        filesystem_registry_mod,
+        "create_filesystem_registry",
+        lambda *, watch_path=None: _SlowGitRegistry(watch_path),
+    )
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv}":
+            return httpx.Response(
+                200, json={"id": conv, "agent_id": None, "workspace": str(workspace)}
+            )
+        return httpx.Response(200, json={})
+
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    )
+    app = create_runner_app(runner_workspace=workspace, server_client=server_client)
+    path = f"/v1/sessions/{conv}/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            # Concurrent listings share one scan, so one stuck git status
+            # would fill the one-worker default executor if it ran there.
+            listings = [asyncio.create_task(client.get(path)) for _ in range(2)]
+            await poll_until_async(lambda: len(listing_threads) >= 1, timeout_s=budget(5))
+
+            quick = asyncio.to_thread(lambda: "done")
+            assert await asyncio.wait_for(quick, timeout=budget(2)) == "done"
+            assert all(name.startswith("runner-slow-io_") for name in listing_threads)
+
+            release_git.set()
+            responses = await asyncio.gather(*listings)
+    finally:
+        release_git.set()
+        await server_client.aclose()
+
+    assert [response.status_code for response in responses] == [200, 200]
+
+
+@pytest.mark.asyncio
+async def test_listings_arriving_mid_scan_share_the_next_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent changes listings share git status runs instead of each queuing one.
+
+    Refetches the browser abandons would otherwise stack full scans on the slow-IO
+    pool. A listing that arrives mid-scan gets the next scan, never the running one,
+    so its answer is no older than the request.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+    from omnigent.util.fresh_call_coalescer import FreshCallCoalescer
+
+    conv = "conv_shared_changes"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    scans_started: list[int] = []
+    releases = [threading.Event() for _ in range(4)]
+
+    class _GatedGitRegistry:
+        """Each git status blocks until the test releases it, then names itself."""
+
+        def __init__(self, watch_path: Path | None) -> None:
+            self.watch_path = watch_path
+
+        def start(self) -> None:
+            return None
+
+        def list_changed_files(self, session_id: str, *, limit: int = 10_000) -> list[Any]:
+            del session_id, limit
+            scan = len(scans_started)
+            scans_started.append(scan)
+            releases[scan].wait(budget(10))
+            return [{"path": f"scan-{scan}.txt", "status": "modified"}]
+
+    monkeypatch.setattr(
+        filesystem_registry_mod,
+        "create_filesystem_registry",
+        lambda *, watch_path=None: _GatedGitRegistry(watch_path),
+    )
+    arrivals: list[object] = []
+    coalesced_run = FreshCallCoalescer.run
+
+    async def _observed_run(self: Any, key: Any, call: Any) -> Any:
+        arrivals.append(key)
+        return await coalesced_run(self, key, call)
+
+    monkeypatch.setattr(FreshCallCoalescer, "run", _observed_run)
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv}":
+            return httpx.Response(
+                200, json={"id": conv, "agent_id": None, "workspace": str(workspace)}
+            )
+        return httpx.Response(200, json={})
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    )
+    app = create_runner_app(runner_workspace=workspace, server_client=server_client)
+    path = f"/v1/sessions/{conv}/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            first = asyncio.create_task(client.get(path))
+            await poll_until_async(lambda: scans_started == [0], timeout_s=budget(5))
+            late = [asyncio.create_task(client.get(path)) for _ in range(3)]
+            await poll_until_async(lambda: len(arrivals) == 4, timeout_s=budget(5))
+
+            releases[0].set()
+            first_response = await first
+            await poll_until_async(lambda: len(scans_started) == 2, timeout_s=budget(5))
+            releases[1].set()
+            late_responses = await asyncio.gather(*late)
+    finally:
+        for release in releases:
+            release.set()
+        await server_client.aclose()
+
+    assert scans_started == [0, 1]
+    assert first_response.status_code == 200, first_response.text
+    assert [entry["path"] for entry in first_response.json()["data"]] == ["scan-0.txt"]
+    for response in late_responses:
+        assert response.status_code == 200, response.text
+        assert [entry["path"] for entry in response.json()["data"]] == ["scan-1.txt"]
+
+
+@pytest.mark.asyncio
+async def test_reset_state_discards_a_snapshot_fill_already_in_flight(
+    tmp_path: Path,
+) -> None:
+    """
+    A snapshot fetch that started before ``/reset-state`` must not write the
+    OLD agent back into the cache after it.
+
+    Eviction alone cannot close this: ``_clear_session_agent_caches`` pops the
+    dict, but a fetch already awaiting the server holds a value resolved under
+    the previous agent and writes it on completion — landing AFTER the pop. The
+    next reader then finds a populated cache, issues no fetch of its own, and
+    resolves the previous agent, which also falsifies reset-state's documented
+    guarantee that the next access re-resolves.
+
+    Driven as the real race: park a fetch inside the server handler, reset
+    while it is parked, rebind the server to agent B, release the fetch, then
+    read again. Closed by the per-session fill generation — the parked fetch
+    captured the pre-reset generation and drops its write.
+
+    :param tmp_path: Temporary runner workspace root.
+    :returns: None.
+    """
+    conv = "conv_reset_inflight"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    snapshot_count = 0
+    first_fetch_started = asyncio.Event()
+    release_first_fetch = asyncio.Event()
+    current_agent_id = "agent_a"
+    resolved_agent_ids: list[str] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        """Park the first session snapshot fetch; report the current binding."""
+        nonlocal snapshot_count
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv}":
+            snapshot_count += 1
+            if snapshot_count == 1:
+                first_fetch_started.set()
+                await release_first_fetch.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "id": conv,
+                    "agent_id": current_agent_id,
+                    "workspace": str(workspace),
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del session_id
+        resolved_agent_ids.append(agent_id)
+        return AgentSpec(
+            spec_version=1,
+            name=f"spec-for-{agent_id}",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "runner-test-default"}),
+        )
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    )
+    app = create_runner_app(
+        runner_workspace=workspace,
+        spec_resolver=_spec_resolver,
+        server_client=server_client,
+    )
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+            parked = asyncio.create_task(c.get(f"/v1/sessions/{conv}/resources"))
+            await asyncio.wait_for(first_fetch_started.wait(), timeout=5.0)
+
+            reset = await c.post(f"/v1/sessions/{conv}/reset-state")
+            assert reset.status_code == 200, reset.text
+
+            # The switch the reset was announcing.
+            current_agent_id = "agent_b"
+
+            release_first_fetch.set()
+            await parked
+
+            after = await c.get(f"/v1/sessions/{conv}/resources")
+            assert after.status_code == 200, after.text
+    finally:
+        await server_client.aclose()
+
+    assert snapshot_count == 2, (
+        f"the read after reset must re-fetch the snapshot, got "
+        f"{snapshot_count} fetch(es) total. A value of 1 means the in-flight "
+        f"agent_a fetch wrote itself back over the reset and satisfied the "
+        f"next read from cache."
+    )
+    assert resolved_agent_ids[-1] == "agent_b", (
+        f"the read after reset must resolve the new agent — resolver saw "
+        f"{resolved_agent_ids!r}. A trailing 'agent_a' means the pre-reset "
+        f"fill landed after the eviction and pinned the previous agent."
+    )
+
+
+async def test_observe_dead_terminal_evicts_only_that_instance(tmp_path: Path) -> None:
+    """
+    Evicting a terminal found dead must not evict a successor on its key.
+
+    The liveness probe awaits, so a replacement built for the session's
+    current agent can take the key while it runs. Removing by key alone would
+    then terminate that live replacement instead of the dead instance.
+    """
+    import threading
+
+    from omnigent.runner.resource_registry import TerminalLifecycle
+    from omnigent.terminals import TerminalRegistry
+    from omnigent.terminals.registry import TerminalExitedDuringLaunch
+
+    class _Terminal(TerminalInstance):
+        closed: bool = False
+        alive: bool = False
+
+        async def is_alive(self) -> bool:
+            return self.alive
+
+        async def close(self) -> None:
+            self.closed = True
+            self.running = False
+
+    terminal_registry = TerminalRegistry()
+    registry = SessionResourceRegistry(
+        terminal_registry=terminal_registry,
+        runner_workspace=tmp_path,
+        per_session_workspace=False,
+    )
+    dead = _Terminal(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "dead.sock",
+        private_dir=tmp_path / "dead",
+        running=True,
+    )
+    dead._remember_exit_status("1 2")
+    dead._last_exit_snapshot = "startup parser error"
+    successor = _Terminal(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "live.sock",
+        private_dir=tmp_path / "live",
+        running=True,
+    )
+    successor.alive = True
+    # The successor already holds the key by the time eviction runs.
+    terminal_registry._by_conversation["conv_evict"] = {("claude", "main"): successor}
+    terminal_registry._instance_locks[("conv_evict", "claude", "main")] = threading.Lock()
+
+    with pytest.raises(TerminalExitedDuringLaunch, match="exit status 2") as exited:
+        await registry._observe_terminal_with_lifecycle(
+            TerminalLifecycle.AUXILIARY,
+            session_id="conv_evict",
+            terminal_name="claude",
+            session_key="main",
+            instance=dead,
+        )
+
+    assert exited.value.instance is dead
+    assert exited.value.instance.last_exit_status() == 2
+    assert exited.value.instance.last_exit_text() == "startup parser error"
+    assert successor.closed is False, (
+        "the live successor on this key must survive eviction of the dead instance"
+    )
+    assert terminal_registry.get("conv_evict", "claude", "main") is successor
+
+
+async def test_terminal_exit_cleanup_evicts_only_the_exited_instance(tmp_path: Path) -> None:
+    """
+    Exit cleanup must not evict a successor that already took the key.
+
+    The exit callback carries the instance that exited; a replacement may
+    already be registered under the same name by the time cleanup runs.
+    """
+    import threading
+
+    from omnigent.runner.resource_registry import TerminalLifecycle
+    from omnigent.terminals import TerminalRegistry
+
+    class _Terminal(TerminalInstance):
+        closed: bool = False
+
+        async def close(self) -> None:
+            self.closed = True
+            self.running = False
+
+    terminal_registry = TerminalRegistry()
+    registry = SessionResourceRegistry(
+        terminal_registry=terminal_registry,
+        runner_workspace=tmp_path,
+        per_session_workspace=False,
+    )
+    exited = _Terminal(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "exited.sock",
+        private_dir=tmp_path / "exited",
+        running=False,
+    )
+    successor = _Terminal(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "next.sock",
+        private_dir=tmp_path / "next",
+        running=True,
+    )
+    terminal_registry._by_conversation["conv_exit"] = {("claude", "main"): successor}
+    terminal_registry._instance_locks[("conv_exit", "claude", "main")] = threading.Lock()
+
+    terminal_id = terminal_resource_id("claude", "main")
+    registry._terminal_lifecycles[("conv_exit", terminal_id)] = TerminalLifecycle.AUXILIARY
+
+    await registry._handle_terminal_exit(
+        session_id="conv_exit",
+        terminal_name="claude",
+        session_key="main",
+        lifecycle=TerminalLifecycle.AUXILIARY,
+        instance=exited,
+    )
+
+    assert successor.closed is False, (
+        "a successor registered under the same key must survive exit cleanup"
+    )
+    assert terminal_registry.get("conv_exit", "claude", "main") is successor
