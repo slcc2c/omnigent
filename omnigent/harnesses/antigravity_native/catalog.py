@@ -30,7 +30,7 @@ def antigravity_catalog_fingerprint() -> str:
         command: str | None = agy_binary_path()
     except RuntimeError:
         command = None
-    return fingerprint_of(CATALOG_HARNESS, "available-models-v1", binary_identity(command))
+    return fingerprint_of(CATALOG_HARNESS, "available-models-v2", binary_identity(command))
 
 
 def catalog_rows(catalog: Mapping[str, object]) -> list[dict[str, object]]:
@@ -94,8 +94,9 @@ def parse_agy_models_cli_output(output: str) -> list[dict[str, object]]:
     """Parse ``agy models`` stdout into model-catalog store rows.
 
     Strips terminal spinner prefixes separated by carriage returns and skips
-    non-tabular lines. Rows keep the display name as ``id`` (matching
-    :func:`catalog_rows`) and record the CLI slug under ``cliSlug``.
+    non-tabular lines. Rows use the CLI slug as ``id`` and ``model`` so values
+    satisfy Omnigent's ``model_override`` identifier validation, while keeping
+    the human label in ``displayName`` for picker UIs.
     """
     rows: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -107,13 +108,13 @@ def parse_agy_models_cli_output(output: str) -> list[dict[str, object]]:
         if len(parts) != 2:
             continue
         slug, display_name = parts[0].strip(), parts[1].strip()
-        if not slug or not display_name or " " in slug or display_name in seen:
+        if not slug or not display_name or " " in slug or slug in seen:
             continue
-        seen.add(display_name)
+        seen.add(slug)
         rows.append(
             {
-                "id": display_name,
-                "model": display_name,
+                "id": slug,
+                "model": slug,
                 "displayName": display_name,
                 "cliSlug": slug,
                 "enum": "",
