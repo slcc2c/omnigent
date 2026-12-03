@@ -8,6 +8,8 @@ consumer (the worker model listing, Smart Routing) replays it.
 from __future__ import annotations
 
 import logging
+import re
+import subprocess
 from collections.abc import Mapping
 
 _logger = logging.getLogger(__name__)
@@ -85,13 +87,98 @@ def persist_antigravity_catalog(catalog: Mapping[str, object]) -> None:
         _logger.debug("could not persist the agy model catalog", exc_info=True)
 
 
+_CLI_ROW_SPLIT = re.compile(r"\s{2,}")
+
+
+def parse_agy_models_cli_output(output: str) -> list[dict[str, object]]:
+    """Parse ``agy models`` stdout into model-catalog store rows.
+
+    Strips terminal spinner prefixes separated by carriage returns and skips
+    non-tabular lines. Rows keep the display name as ``id`` (matching
+    :func:`catalog_rows`) and record the CLI slug under ``cliSlug``.
+    """
+    rows: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.split("\r")[-1].strip()
+        if not line:
+            continue
+        parts = _CLI_ROW_SPLIT.split(line, maxsplit=1)
+        if len(parts) != 2:
+            continue
+        slug, display_name = parts[0].strip(), parts[1].strip()
+        if not slug or not display_name or " " in slug or display_name in seen:
+            continue
+        seen.add(display_name)
+        rows.append(
+            {
+                "id": display_name,
+                "model": display_name,
+                "displayName": display_name,
+                "cliSlug": slug,
+                "enum": "",
+                "isDefault": False,
+            }
+        )
+    return rows
+
+
+def _probe_agy_models_cli(timeout_s: float = 15.0) -> list[dict[str, object]]:
+    """Run ``agy models`` to populate a cold-boot catalog; never raises."""
+    try:
+        from omnigent.harnesses.antigravity_native.launch import agy_binary_path
+
+        result = subprocess.run(
+            [agy_binary_path(), "models"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if result.returncode != 0:
+            return []
+        return parse_agy_models_cli_output(result.stdout)
+    except Exception:
+        _logger.debug("agy models CLI probe failed", exc_info=True)
+        return []
+
+
+def resolve_agy_cli_model_slug(model: str | None) -> str | None:
+    """Translate a cached display name to its ``agy --model`` CLI slug.
+
+    Reads only the on-disk catalog store (never spawns a subprocess) and
+    returns *model* unchanged when no matching ``cliSlug`` is cached.
+    """
+    if not model:
+        return model
+    try:
+        from omnigent.models.model_catalog_store import read_catalog
+
+        cached = read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
+        if not cached:
+            return model
+        lowered = model.lower()
+        for row in cached:
+            if not isinstance(row, Mapping):
+                continue
+            slug = row.get("cliSlug")
+            if not isinstance(slug, str) or not slug:
+                continue
+            for key in ("displayName", "id", "model"):
+                val = row.get(key)
+                if isinstance(val, str) and val.lower() == lowered:
+                    return slug
+    except Exception:
+        _logger.debug("could not resolve agy CLI slug for %r", model, exc_info=True)
+    return model
+
+
 def cached_antigravity_catalog_rows(*, filter_quota: bool = True) -> list[dict[str, object]]:
-    """Return cached agy model rows, falling back to a live RPC probe if empty.
+    """Return cached agy model rows, falling back to live RPC or ``agy models``.
 
     When *filter_quota* is True, proactively excludes models whose cached
     ``RetrieveUserQuotaSummary`` bucket reports ``remainingFraction == 0``.
-    Never raises; returns an empty list when neither cache nor a live agy RPC
-    server can supply rows.
+    Never raises; returns an empty list when cache, RPC, and CLI all fail.
     """
     rows: list[dict[str, object]] = []
     try:
@@ -118,7 +205,16 @@ def cached_antigravity_catalog_rows(*, filter_quota: bool = True) -> list[dict[s
                     persist_antigravity_catalog(catalog)
         except Exception:
             _logger.debug("live agy model catalog probe failed", exc_info=True)
-            return []
+
+    if not rows:
+        rows = _probe_agy_models_cli()
+        if rows:
+            try:
+                from omnigent.models.model_catalog_store import write_catalog
+
+                write_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint(), rows)
+            except Exception:
+                _logger.debug("could not persist CLI-probed agy catalog", exc_info=True)
 
     if filter_quota and rows:
         try:
