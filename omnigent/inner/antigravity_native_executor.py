@@ -434,12 +434,14 @@ def _resolve_plan_model_enum(port: int, requested_model: str) -> str | None:
     models = catalog.get("models")
     if isinstance(models, dict):
         lowered = requested_model.lower()
-        for entry in models.values():
+        for key, entry in models.items():
             if not isinstance(entry, dict):
                 continue
             enum = entry.get("model")
             display = entry.get("displayName")
             if isinstance(enum, str) and enum == requested_model:
+                return enum
+            if isinstance(key, str) and key.lower() == lowered and isinstance(enum, str):
                 return enum
             if isinstance(display, str) and display.lower() == lowered and isinstance(enum, str):
                 return enum

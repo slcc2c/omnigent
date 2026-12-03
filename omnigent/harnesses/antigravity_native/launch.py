@@ -272,7 +272,10 @@ def build_agy_launch(
             raise ValueError("Resuming an agy conversation requires a conversation id.")
         argv.extend(["--conversation", conversation_id])
     if model is not None:
-        argv.extend(["--model", model])
+        from omnigent.harnesses.antigravity_native.catalog import resolve_agy_cli_model_slug
+
+        resolved_model = resolve_agy_cli_model_slug(model) or model
+        argv.extend(["--model", resolved_model])
     # Append the coarse bypass flag iff permission mode / headless calls for it,
     # and only when the caller's pass-through args have not already added it
     # (a user can pass it explicitly; avoid a confusing duplicate).

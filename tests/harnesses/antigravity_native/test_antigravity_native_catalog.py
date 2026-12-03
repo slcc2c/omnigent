@@ -95,3 +95,63 @@ def test_cached_antigravity_catalog_rows_falls_back_to_live_rpc(
     # Live probe persists for subsequent offline replays.
     stored = model_catalog_store.read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
     assert stored is not None and len(stored) == 3
+
+
+def test_parse_agy_models_cli_output_strips_spinner_and_deduplicates() -> None:
+    from omnigent.harnesses.antigravity_native.catalog import parse_agy_models_cli_output
+
+    raw = (
+        "\r⠋ Fetching available models...\r"
+        "gemini-4-hydrogen-medium       Gemini 4 Hydrogen (Medium)\n"
+        "\n"
+        "gemini-4-neon-high             Gemini 4 Neon (High)\n"
+        "gemini-4-neon-high-dup         Gemini 4 Neon (High)\n"
+        "gemini-pro-orchestrator-neon   Orchestrator (Neon)\n"
+        "not-a-tabular-row\n"
+    )
+    rows = parse_agy_models_cli_output(raw)
+    assert [row["id"] for row in rows] == [
+        "Gemini 4 Hydrogen (Medium)",
+        "Gemini 4 Neon (High)",
+        "Orchestrator (Neon)",
+    ]
+    assert [row["cliSlug"] for row in rows] == [
+        "gemini-4-hydrogen-medium",
+        "gemini-4-neon-high",
+        "gemini-pro-orchestrator-neon",
+    ]
+
+
+def test_cached_antigravity_catalog_rows_falls_back_to_cli_and_persists(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
+    from omnigent.harnesses.antigravity_native import rpc
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", list)
+    cli_rows = agy_catalog.parse_agy_models_cli_output(
+        "gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)\n"
+        "gemini-4-neon-high     Gemini 4 Neon (High)\n"
+    )
+    monkeypatch.setattr(agy_catalog, "_probe_agy_models_cli", lambda: cli_rows)
+
+    rows = agy_catalog.cached_antigravity_catalog_rows(filter_quota=False)
+    assert [row["id"] for row in rows] == ["Gemini 4 Hydrogen (Low)", "Gemini 4 Neon (High)"]
+    stored = model_catalog_store.read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
+    assert stored is not None and len(stored) == 2
+
+
+def test_resolve_agy_cli_model_slug_maps_cached_display_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    rows = agy_catalog.parse_agy_models_cli_output("gemini-4-neon-high  Gemini 4 Neon (High)\n")
+    model_catalog_store.write_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint(), rows)
+
+    assert agy_catalog.resolve_agy_cli_model_slug("Gemini 4 Neon (High)") == "gemini-4-neon-high"
+    assert agy_catalog.resolve_agy_cli_model_slug("gemini 4 neon (high)") == "gemini-4-neon-high"
+    assert agy_catalog.resolve_agy_cli_model_slug("gemini-4-neon-high") == "gemini-4-neon-high"
+    assert agy_catalog.resolve_agy_cli_model_slug(None) is None
