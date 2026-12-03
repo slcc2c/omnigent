@@ -108,6 +108,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.routing import RunnerRouter, routing_host_id
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import (
+    ROUTING_AUTO_MODEL_LABEL_KEY,
     ROUTING_DECISION_LABEL_KEY,
     auto_harness_session,
     harness_family,
@@ -8567,6 +8568,11 @@ async def _forward_event_to_runner(
                 )
                 if _updated is not None:
                     conv = _updated
+                if _auto_model is not None and _conv_updates.get("model_override") == _auto_model:
+                    await _stamp_routing_auto_model_label(
+                        session_id, conversation_store, _auto_model
+                    )
+                    conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _auto_model
             except (OSError, ValueError):
                 _logger.warning(
                     "auto-harness: failed to persist resolved harness for session=%s",
@@ -8710,6 +8716,10 @@ async def _forward_event_to_runner(
                             **_child_updates,
                         )
                         if _routed_model is not None:
+                            await _stamp_routing_auto_model_label(
+                                session_id, conversation_store, _routed_model
+                            )
+                            conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _routed_model
                             # The child's picker lists catalog ids and its
                             # harness starts on this pin, so the catalog id
                             # is the spelling to publish.
@@ -8776,6 +8786,10 @@ async def _forward_event_to_runner(
                                 session_id,
                                 model_override=_routed_model,
                             )
+                            await _stamp_routing_auto_model_label(
+                                session_id, conversation_store, _routed_model
+                            )
+                            conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _routed_model
                             _publish_routed_model(session_id, _turn_spelling)
                         except (OSError, ValueError):
                             _logger.warning(
@@ -8785,6 +8799,50 @@ async def _forward_event_to_runner(
                                 exc_info=True,
                                 extra={"session_id": session_id},
                             )
+    elif (
+        _routing_enabled
+        and body.type == "message"
+        and not _auto_resolved_this_turn
+        and conv.parent_conversation_id is None
+        and body.model_override is None
+        and conv.model_override is not None
+    ):
+        _esc_text = _extract_user_text_for_routing(body)
+        if _esc_text:
+            _esc_harness = _resolve_harness(conv)
+            _esc_model, _esc_verdict = await _maybe_escalate_turn_model(
+                session_id,
+                conv,
+                _esc_text,
+                harness=_esc_harness,
+                runner_client=runner_client,
+                host_store=host_store,
+            )
+            if _esc_model is not None and _esc_verdict is not None:
+                _esc_spelling = _routed_turn_model_spelling(session_id, conv, _esc_model)
+                if _esc_spelling is not None:
+                    effective_runner_override = _esc_model
+                    _routed_model = _esc_model
+                    _verdict = _esc_verdict
+                    try:
+                        await asyncio.to_thread(
+                            conversation_store.update_conversation,
+                            session_id,
+                            model_override=_esc_model,
+                        )
+                        await _stamp_routing_auto_model_label(
+                            session_id, conversation_store, _esc_model
+                        )
+                        conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _esc_model
+                        _publish_routed_model(session_id, _esc_spelling)
+                    except (OSError, ValueError):
+                        _logger.warning(
+                            "smart_routing: failed to persist escalated model_override "
+                            "for session=%s; turn still uses escalated model",
+                            session_id,
+                            exc_info=True,
+                            extra={"session_id": session_id},
+                        )
     # ────────────────────────────────────────────────────────────────
     if effective_runner_override is not None:
         runner_body["model_override"] = effective_runner_override
@@ -9013,6 +9071,109 @@ async def _stamp_routing_decision_label(
             exc_info=True,
             extra={"session_id": session_id},
         )
+
+
+async def _stamp_routing_auto_model_label(
+    session_id: str,
+    conversation_store: ConversationStore,
+    model: str | None,
+) -> None:
+    """Record the router-owned model id so turn-2+ escalation never overrides manual picks."""
+    if not model:
+        return
+    try:
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            session_id,
+            {ROUTING_AUTO_MODEL_LABEL_KEY: model},
+        )
+    except (OSError, ValueError):
+        _logger.warning(
+            "smart_routing: failed to stamp auto-model label for session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
+async def _maybe_escalate_turn_model(
+    session_id: str,
+    conv: Conversation,
+    user_text: str,
+    *,
+    harness: str | None,
+    runner_client: httpx.AsyncClient | None,
+    host_store: HostStore | None,
+    parent_conv: Conversation | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Escalate a router-owned turn-2+ model upward on explicit high-reasoning triggers.
+
+    Ordinary follow-ups return ``(None, None)`` immediately without calling the
+    router, preserving the prompt cache. Manual user model picks are never
+    overwritten.
+    """
+    from omnigent.server.smart_routing import (
+        escalation_target_model,
+        fetch_runner_models,
+        infer_models,
+        is_high_reasoning_trigger,
+        is_router_owned_model,
+        is_strictly_higher_model,
+        models_in_family,
+        route_turn_or_decline,
+        sort_models_cheapest_first,
+    )
+
+    if not user_text or not is_high_reasoning_trigger(user_text):
+        return None, None
+    current_model = conv.model_override
+    if not is_router_owned_model(current_model, conv.labels) or current_model is None:
+        return None, None
+
+    backed = _gateway_backed(
+        await _session_routing_host(conv, host_store, parent_conv), (harness or "",)
+    )
+    candidates: list[str] = []
+    native_catalog = await _native_turn_catalog(session_id, conv, runner_client)
+    if native_catalog:
+        candidates = models_in_family(harness, native_catalog)
+    if not candidates and runner_client is not None:
+        runner_catalog = await fetch_runner_models(session_id, runner_client)
+        if runner_catalog and "self" in runner_catalog:
+            candidates = models_in_family(harness, runner_catalog["self"])
+    if not candidates and backed:
+        candidates = infer_models(harness) or []
+    target = escalation_target_model(current_model, candidates, message=user_text)
+    if target is None:
+        return None, None
+
+    ordered = sort_models_cheapest_first(candidates)
+    routed_model, verdict, _err = await route_turn_or_decline(
+        harness,
+        user_text,
+        session_id=session_id,
+        runner_client=runner_client,
+        catalog=candidates,
+        gateway_backed=backed,
+        allow_static_fallback=backed,
+    )
+    if (
+        routed_model is not None
+        and verdict is not None
+        and is_strictly_higher_model(current_model, routed_model, ordered)
+    ):
+        return routed_model, verdict
+    return (
+        target,
+        {
+            "model": target,
+            "rationale": (
+                "This is a COMPLEX task (planning/interview trigger); "
+                f"escalated from {current_model} to {target}."
+            ),
+            "router_source": "escalation",
+        },
+    )
 
 
 async def _record_create_route_prompt(
@@ -9587,6 +9748,10 @@ async def _dispatch_session_event_to_runner_impl(
                             session_id,
                             model_override=_native_routed_model,
                         )
+                        await _stamp_routing_auto_model_label(
+                            session_id, conversation_store, _native_routed_model
+                        )
+                        conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _native_routed_model
                         _publish_routed_model(session_id, _native_applied_model)
                     except (OSError, ValueError):
                         _logger.warning(
@@ -9595,6 +9760,49 @@ async def _dispatch_session_event_to_runner_impl(
                             exc_info=True,
                             extra={"session_id": session_id},
                         )
+        elif (
+            _native_routing_enabled
+            and conv.parent_conversation_id is None
+            and conv.model_override is not None
+        ):
+            _native_esc_text = _extract_user_text_for_routing(body)
+            if _native_esc_text:
+                _native_esc_harness = _native_pane_harness(conv)
+                _native_esc_runner = await _get_runner_client(session_id, runner_router)
+                _esc_model, _esc_verdict = await _maybe_escalate_turn_model(
+                    session_id,
+                    conv,
+                    _native_esc_text,
+                    harness=_native_esc_harness,
+                    runner_client=_native_esc_runner,
+                    host_store=host_store,
+                    parent_conv=_native_parent_conv,
+                )
+                if _esc_model is not None and _esc_verdict is not None:
+                    _esc_applied = _routed_turn_model_spelling(session_id, conv, _esc_model)
+                    if _esc_applied is not None:
+                        _native_routed_model = _esc_model
+                        _native_verdict = _esc_verdict
+                        _native_applied_model = _esc_applied
+                        try:
+                            await asyncio.to_thread(
+                                conversation_store.update_conversation,
+                                session_id,
+                                model_override=_esc_model,
+                            )
+                            await _stamp_routing_auto_model_label(
+                                session_id, conversation_store, _esc_model
+                            )
+                            conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _esc_model
+                            _publish_routed_model(session_id, _esc_applied)
+                        except (OSError, ValueError):
+                            _logger.warning(
+                                "smart_routing: persist escalated model failed "
+                                "for native session=%s",
+                                session_id,
+                                exc_info=True,
+                                extra={"session_id": session_id},
+                            )
         # ────────────────────────────────────────────────────────────
         # Forward the message, carrying any routed model in-band. The
         # executor applies ``/model`` and injects the message as ONE step
@@ -13908,6 +14116,10 @@ async def _create_session_from_existing_agent(
             conv = await _record_create_route_prompt(
                 conv, conversation_store, body.smart_routing_message
             )
+            await _stamp_routing_auto_model_label(
+                conv.id, conversation_store, _native_routed_model
+            )
+            conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _native_routed_model
         elif _native_routing_error is not None:
             await _emit_server_routing_decision(
                 conv.id,
@@ -13931,6 +14143,8 @@ async def _create_session_from_existing_agent(
             await _stamp_routing_decision_label(conv.id, conversation_store, _fixed_decision_id)
             if _fixed_decision_id is not None:
                 conv.labels[ROUTING_DECISION_LABEL_KEY] = _fixed_decision_id
+            await _stamp_routing_auto_model_label(conv.id, conversation_store, _fixed_routed_model)
+            conv.labels[ROUTING_AUTO_MODEL_LABEL_KEY] = _fixed_routed_model
         elif _fixed_routing_error is not None:
             await _emit_server_routing_decision(
                 conv.id,

@@ -756,3 +756,88 @@ def test_content_to_text_handles_string_blocks_none_and_other(tmp_path: Path) ->
     assert _content_to_text(None, tmp_path) == ""
     # Defensive fallback for an unexpected shape: encoded, not crashed.
     assert _content_to_text(123, tmp_path) == "123"
+
+
+def test_run_turn_with_model_override_sends_rpc_plan_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    injected: dict[str, object],
+) -> None:
+    """In-band model_override delivers via SendUserCascadeMessage with resolved planModel."""
+    from omnigent.inner.executor import ExecutorConfig
+
+    _seed_state(tmp_path)
+    sent: list[dict[str, object]] = []
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _cid: _PORT)
+    monkeypatch.setattr(
+        executor_mod,
+        "get_available_models",
+        lambda _port: {
+            "models": {
+                "m1": {
+                    "model": "MODEL_PLACEHOLDER_M20",
+                    "displayName": "Gemini 4 Hydrogen (Medium)",
+                },
+                "m2": {"model": "MODEL_PLACEHOLDER_M99", "displayName": "Gemini 4 Carbon (High)"},
+            }
+        },
+    )
+    monkeypatch.setattr(
+        executor_mod,
+        "send_user_cascade_message",
+        lambda port, cid, text, *, plan_model: sent.append(
+            {"port": port, "cid": cid, "text": text, "plan_model": plan_model}
+        ),
+    )
+
+    async def _drive() -> list[ExecutorEvent]:
+        return [
+            event
+            async for event in _executor(tmp_path).run_turn(
+                messages=[{"role": "user", "content": "/plan this"}],
+                tools=[],
+                system_prompt="",
+                config=ExecutorConfig(model="Gemini 4 Carbon (High)"),
+            )
+        ]
+
+    events = asyncio.run(_drive())
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+    assert sent == [
+        {
+            "port": _PORT,
+            "cid": _CONVERSATION_ID,
+            "text": "/plan this",
+            "plan_model": "MODEL_PLACEHOLDER_M99",
+        }
+    ]
+    assert _injected(injected) == []
+
+
+def test_run_turn_with_model_override_falls_back_to_tui_when_port_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    injected: dict[str, object],
+) -> None:
+    """Missing RPC port fails open to TUI injection so the turn is never dropped."""
+    from omnigent.inner.executor import ExecutorConfig
+
+    _seed_state(tmp_path)
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _cid: None)
+
+    async def _drive() -> list[ExecutorEvent]:
+        return [
+            event
+            async for event in _executor(tmp_path).run_turn(
+                messages=[{"role": "user", "content": "/plan this"}],
+                tools=[],
+                system_prompt="",
+                config=ExecutorConfig(model="Gemini 4 Carbon (High)"),
+            )
+        ]
+
+    events = asyncio.run(_drive())
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+    assert len(_injected(injected)) == 1

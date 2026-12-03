@@ -70,8 +70,11 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_bridge_state,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
+    AntigravityRpcError,
     cancel_cascade_steps,
+    get_available_models,
     resolve_language_server_port,
+    send_user_cascade_message,
 )
 from omnigent.inner.executor import (
     EnqueuedContent,
@@ -238,11 +241,62 @@ class AntigravityNativeExecutor(Executor):
         if not text:
             yield ExecutorError(message="Antigravity native turn had no user text to send")
             return
-        outcome = await self._deliver(text)
+        requested_model = config.model.strip() if config is not None and config.model else None
+        outcome = (
+            await self._deliver_with_model(text, requested_model)
+            if requested_model
+            else await self._deliver(text)
+        )
         if outcome is not None:
             yield ExecutorError(message=outcome)
         else:
             yield TurnComplete(response=None)
+
+    async def _deliver_with_model(self, text: str, requested_model: str) -> str | None:
+        """Deliver one turn via RPC with an explicit ``planModel``, falling back to TUI."""
+        async with self._send_lock:
+            state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+            if state is None:
+                return "Antigravity native bridge state is missing"
+            if not _session_is_active(state.session_id, self._request_session_id):
+                return "Antigravity native session is no longer active"
+            cascade_id = state.conversation_id
+            if not is_placeholder_conversation_id(cascade_id):
+                port = await asyncio.to_thread(resolve_language_server_port, cascade_id)
+                if port is not None:
+                    plan_model = await asyncio.to_thread(
+                        _resolve_plan_model_enum, port, requested_model
+                    )
+                    if plan_model:
+                        try:
+                            await asyncio.to_thread(
+                                send_user_cascade_message,
+                                port,
+                                cascade_id,
+                                text,
+                                plan_model=plan_model,
+                            )
+                            _logger.info(
+                                "antigravity native delivered turn via RPC "
+                                "(session=%s plan_model=%s)",
+                                state.session_id,
+                                plan_model,
+                            )
+                            return None
+                        except AntigravityRpcError:
+                            _logger.warning(
+                                "antigravity native RPC model switch failed; falling back to TUI",
+                                exc_info=True,
+                            )
+            try:
+                await asyncio.to_thread(
+                    inject_user_message_via_tui,
+                    self._bridge_dir,
+                    content=text,
+                )
+            except RuntimeError as exc:
+                return f"Could not deliver the turn to the agy TUI: {exc}"
+            return None
 
     async def _deliver(self, text: str) -> str | None:
         """
@@ -368,6 +422,28 @@ def _latest_requested_model(steps: list[dict[str, object]]) -> str | None:
         if isinstance(legacy, str) and legacy:
             return legacy
     return None
+
+
+def _resolve_plan_model_enum(port: int, requested_model: str) -> str | None:
+    """Resolve a display name or enum string to an agy ``planModel`` enum."""
+    try:
+        catalog = get_available_models(port)
+    except Exception:  # noqa: BLE001 — fail open to enum passthrough or TUI fallback
+        _logger.debug("agy GetAvailableModels failed while resolving %r", requested_model)
+        return requested_model if requested_model.startswith("MODEL_") else None
+    models = catalog.get("models")
+    if isinstance(models, dict):
+        lowered = requested_model.lower()
+        for entry in models.values():
+            if not isinstance(entry, dict):
+                continue
+            enum = entry.get("model")
+            display = entry.get("displayName")
+            if isinstance(enum, str) and enum == requested_model:
+                return enum
+            if isinstance(display, str) and display.lower() == lowered and isinstance(enum, str):
+                return enum
+    return requested_model if requested_model.startswith("MODEL_") else None
 
 
 def _recommended_model(catalog: dict[str, object]) -> str | None:
