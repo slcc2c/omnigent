@@ -8683,6 +8683,7 @@ async def _forward_event_to_runner(
                 harness_candidates=_auto_candidates,
                 gateway_backed=_auto_backed,
                 allow_static_fallback=_auto_backed,
+                host_id=_auto_host.host_id if _auto_host is not None else conv.host_id,
             )
             try:
                 # Always clear the "auto" sentinel even when routing
@@ -8835,6 +8836,7 @@ async def _forward_event_to_runner(
                     harness_candidates=_child_candidates,
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_backed,
+                    host_id=_child_host.host_id if _child_host is not None else conv.host_id,
                 )
                 if _routed_model is not None:
                     effective_runner_override = _routed_model
@@ -9205,6 +9207,45 @@ async def _stamp_routing_decision_label(
             session_id,
             exc_info=True,
             extra={"session_id": session_id},
+        )
+
+
+async def _maybe_trip_routing_cooldown(
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    message: str | None,
+    code: str | None = None,
+    source: str,
+    conv: Conversation | None = None,
+) -> None:
+    """Trip a per-(host, family) routing cooldown when a turn fails with rate-limit/quota."""
+    from omnigent.server.routing_cooldown import (
+        is_rate_limit_error,
+        maybe_trip_cooldown_from_error,
+    )
+
+    if not is_rate_limit_error(message, code):
+        return
+    try:
+        target_conv = conv
+        if target_conv is None:
+            target_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if target_conv is None:
+            return
+        harness = _resolve_harness(target_conv)
+        maybe_trip_cooldown_from_error(
+            target_conv.host_id,
+            harness,
+            message=message,
+            code=code,
+            source=source,
+        )
+    except Exception:  # noqa: BLE001 — cooldown tracking must never disrupt error handling
+        _logger.debug(
+            "routing_cooldown: failed to record cooldown for session=%s",
+            session_id,
+            exc_info=True,
         )
 
 
@@ -11083,6 +11124,13 @@ async def _relay_runner_stream_once(
                                     owner_runner_id=runner_id,
                                     agent_name=failure_agent_name,
                                 )
+                                await _maybe_trip_routing_cooldown(
+                                    session_id,
+                                    conversation_store,
+                                    message=status_error.message,
+                                    code=status_error.code,
+                                    source="runner_status_error",
+                                )
                             elif status == "running":
                                 failure_agent_name = None
                                 await _persist_session_status_error_labels(
@@ -11365,6 +11413,22 @@ async def _relay_runner_stream_once(
                             conversation_store,
                             session_id,
                             error_item,
+                        )
+                        _err_data = error_item.data if isinstance(error_item.data, Mapping) else {}
+                        await _maybe_trip_routing_cooldown(
+                            session_id,
+                            conversation_store,
+                            message=(
+                                str(_err_data.get("message") or "")
+                                if _err_data.get("message") is not None
+                                else None
+                            ),
+                            code=(
+                                str(_err_data.get("code") or "")
+                                if _err_data.get("code") is not None
+                                else None
+                            ),
+                            source="response_failed",
                         )
 
                     # Persist resource lifecycle events
@@ -13131,6 +13195,7 @@ async def _resolve_native_smart_routing(
         catalog=await _pre_session_model_catalog(request, host, candidates),
         gateway_backed=backed,
         allow_static_fallback=backed,
+        host_id=host.host_id if host is not None else None,
     )
     if single_arm:
         kept = native_coding_agent_for_harness(candidates[0])

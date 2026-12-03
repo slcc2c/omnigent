@@ -2368,6 +2368,7 @@ async def route_session_harness(
     catalog: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    host_id: str | None = None,
 ) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
     """Pick the best harness + model for a new session via the routing client.
 
@@ -2517,6 +2518,17 @@ async def route_session_harness(
     if not harness_models:
         return None, None, None, "No routable harnesses are available on this runner."
 
+    from omnigent.server.routing_cooldown import (
+        format_skip_note,
+        get_routing_cooldown_tracker,
+    )
+
+    kept_harnesses, skipped_cooldowns = get_routing_cooldown_tracker().filter_candidates(
+        host_id, list(harness_models)
+    )
+    if skipped_cooldowns:
+        harness_models = {h: harness_models[h] for h in kept_harnesses if h in harness_models}
+
     try:
         call = await route_with_fallback(
             backends, user_message, harness_models, gateway_backed=gateway_backed
@@ -2607,9 +2619,13 @@ async def route_session_harness(
 
     # The UI shows what the router said, not only what we could run — but only
     # when they are genuinely different models, not the same one spelled bare.
+    rationale = result.rationale
+    if skipped_cooldowns:
+        skip_note = format_skip_note(skipped_cooldowns)
+        rationale = f"{rationale} {skip_note}".strip() if rationale else skip_note
     verdict: dict[str, Any] = {
         "model": chosen_model,
-        "rationale": result.rationale,
+        "rationale": rationale,
         "router_source": call.source,
     }
     if raw_model and _bare_id(raw_model, prefixes) != _bare_id(chosen_model, prefixes):

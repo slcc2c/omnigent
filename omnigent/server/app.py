@@ -4335,6 +4335,29 @@ def create_app(
             }
         )
 
+    @app.get("/v1/status")
+    async def server_status() -> dict[str, Any]:
+        """Return server Smart Routing status and active quota/rate-limit cooldowns."""
+        from omnigent.server.routing_cooldown import get_routing_cooldown_tracker
+
+        try:
+            from omnigent.runtime._globals import _caps
+            from omnigent.server.routing_backend import routing_available, routing_sources
+
+            smart_routing_enabled = routing_available(_caps)
+            smart_routing_sources = routing_sources(_caps)
+        except ImportError:
+            smart_routing_enabled = False
+            smart_routing_sources = {"external": False, "oss": False}
+        return {
+            "status": "ok",
+            "smart_routing_enabled": smart_routing_enabled,
+            "smart_routing_sources": smart_routing_sources,
+            "routing_cooldowns": [
+                entry.to_dict() for entry in get_routing_cooldown_tracker().active_cooldowns()
+            ],
+        }
+
     @app.get(
         "/v1/branding/logo/{variant}",
         response_class=Response,

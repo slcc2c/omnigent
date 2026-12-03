@@ -2998,6 +2998,18 @@ def register_events_routes(
                     owner_runner_id=conv.runner_id,
                     agent_name=failed_agent_name,
                 )
+                from omnigent.server.routes._sessions.orchestration import (
+                    _maybe_trip_routing_cooldown,
+                )
+
+                await _maybe_trip_routing_cooldown(
+                    session_id,
+                    conversation_store,
+                    message=status_error.message,
+                    code=status_error.code,
+                    source="external_session_status",
+                    conv=conv,
+                )
             elif status == "running" or recovered_from_failure:
                 await _persist_session_status_error_labels(session_id, None, conversation_store)
             _publish_status(
