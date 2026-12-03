@@ -83,3 +83,37 @@ def persist_antigravity_catalog(catalog: Mapping[str, object]) -> None:
         write_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint(), rows)
     except Exception:  # a persistence failure must not break a turn
         _logger.debug("could not persist the agy model catalog", exc_info=True)
+
+
+def cached_antigravity_catalog_rows() -> list[dict[str, object]]:
+    """Return cached agy model rows, falling back to a live RPC probe if empty.
+
+    Never raises; returns an empty list when neither cache nor a live agy RPC
+    server can supply rows.
+    """
+    try:
+        from omnigent.models.model_catalog_store import read_catalog
+
+        cached = read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
+        if cached:
+            return [dict(row) for row in cached if isinstance(row, Mapping)]
+    except Exception:
+        _logger.debug("could not read cached agy model catalog", exc_info=True)
+
+    try:
+        from omnigent.harnesses.antigravity_native.rpc import (
+            _candidate_agy_rpc_ports,
+            get_available_models,
+        )
+
+        ports = _candidate_agy_rpc_ports()
+        if not ports:
+            return []
+        catalog = get_available_models(ports[0])
+        rows = catalog_rows(catalog)
+        if rows:
+            persist_antigravity_catalog(catalog)
+        return rows
+    except Exception:
+        _logger.debug("live agy model catalog probe failed", exc_info=True)
+        return []

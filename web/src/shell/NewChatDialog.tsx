@@ -286,6 +286,7 @@ import {
   useBrainHarnessLabels,
 } from "@/lib/agentLabels";
 import {
+  MIN_SMART_ROUTING_ARMS,
   SMART_ROUTING_ARMS,
   hostBacksHarnessWithGateway,
   smartRoutingDroppedMessage,
@@ -3946,14 +3947,15 @@ function NewChatLandingContent({
     selectedAgent,
     brainHarnessLabelsAll,
   );
-  const brainRoutable = SMART_ROUTING_ARMS.every(
-    (harness) =>
-      smartRoutingSourceFor({
-        externalConfigured: externalRoutingConfigured,
-        ossConfigured: ossRoutingConfigured,
-        gatewayBacked: hostBacksHarnessWithGateway(harnessWarningHost, harness),
-      }) !== null,
-  );
+  const brainRoutable =
+    SMART_ROUTING_ARMS.filter(
+      (harness) =>
+        smartRoutingSourceFor({
+          externalConfigured: externalRoutingConfigured,
+          ossConfigured: ossRoutingConfigured,
+          gatewayBacked: hostBacksHarnessWithGateway(harnessWarningHost, harness),
+        }) !== null,
+    ).length >= MIN_SMART_ROUTING_ARMS;
   const brainHarnessLabels = useMemo(() => {
     if (brainRoutable) return brainHarnessLabelsAll;
     const { [AUTO_HARNESS_ID]: _dropped, ...rest } = brainHarnessLabelsAll;
@@ -5020,6 +5022,7 @@ function NewChatLandingContent({
     return {
       claude: byHarness("claude-native"),
       codex: byHarness("codex-native"),
+      antigravity: byHarness("antigravity-native"),
     };
   }, [harnessEntries]);
   // Why Smart Routing can't be offered right now, or null when it can. The
@@ -5030,20 +5033,27 @@ function NewChatLandingContent({
       smartRoutingUnavailableReason({
         routingEnabled: smartRoutingEnabled,
         wrappersRegistered:
-          smartRoutingWrappers.claude != null && smartRoutingWrappers.codex != null,
+          [
+            smartRoutingWrappers.claude,
+            smartRoutingWrappers.codex,
+            smartRoutingWrappers.antigravity,
+          ].filter(Boolean).length >= MIN_SMART_ROUTING_ARMS,
         unreadyHarnesses: SMART_ROUTING_ARMS.filter((harness) =>
           harnessUnconfiguredOnHost(harness, harnessWarningHost),
         ),
-        // Picking the harness is the external router's job alone, so the row
-        // needs it configured AND both families on the gateway its apply layer
-        // rewrites through. The built-in judge routes a model inside one
-        // harness and can't stand in here.
         externalRoutingAvailable: externalRoutingConfigured,
+        ossRoutingAvailable: ossRoutingConfigured,
         notGatewayBackedHarnesses: SMART_ROUTING_ARMS.filter(
           (harness) => !hostBacksHarnessWithGateway(harnessWarningHost, harness),
         ),
       }),
-    [smartRoutingEnabled, smartRoutingWrappers, harnessWarningHost, externalRoutingConfigured],
+    [
+      smartRoutingEnabled,
+      smartRoutingWrappers,
+      harnessWarningHost,
+      externalRoutingConfigured,
+      ossRoutingConfigured,
+    ],
   );
   // The curated menu has no Smart Routing row, so a remembered pick of it has
   // nothing behind it either.
@@ -6012,7 +6022,10 @@ function NewChatLandingContent({
   const handleSelectSmartRoutingHarness = () => {
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
-    const placeholder = smartRoutingWrappers.claude;
+    const placeholder =
+      smartRoutingWrappers.claude ??
+      smartRoutingWrappers.codex ??
+      smartRoutingWrappers.antigravity;
     if (placeholder == null) return;
     setPickerEdits(null);
     agentFromConfigRef.current = false;

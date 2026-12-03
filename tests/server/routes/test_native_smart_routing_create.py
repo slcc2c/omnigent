@@ -121,6 +121,7 @@ async def _native_wrappers(client: httpx.AsyncClient, db_uri: str) -> dict[str, 
     for harness, agent_name in (
         ("claude-native", "claude-native-ui"),
         ("codex-native", "codex-native-ui"),
+        ("antigravity-native", "antigravity-native-ui"),
     ):
         agent_id = generate_agent_id()
         store.create(agent_id, name=agent_name, bundle_location=bundle.bundle_location)
@@ -1042,9 +1043,9 @@ def _host(
         # An unreported harness can't be assumed installed.
         (_host({"claude-native": True}), ["claude-native"]),
         # Fails open: a host with no readiness map doesn't disable routing.
-        (_host(None), ["claude-native", "codex-native"]),
+        (_host(None), list(AUTO_NATIVE_ROUTING_HARNESSES)),
         # No host at all fails open the same way.
-        (None, ["claude-native", "codex-native"]),
+        (None, list(AUTO_NATIVE_ROUTING_HARNESSES)),
     ],
 )
 def test_installed_native_harnesses_follows_host_readiness(
@@ -1125,7 +1126,7 @@ def _host_reporting(gateway: dict[str, bool] | None) -> Host:
         # Claude Code on the gateway, Codex on a ChatGPT subscription.
         ({"claude-native": True, "codex-native": False}, ["codex-native"]),
         (
-            {"claude-native": False, "codex-native": False},
+            {"claude-native": False, "codex-native": False, "antigravity-native": False},
             AUTO_NATIVE_ROUTING_HARNESSES,
         ),
         # Reversed spellings resolve to the same family.
@@ -1208,6 +1209,7 @@ async def test_auto_routing_is_refused_when_no_router_can_serve_an_off_gateway_a
 _OFF_GATEWAY_CATALOG = {
     "claude-native": ["claude-opus-4-8"],
     "codex-native": ["gpt-5-5"],
+    "antigravity-native": ["gemini-2.5-pro"],
 }
 
 
@@ -1291,45 +1293,107 @@ async def test_auto_routing_still_runs_when_the_host_reports_no_gateway_map() ->
     assert (agent_name, model) == ("codex-native-ui", GPT_MODEL)
 
 
-async def test_a_judge_only_deployment_keeps_the_default_pane_and_routes_its_model() -> None:
-    """Choosing BETWEEN panes needs the workspace router; the model does not.
-
-    A native create bakes its harness into the terminal launch, so with no
-    external router the create keeps the default pane and routes only its
-    model — a normal Smart Routing session minus the harness half — rather
-    than declining into a session with no terminal.
-    """
-    from omnigent.server.routes._sessions.orchestration import _resolve_native_smart_routing
+async def test_a_judge_only_deployment_routes_across_all_ready_native_harnesses() -> None:
+    """With >= 2 installed native CLIs, the built-in OSS judge routes across harnesses."""
+    from omnigent.server.routes._sessions import orchestration
 
     body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
-    judge = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="sized task"))
-    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)):
-        agent_name, model, verdict, error = await _resolve_native_smart_routing(
+    judge = FakeRoutingClient(
+        RoutingResult(
+            model="gemini-2.5-pro",
+            rationale="gemini task",
+            harness="antigravity-native",
+        )
+    )
+    host = SimpleNamespace(
+        host_id="host_1",
+        user_id="alice@example.com",
+        configured_harnesses={
+            "claude-native": True,
+            "codex-native": True,
+            "antigravity-native": True,
+        },
+        gateway_inference={
+            "claude-native": False,
+            "codex-native": False,
+            "antigravity-native": False,
+        },
+    )
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)),
+        patch.object(
+            orchestration,
+            "_pre_session_model_catalog",
+            AsyncMock(return_value=dict(_OFF_GATEWAY_CATALOG)),
+        ),
+    ):
+        agent_name, model, verdict, error = await orchestration._resolve_native_smart_routing(
             cast("Any", body),
-            cast("Any", _routing_request(_host_reporting(None))),
+            cast("Any", _routing_request(host)),
             "alice@example.com",
         )
 
     assert error is None
-    assert (agent_name, model) == ("claude-native-ui", CLAUDE_MODEL)
+    assert (agent_name, model) == ("antigravity-native-ui", "gemini-2.5-pro")
     assert verdict is not None
     assert verdict["router_source"] == "oss-llm"
-    # The chip says why the harness did not move.
-    assert "Harness routing" in verdict["rationale"]
-    # Only the kept pane was ever on the menu.
-    assert list(judge.offered[0]) == ["claude-native"]
+    assert list(judge.offered[0]) == ["claude-native", "codex-native", "antigravity-native"]
 
 
-async def test_a_judge_only_create_pins_nothing_when_the_pick_is_out_of_family() -> None:
-    """One pane on offer means any pick resolves onto it — so check the family."""
+async def test_judge_only_routes_claude_and_codex_when_agy_is_missing() -> None:
+    """Hosts without agy still route across claude-native and codex-native."""
+    from omnigent.server.routes._sessions import orchestration
+
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    judge = FakeRoutingClient(
+        RoutingResult(model="gpt-5-5", rationale="narrow change", harness="codex-native")
+    )
+    host = SimpleNamespace(
+        host_id="host_1",
+        user_id="alice@example.com",
+        configured_harnesses={"claude-native": True, "codex-native": True},
+        gateway_inference={"claude-native": False, "codex-native": False},
+    )
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)),
+        patch.object(
+            orchestration,
+            "_pre_session_model_catalog",
+            AsyncMock(
+                return_value={
+                    "claude-native": ["claude-opus-4-8"],
+                    "codex-native": ["gpt-5-5"],
+                }
+            ),
+        ),
+    ):
+        agent_name, model, _verdict, error = await orchestration._resolve_native_smart_routing(
+            cast("Any", body),
+            cast("Any", _routing_request(host)),
+            "alice@example.com",
+        )
+
+    assert error is None
+    assert (agent_name, model) == ("codex-native-ui", "gpt-5-5")
+    assert list(judge.offered[0]) == ["claude-native", "codex-native"]
+
+
+async def test_single_installed_native_arm_pins_nothing_when_the_pick_is_out_of_family() -> None:
+    """With only one ready native CLI, an out-of-family pick is not pinned."""
     from omnigent.server.routes._sessions.orchestration import _resolve_native_smart_routing
 
     body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
     judge = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="narrow change"))
+    single_arm_host = SimpleNamespace(
+        host_id="host_1",
+        user_id="alice@example.com",
+        configured_harnesses={"claude-native": True, "codex-native": False},
+        gateway_inference=None,
+    )
     with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)):
         agent_name, model, verdict, error = await _resolve_native_smart_routing(
             cast("Any", body),
-            cast("Any", _routing_request(_host_reporting(None))),
+            cast("Any", _routing_request(single_arm_host)),
             "alice@example.com",
         )
 

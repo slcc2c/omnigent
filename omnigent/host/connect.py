@@ -4518,6 +4518,30 @@ class HostProcess:
                 ),
                 routable_models=[model.id for model in listing.models],
             )
+        if harness == "antigravity-native":
+            try:
+                from omnigent.harnesses.antigravity_native.catalog import (
+                    cached_antigravity_catalog_rows,
+                )
+
+                agy_rows = await asyncio.to_thread(cached_antigravity_catalog_rows)
+            except Exception:
+                _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+                agy_rows = []
+            if agy_rows:
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    models=with_source(agy_rows),
+                    routable_models=[
+                        row["id"] for row in agy_rows if isinstance(row.get("id"), str)
+                    ],
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error="no antigravity-native model catalog available",
+            )
         if harness != "claude-native":
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,

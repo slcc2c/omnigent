@@ -167,6 +167,8 @@ def _model_sort_key(model_id: str) -> tuple[int, tuple[int, ...], int] | None:
         tier = None
     if tier is None:
         return None
+    # Versionless wrappers like "Orchestrator (Neon)" get version=() and effort=0,
+    # sorting between argon/pro (tier 2/3) and versioned Gemini 4 Neon/Carbon arms.
     version = tuple(int(token) for token in tokens if token.isdigit() and len(token) <= 3)
     effort = max((_EFFORT_RANKS[token] for token in tokens if token in _EFFORT_RANKS), default=0)
     return tier, version, effort
@@ -2215,10 +2217,13 @@ class ExternalRoutingClient:
 _AUTO_ROUTING_HARNESSES: tuple[str, ...] = ("claude-sdk", "codex", "pi")
 
 # Native terminal harnesses offered when Smart Routing is the top-level harness.
-# Both families are on the menu, so the pick maps onto the matching native
-# wrapper agent (claude-native-ui / codex-native-ui). The caller narrows them to
-# the host's installed CLIs and resolves their models pre-launch.
-AUTO_NATIVE_ROUTING_HARNESSES: tuple[str, ...] = ("claude-native", "codex-native")
+# The caller narrows them to the host's ready CLIs (>= 2 arms for cross-harness
+# routing) and resolves their models pre-launch.
+AUTO_NATIVE_ROUTING_HARNESSES: tuple[str, ...] = (
+    "claude-native",
+    "codex-native",
+    "antigravity-native",
+)
 
 # The live runner catalog keys rows by WORKER name — the sub-agent names declared
 # in the parent spec (e.g. "claude_code") plus "self" for the session's own

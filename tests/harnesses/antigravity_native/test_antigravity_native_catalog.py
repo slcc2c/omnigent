@@ -66,3 +66,32 @@ def test_persist_skips_an_empty_catalog(monkeypatch: pytest.MonkeyPatch, tmp_pat
         model_catalog_store.read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
         is None
     )
+
+
+def test_cached_antigravity_catalog_rows_replays_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native.catalog import cached_antigravity_catalog_rows
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    persist_antigravity_catalog(_CATALOG)
+
+    rows = cached_antigravity_catalog_rows()
+    assert [row["id"] for row in rows] == ["Gemini Flash", "Gemini Pro", "MODEL_PLACEHOLDER_M7"]
+
+
+def test_cached_antigravity_catalog_rows_falls_back_to_live_rpc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native import rpc
+    from omnigent.harnesses.antigravity_native.catalog import cached_antigravity_catalog_rows
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [52548])
+    monkeypatch.setattr(rpc, "get_available_models", lambda _port: _CATALOG)
+
+    rows = cached_antigravity_catalog_rows()
+    assert [row["id"] for row in rows] == ["Gemini Flash", "Gemini Pro", "MODEL_PLACEHOLDER_M7"]
+    # Live probe persists for subsequent offline replays.
+    stored = model_catalog_store.read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
+    assert stored is not None and len(stored) == 3
