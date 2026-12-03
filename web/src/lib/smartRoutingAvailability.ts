@@ -11,11 +11,17 @@ import { SMART_ROUTING_LABEL } from "@/lib/agentLabels";
 import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 
 /**
- * The two native harnesses Smart Routing picks between. Both wrapper agents
- * must be registered and both CLIs ready — a router with one arm is just that
- * arm.
+ * Native harnesses Smart Routing can pick between. At least two arms must be
+ * registered and ready on the selected host for cross-harness routing.
  */
-export const SMART_ROUTING_ARMS = ["claude-native", "codex-native"] as const;
+export const SMART_ROUTING_ARMS = [
+  "claude-native",
+  "codex-native",
+  "antigravity-native",
+] as const;
+
+/** Minimum number of ready arms required for cross-harness Smart Routing. */
+export const MIN_SMART_ROUTING_ARMS = 2;
 
 /** Why Smart Routing is unavailable, in the shape the notice needs. */
 export type SmartRoutingUnavailableCause =
@@ -91,16 +97,27 @@ export function smartRoutingUnavailableReason(inputs: {
   unreadyHarnesses: readonly string[];
   notGatewayBackedHarnesses?: readonly string[];
   externalRoutingAvailable?: boolean;
+  ossRoutingAvailable?: boolean;
 }): SmartRoutingUnavailableCause | null {
   if (!inputs.routingEnabled) return { kind: "routing-disabled" };
-  if (inputs.externalRoutingAvailable === false) return { kind: "external-router-required" };
+  if (inputs.externalRoutingAvailable === false && inputs.ossRoutingAvailable !== true) {
+    return { kind: "external-router-required" };
+  }
   if (!inputs.wrappersRegistered) return { kind: "wrappers-missing" };
-  if (inputs.unreadyHarnesses.length > 0) {
+  const unreadySet = new Set(inputs.unreadyHarnesses);
+  const readyHarnesses = SMART_ROUTING_ARMS.filter((harness) => !unreadySet.has(harness));
+  if (readyHarnesses.length < MIN_SMART_ROUTING_ARMS) {
     return { kind: "harnesses-unready", harnesses: [...inputs.unreadyHarnesses] };
   }
-  const notBacked = inputs.notGatewayBackedHarnesses ?? [];
-  if (notBacked.length > 0) {
-    return { kind: "not-gateway-backed", harnesses: [...notBacked] };
+  if (inputs.ossRoutingAvailable !== true) {
+    const notBackedSet = new Set(inputs.notGatewayBackedHarnesses ?? []);
+    const unbackedReady = readyHarnesses.filter((harness) => notBackedSet.has(harness));
+    if (
+      readyHarnesses.length - unbackedReady.length < MIN_SMART_ROUTING_ARMS &&
+      unbackedReady.length > 0
+    ) {
+      return { kind: "not-gateway-backed", harnesses: unbackedReady };
+    }
   }
   return null;
 }

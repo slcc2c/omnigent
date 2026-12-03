@@ -39,31 +39,54 @@ describe("smartRoutingUnavailableReason", () => {
     ).toEqual({ kind: "wrappers-missing" });
   });
 
-  it("names the arms that aren't ready", () => {
+  it("is null when at least two arms are ready even if antigravity-native is unready", () => {
+    expect(
+      smartRoutingUnavailableReason({
+        routingEnabled: true,
+        wrappersRegistered: true,
+        unreadyHarnesses: ["antigravity-native"],
+      }),
+    ).toBeNull();
+  });
+
+  it("names the arms that aren't ready when fewer than two remain", () => {
     expect(
       smartRoutingUnavailableReason({
         routingEnabled: true,
         wrappersRegistered: true,
         unreadyHarnesses: SMART_ROUTING_ARMS,
       }),
-    ).toEqual({ kind: "harnesses-unready", harnesses: ["claude-native", "codex-native"] });
+    ).toEqual({
+      kind: "harnesses-unready",
+      harnesses: ["claude-native", "codex-native", "antigravity-native"],
+    });
   });
 
-  it("names the arms the host doesn't back with the gateway", () => {
+  it("names the ready arms the host doesn't back with the gateway when external-only", () => {
     expect(
       smartRoutingUnavailableReason({
         routingEnabled: true,
         wrappersRegistered: true,
-        unreadyHarnesses: [],
+        unreadyHarnesses: ["antigravity-native"],
         notGatewayBackedHarnesses: ["codex-native"],
       }),
     ).toEqual({ kind: "not-gateway-backed", harnesses: ["codex-native"] });
   });
 
-  // Picking the harness is the external router's job. A deployment whose only
-  // source is the built-in judge keeps per-harness routing and loses this row,
-  // and it says so rather than blaming the host.
-  it("reports the missing external router, gateway backing notwithstanding", () => {
+  it("allows top-level Smart Routing when OSS judge is available even without external router", () => {
+    expect(
+      smartRoutingUnavailableReason({
+        routingEnabled: true,
+        wrappersRegistered: true,
+        unreadyHarnesses: [],
+        notGatewayBackedHarnesses: SMART_ROUTING_ARMS,
+        externalRoutingAvailable: false,
+        ossRoutingAvailable: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("reports missing router when both external and OSS routers are unavailable", () => {
     expect(
       smartRoutingUnavailableReason({
         routingEnabled: true,
@@ -71,6 +94,7 @@ describe("smartRoutingUnavailableReason", () => {
         unreadyHarnesses: [],
         notGatewayBackedHarnesses: [],
         externalRoutingAvailable: false,
+        ossRoutingAvailable: false,
       }),
     ).toEqual({ kind: "external-router-required" });
   });
@@ -126,9 +150,8 @@ describe("smartRoutingUnavailableReason", () => {
     ).toEqual({ kind: "external-router-required" });
   });
 
-  // The built-in judge does not cover an off-gateway arm here — it can't pick
-  // the harness — so the gateway cause stands even with the judge configured.
-  it("still reports an off-gateway arm with the external router present", () => {
+  // External-only deployments still require at least two gateway-backed ready arms.
+  it("still reports off-gateway arms when external-only leaves fewer than two backed", () => {
     expect(
       smartRoutingUnavailableReason({
         routingEnabled: true,
@@ -136,21 +159,28 @@ describe("smartRoutingUnavailableReason", () => {
         unreadyHarnesses: [],
         notGatewayBackedHarnesses: SMART_ROUTING_ARMS,
         externalRoutingAvailable: true,
+        ossRoutingAvailable: false,
       }),
-    ).toEqual({ kind: "not-gateway-backed", harnesses: ["claude-native", "codex-native"] });
+    ).toEqual({
+      kind: "not-gateway-backed",
+      harnesses: ["claude-native", "codex-native", "antigravity-native"],
+    });
   });
 
   // An arm that isn't installed can't have an inference config to judge, so
-  // "set up the CLI" is the actionable line.
-  it("reports an unready arm ahead of a non-gateway-backed one", () => {
+  // "set up the CLI" is the actionable line when fewer than two arms are ready.
+  it("reports unready arms ahead of non-gateway-backed ones when fewer than two are ready", () => {
     expect(
       smartRoutingUnavailableReason({
         routingEnabled: true,
         wrappersRegistered: true,
-        unreadyHarnesses: ["claude-native"],
+        unreadyHarnesses: ["claude-native", "antigravity-native"],
         notGatewayBackedHarnesses: ["codex-native"],
       }),
-    ).toEqual({ kind: "harnesses-unready", harnesses: ["claude-native"] });
+    ).toEqual({
+      kind: "harnesses-unready",
+      harnesses: ["claude-native", "antigravity-native"],
+    });
   });
 
   it("reports routing being off ahead of the gateway backing", () => {
@@ -238,7 +268,7 @@ describe("smartRoutingDroppedMessage", () => {
 
   it("blames registration when a wrapper agent is missing", () => {
     expect(smartRoutingDroppedMessage({ kind: "wrappers-missing" }, context)).toBe(
-      "Smart Routing needs the Claude Code and Codex agents registered on this server — switched to Claude Code.",
+      "Smart Routing needs the Claude Code, Codex and Antigravity agents registered on this server — switched to Claude Code.",
     );
   });
 
