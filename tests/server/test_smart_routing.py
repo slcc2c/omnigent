@@ -4100,3 +4100,40 @@ async def test_auto_native_routing_includes_antigravity_native_arm() -> None:
         "Orchestrator (Neon)",
         "Gemini 4 Neon (High)",
     ]
+
+
+def test_escalation_target_model_ratchets_upward_only_on_high_reasoning_triggers() -> None:
+    from omnigent.runner.subagent_routing import ROUTING_AUTO_MODEL_LABEL_KEY
+    from omnigent.server.smart_routing import (
+        escalation_target_model,
+        is_high_reasoning_trigger,
+        is_router_owned_model,
+    )
+
+    models = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+    assert is_high_reasoning_trigger("/plan the migration") is True
+    assert is_high_reasoning_trigger("thanks, now run pytest") is False
+
+    assert is_router_owned_model(
+        "claude-haiku-5-5", {ROUTING_AUTO_MODEL_LABEL_KEY: "claude-haiku-5-5"}
+    )
+    assert not is_router_owned_model(
+        "claude-sonnet-5-5", {ROUTING_AUTO_MODEL_LABEL_KEY: "claude-haiku-5-5"}
+    )
+    assert not is_router_owned_model("claude-haiku-5-5", {})
+
+    # Escalates from low/mid tier to top tier on high-reasoning trigger.
+    assert (
+        escalation_target_model("claude-haiku-5-5", models, message="/plan the refactor")
+        == "claude-opus-5-5"
+    )
+    assert (
+        escalation_target_model("claude-sonnet-5-5", models, message="please red-team this design")
+        == "claude-opus-5-5"
+    )
+    # Ordinary follow-up preserves current model.
+    assert (
+        escalation_target_model("claude-haiku-5-5", models, message="looks good, continue") is None
+    )
+    # Already at top tier: no escalation.
+    assert escalation_target_model("claude-opus-5-5", models, message="/plan next steps") is None

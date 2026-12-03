@@ -648,6 +648,62 @@ _HIGH_REASONING_TRIGGERS = re.compile(
 )
 
 
+def is_high_reasoning_trigger(message: str) -> bool:
+    """Return whether *message* explicitly requests high-reasoning planning or critique."""
+    return bool(message and _HIGH_REASONING_TRIGGERS.search(message))
+
+
+def is_router_owned_model(
+    model_override: str | None,
+    labels: Mapping[str, str] | None,
+) -> bool:
+    """Return True when *model_override* still matches the router-stamped auto model."""
+    if not model_override or not labels:
+        return False
+    from omnigent.runner.subagent_routing import ROUTING_AUTO_MODEL_LABEL_KEY
+
+    return labels.get(ROUTING_AUTO_MODEL_LABEL_KEY) == model_override
+
+
+def is_strictly_higher_model(
+    current_model: str,
+    candidate_model: str,
+    ordered_models: Sequence[str],
+) -> bool:
+    """Return True when *candidate_model* ranks strictly above *current_model*."""
+    prefixes = routing_settings().model_prefixes
+    if _bare_id(candidate_model, prefixes) == _bare_id(current_model, prefixes):
+        return False
+    current_key = _model_sort_key(current_model)
+    candidate_key = _model_sort_key(candidate_model)
+    if current_key is not None and candidate_key is not None:
+        return candidate_key > current_key
+    bare_ordered = [_bare_id(model, prefixes) for model in ordered_models]
+    cur_bare = _bare_id(current_model, prefixes)
+    cand_bare = _bare_id(candidate_model, prefixes)
+    if cur_bare in bare_ordered and cand_bare in bare_ordered:
+        return bare_ordered.index(cand_bare) > bare_ordered.index(cur_bare)
+    return False
+
+
+def escalation_target_model(
+    current_model: str,
+    candidate_models: Sequence[str],
+    *,
+    message: str,
+) -> str | None:
+    """Return the harness's top reasoning model when *message* should escalate upward."""
+    if not is_high_reasoning_trigger(message) or not candidate_models:
+        return None
+    ordered = sort_models_cheapest_first(candidate_models)
+    if not ordered:
+        return None
+    top_model = ordered[-1]
+    if not is_strictly_higher_model(current_model, top_model, ordered):
+        return None
+    return top_model
+
+
 def _apply_high_reasoning_floor(
     message: str, model: str, rationale: str, models: list[str]
 ) -> tuple[str, str]:
