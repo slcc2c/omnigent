@@ -85,35 +85,53 @@ def persist_antigravity_catalog(catalog: Mapping[str, object]) -> None:
         _logger.debug("could not persist the agy model catalog", exc_info=True)
 
 
-def cached_antigravity_catalog_rows() -> list[dict[str, object]]:
+def cached_antigravity_catalog_rows(*, filter_quota: bool = True) -> list[dict[str, object]]:
     """Return cached agy model rows, falling back to a live RPC probe if empty.
 
+    When *filter_quota* is True, proactively excludes models whose cached
+    ``RetrieveUserQuotaSummary`` bucket reports ``remainingFraction == 0``.
     Never raises; returns an empty list when neither cache nor a live agy RPC
     server can supply rows.
     """
+    rows: list[dict[str, object]] = []
     try:
         from omnigent.models.model_catalog_store import read_catalog
 
         cached = read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
         if cached:
-            return [dict(row) for row in cached if isinstance(row, Mapping)]
+            rows = [dict(row) for row in cached if isinstance(row, Mapping)]
     except Exception:
         _logger.debug("could not read cached agy model catalog", exc_info=True)
 
-    try:
-        from omnigent.harnesses.antigravity_native.rpc import (
-            _candidate_agy_rpc_ports,
-            get_available_models,
-        )
+    if not rows:
+        try:
+            from omnigent.harnesses.antigravity_native.rpc import (
+                _candidate_agy_rpc_ports,
+                get_available_models,
+            )
 
-        ports = _candidate_agy_rpc_ports()
-        if not ports:
+            ports = _candidate_agy_rpc_ports()
+            if ports:
+                catalog = get_available_models(ports[0])
+                rows = catalog_rows(catalog)
+                if rows:
+                    persist_antigravity_catalog(catalog)
+        except Exception:
+            _logger.debug("live agy model catalog probe failed", exc_info=True)
             return []
-        catalog = get_available_models(ports[0])
-        rows = catalog_rows(catalog)
-        if rows:
-            persist_antigravity_catalog(catalog)
-        return rows
-    except Exception:
-        _logger.debug("live agy model catalog probe failed", exc_info=True)
-        return []
+
+    if filter_quota and rows:
+        try:
+            from omnigent.harnesses.antigravity_native.rpc import (
+                filter_exhausted_models_by_quota,
+                get_cached_quota_summary,
+            )
+
+            quota = get_cached_quota_summary()
+            if quota:
+                ids = [str(row.get("id") or "") for row in rows]
+                allowed = set(filter_exhausted_models_by_quota(ids, quota))
+                rows = [row for row in rows if str(row.get("id") or "") in allowed]
+        except Exception:
+            _logger.debug("agy quota filtering failed; keeping unfiltered rows", exc_info=True)
+    return rows
