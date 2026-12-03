@@ -67,8 +67,9 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlparse
@@ -98,6 +99,7 @@ _METHOD_HANDLE_CASCADE_USER_INTERACTION = "HandleCascadeUserInteraction"
 _METHOD_SEND_USER_CASCADE_MESSAGE = "SendUserCascadeMessage"
 _METHOD_START_CASCADE = "StartCascade"
 _METHOD_GET_AVAILABLE_MODELS = "GetAvailableModels"
+_METHOD_RETRIEVE_USER_QUOTA_SUMMARY = "RetrieveUserQuotaSummary"
 _METHOD_GET_ALL_CASCADE_TRAJECTORIES = "GetAllCascadeTrajectories"
 _METHOD_STREAM_AGENT_STATE_UPDATES = "StreamAgentStateUpdates"
 
@@ -941,6 +943,185 @@ def get_available_models(port: int) -> dict[str, object]:
     # future agy ever drops the envelope (defensive — keeps callers working).
     inner = body.get("response")
     return inner if isinstance(inner, dict) else body
+
+
+_QUOTA_CACHE_TTL_S: float = 120.0
+_QUOTA_CACHE_LOCK = threading.Lock()
+_QUOTA_CACHE: dict[str, tuple[float, dict[str, object] | None]] = {}
+
+_GEMINI_BUCKET_TOKENS = (
+    "gemini",
+    "hydrogen",
+    "argon",
+    "neon",
+    "carbon",
+    "flash",
+    "pro",
+    "model_placeholder",
+    "orchestrator",
+)
+_THIRD_PARTY_BUCKET_TOKENS = (
+    "claude",
+    "anthropic",
+    "third_party",
+    "3p",
+    "gpt",
+    "openai",
+)
+
+
+def retrieve_user_quota_summary(port: int) -> dict[str, object]:
+    """Fetch agy user quota buckets from ``RetrieveUserQuotaSummary``."""
+    url = _rpc_url(port, _METHOD_RETRIEVE_USER_QUOTA_SUMMARY)
+    _assert_loopback_url(url)
+    with _sync_client(_PROBE_TIMEOUT_S) as client:
+        response = client.post(
+            url,
+            headers=_rpc_headers(port),
+            content=b"{}",
+        )
+    response.raise_for_status()
+    body = response.json()
+    if not isinstance(body, dict):
+        return {}
+    inner = body.get("response")
+    return inner if isinstance(inner, dict) else body
+
+
+def clear_quota_summary_cache() -> None:
+    """Clear the in-memory ``RetrieveUserQuotaSummary`` probe cache."""
+    with _QUOTA_CACHE_LOCK:
+        _QUOTA_CACHE.clear()
+
+
+def get_cached_quota_summary(
+    port: int | None = None,
+    *,
+    ttl_s: float = _QUOTA_CACHE_TTL_S,
+    now: float | None = None,
+) -> dict[str, object] | None:
+    """Return a cached ``RetrieveUserQuotaSummary`` payload, failing open on any error."""
+    current = time.monotonic() if now is None else now
+    cache_key = str(port) if port is not None else "auto"
+    with _QUOTA_CACHE_LOCK:
+        cached = _QUOTA_CACHE.get(cache_key)
+        if cached is not None and cached[0] > current:
+            return cached[1]
+    target_port = port
+    if target_port is None:
+        try:
+            ports = _candidate_agy_rpc_ports()
+            target_port = ports[0] if ports else None
+        except Exception:
+            target_port = None
+    summary: dict[str, object] | None = None
+    if target_port is not None:
+        try:
+            summary = retrieve_user_quota_summary(target_port)
+        except Exception:
+            _logger.debug("agy RetrieveUserQuotaSummary failed on port=%s", target_port)
+            summary = None
+    with _QUOTA_CACHE_LOCK:
+        _QUOTA_CACHE[cache_key] = (current + max(1.0, ttl_s), summary)
+    return summary
+
+
+def _remaining_fraction(entry: Mapping[str, object]) -> float | None:
+    for key in ("remainingFraction", "remaining_fraction"):
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    nested = entry.get("quotaInfo") or entry.get("quota_info")
+    if isinstance(nested, Mapping):
+        return _remaining_fraction(nested)
+    return None
+
+
+def _collect_quota_entries(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
+    entries: list[Mapping[str, object]] = []
+    for key in (
+        "buckets",
+        "quotaBuckets",
+        "quota_buckets",
+        "modelQuotaBuckets",
+        "model_quota_buckets",
+        "userQuotaBuckets",
+        "user_quota_buckets",
+        "groups",
+        "models",
+    ):
+        val = payload.get(key)
+        if isinstance(val, list):
+            entries.extend(item for item in val if isinstance(item, Mapping))
+        elif isinstance(val, Mapping):
+            entries.extend(item for item in val.values() if isinstance(item, Mapping))
+    return entries
+
+
+def _is_gemini_model_label(label: str) -> bool:
+    lowered = label.lower()
+    return any(tok in lowered for tok in _GEMINI_BUCKET_TOKENS)
+
+
+def filter_exhausted_models_by_quota(
+    models: Sequence[str],
+    quota_summary: Mapping[str, object] | None,
+) -> list[str]:
+    """Exclude models whose quota bucket reports ``remainingFraction == 0``."""
+    if not models or not quota_summary:
+        return list(models)
+    entries = _collect_quota_entries(quota_summary)
+    if not entries:
+        return list(models)
+
+    exhausted_gemini = False
+    exhausted_3p = False
+    exhausted_names: set[str] = set()
+    for entry in entries:
+        fraction = _remaining_fraction(entry)
+        if fraction is None or fraction > 0.0:
+            continue
+        labels: list[str] = []
+        for field in (
+            "modelId",
+            "model_id",
+            "model",
+            "displayName",
+            "display_name",
+            "bucketId",
+            "bucket_id",
+            "groupId",
+            "group_id",
+            "name",
+            "label",
+            "pool",
+            "family",
+        ):
+            raw = entry.get(field)
+            if isinstance(raw, str) and raw.strip():
+                labels.append(raw.strip().lower())
+                exhausted_names.add(raw.strip().lower())
+        joined = " ".join(labels)
+        if any(tok in joined for tok in _THIRD_PARTY_BUCKET_TOKENS):
+            exhausted_3p = True
+        if any(tok in joined for tok in _GEMINI_BUCKET_TOKENS):
+            exhausted_gemini = True
+
+    if not exhausted_gemini and not exhausted_3p and not exhausted_names:
+        return list(models)
+
+    filtered: list[str] = []
+    for model in models:
+        lowered = model.lower()
+        if lowered in exhausted_names:
+            continue
+        is_gemini = _is_gemini_model_label(model)
+        if exhausted_gemini and is_gemini:
+            continue
+        if exhausted_3p and not is_gemini:
+            continue
+        filtered.append(model)
+    return filtered
 
 
 def get_all_cascade_trajectories(port: int) -> dict[str, object]:
