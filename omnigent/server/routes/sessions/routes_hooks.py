@@ -1979,6 +1979,7 @@ def register_hooks_routes(
         from omnigent.server.routes._sessions.orchestration import (
             _native_turn_catalog,
             _publish_routed_model,
+            _stamp_routing_auto_model_label,
             _stamp_routing_decision_label,
             _unavailable_routing_card,
         )
@@ -2058,6 +2059,7 @@ def register_hooks_routes(
                     session_id,
                     model_override=model,
                 )
+                await _stamp_routing_auto_model_label(session_id, conversation_store, model)
             except (OSError, ValueError):
                 _logger.warning(
                     "route-turn: could not pin model_override for session=%s",
