@@ -8657,10 +8657,21 @@ async def _forward_event_to_runner(
                     )
                 except Exception:  # noqa: BLE001 — an unreadable parent means no inherited host
                     _logger.debug("routing: could not read parent for session=%s", session_id)
-            _auto_backed = _gateway_backed(
-                await _session_routing_host(conv, host_store, _auto_parent),
-                _AUTO_ROUTING_HARNESSES,
+            _auto_host = await _session_routing_host(conv, host_store, _auto_parent)
+            _auto_candidates: tuple[str, ...] = _AUTO_ROUTING_HARNESSES
+            _auto_readiness = (
+                getattr(_auto_host, "configured_harnesses", None)
+                if _auto_host is not None
+                else None
             )
+            if (
+                isinstance(_auto_readiness, Mapping)
+                and "antigravity-native" in _auto_readiness
+                and _auto_readiness["antigravity-native"] not in _NATIVE_UNAVAILABLE_READINESS
+                and _oss_routing_available()
+            ):
+                _auto_candidates = (*_AUTO_ROUTING_HARNESSES, "antigravity-native")
+            _auto_backed = _gateway_backed(_auto_host, _auto_candidates)
             # For a forced-auto child, route against the parent's catalog (full
             # spawnable-worker map) rather than the child's leaf "self" catalog.
             _auto_harness, _auto_model, _auto_verdict, _auto_error = await route_session_harness(
@@ -8668,6 +8679,7 @@ async def _forward_event_to_runner(
                 session_id=session_id,
                 catalog_session_id=conv.parent_conversation_id,
                 runner_client=runner_client,
+                harness_candidates=_auto_candidates,
                 gateway_backed=_auto_backed,
                 allow_static_fallback=_auto_backed,
             )
@@ -12883,32 +12895,28 @@ async def _resolve_native_smart_routing(
         to another user.
     """
     from omnigent.server.smart_routing import (
-        AUTO_NATIVE_ROUTING_HARNESSES,
         models_in_family,
         route_session_harness,
     )
 
     host = await _routing_host_for_create(body, request, user_id)
-    # Both arms must be gateway-backed before the WORKSPACE router may choose
-    # between them: an arm off the gateway cannot run its picks, and the pick is
-    # made after the create commits, so there is no safe half-menu. That only
-    # ends the create when the built-in judge is unavailable too — it names
-    # models from each arm's own pre-launch catalog, which every arm can run.
-    ungatewayed = _ungatewayed_native_harnesses(host, AUTO_NATIVE_ROUTING_HARNESSES)
-    if ungatewayed and not _oss_routing_available():
-        return None, None, None, _ungatewayed_auto_routing_error(ungatewayed)
-    backed = not ungatewayed
     installed = _installed_native_harnesses(host)
     if not installed:
         return None, None, None, _no_native_candidate_error(host)
 
-    # Choosing BETWEEN native panes belongs to the workspace router: its menu is
-    # what ranks two CLIs against one task, and the pick is baked into the
-    # terminal launch. With no external router usable, this create keeps the
-    # default pane and routes only its model with the built-in judge — a normal
-    # Smart Routing session, minus the harness half — instead of declining.
-    judge_only = not _external_router_usable()
-    candidates = (installed[0],) if judge_only else installed
+    # Check gateway backing on the installed arms actually on offer. When the
+    # built-in OSS judge is available it routes off-gateway harnesses using
+    # each arm's own pre-launch catalog.
+    ungatewayed = _ungatewayed_native_harnesses(host, installed)
+    if ungatewayed and not _oss_routing_available():
+        return None, None, None, _ungatewayed_auto_routing_error(ungatewayed)
+    backed = not ungatewayed
+
+    # Route across all ready harnesses whenever >= 2 arms are installed (using
+    # either the external router or the built-in OSS judge). Fall back to
+    # single-arm model-only routing only when fewer than 2 native CLIs are ready.
+    single_arm = len(installed) < 2
+    candidates: Sequence[str] = (installed[0],) if single_arm else installed
     harness, model, verdict, error = await route_session_harness(
         body.smart_routing_message or "",
         harness_candidates=candidates,
@@ -12916,7 +12924,7 @@ async def _resolve_native_smart_routing(
         gateway_backed=backed,
         allow_static_fallback=backed,
     )
-    if judge_only:
+    if single_arm:
         kept = native_coding_agent_for_harness(candidates[0])
         kept_name = kept.agent_name if kept is not None else None
         if model is None or verdict is None:
@@ -12927,21 +12935,13 @@ async def _resolve_native_smart_routing(
                 error or "Routing unavailable; using the default native harness.",
             )
         if not models_in_family(candidates[0], [model]):
-            # One pane on offer, so the seam resolves any pick onto it — and an
-            # out-of-family model would reach the launch as a ``--model`` this
-            # CLI cannot run. Keep the pane, pin nothing, say why.
             return (
                 kept_name,
                 None,
                 None,
                 f"Not applied: this {candidates[0]} session cannot run {model}.",
             )
-        return (
-            kept_name,
-            model,
-            {**verdict, "rationale": _judge_only_harness_note(candidates[0], verdict)},
-            None,
-        )
+        return kept_name, model, verdict, None
     native_agent = native_coding_agent_for_harness(harness) if harness is not None else None
     if native_agent is None:
         # Routing unavailable (or it named something that is not a native

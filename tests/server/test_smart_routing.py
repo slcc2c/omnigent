@@ -4029,3 +4029,74 @@ async def test_native_candidates_take_the_models_of_their_sdk_spelled_workers() 
         "claude-native": ["claude-haiku-5-5", "claude-opus-5-5"],
         "codex-native": ["gpt-5.4-mini", "gpt-6.2-sol"],
     }
+
+
+def test_sort_models_cheapest_first_places_orchestrator_neon_between_pro_and_gemini_4_neon() -> (
+    None
+):
+    from omnigent.server.smart_routing import sort_models_cheapest_first
+
+    shuffled = [
+        "Gemini 4 Carbon (High)",
+        "Gemini 4 Neon (High)",
+        "Gemini 4 Pro",
+        "Orchestrator (Neon)",
+        "Gemini 4 Argon (Medium)",
+        "Gemini 4 Neon (Medium)",
+        "Gemini 4 Hydrogen (Medium)",
+        "Gemini 3.5 Flash Lite",
+    ]
+    assert sort_models_cheapest_first(shuffled) == [
+        "Gemini 3.5 Flash Lite",
+        "Gemini 4 Hydrogen (Medium)",
+        "Gemini 4 Argon (Medium)",
+        "Gemini 4 Pro",
+        "Orchestrator (Neon)",
+        "Gemini 4 Neon (Medium)",
+        "Gemini 4 Neon (High)",
+        "Gemini 4 Carbon (High)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_auto_native_routing_includes_antigravity_native_arm() -> None:
+    from omnigent.server.smart_routing import AUTO_NATIVE_ROUTING_HARNESSES
+
+    assert AUTO_NATIVE_ROUTING_HARNESSES == (
+        "claude-native",
+        "codex-native",
+        "antigravity-native",
+    )
+    routing_client = FakeRoutingClient(
+        RoutingResult(
+            model="Orchestrator (Neon)",
+            rationale="balanced Gemini task",
+            harness="antigravity-native",
+        )
+    )
+    catalog = {
+        "claude-native": ["claude-sonnet-5-5"],
+        "codex-native": ["gpt-5.4-mini"],
+        "antigravity-native": [
+            "Gemini 4 Neon (High)",
+            "Orchestrator (Neon)",
+            "Gemini 3.5 Flash Lite",
+        ],
+    }
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=routing_client)):
+        harness, model, verdict, error = await route_session_harness(
+            "build a quick prototype",
+            harness_candidates=AUTO_NATIVE_ROUTING_HARNESSES,
+            catalog=catalog,
+            gateway_backed=False,
+            allow_static_fallback=False,
+        )
+
+    assert error is None
+    assert (harness, model) == ("antigravity-native", "Orchestrator (Neon)")
+    assert verdict is not None
+    assert routing_client.offered[0]["antigravity-native"] == [
+        "Gemini 3.5 Flash Lite",
+        "Orchestrator (Neon)",
+        "Gemini 4 Neon (High)",
+    ]
