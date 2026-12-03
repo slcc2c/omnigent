@@ -155,3 +155,24 @@ def test_resolve_agy_cli_model_slug_maps_cached_display_name(
     assert agy_catalog.resolve_agy_cli_model_slug("gemini 4 neon (high)") == "gemini-4-neon-high"
     assert agy_catalog.resolve_agy_cli_model_slug("gemini-4-neon-high") == "gemini-4-neon-high"
     assert agy_catalog.resolve_agy_cli_model_slug(None) is None
+
+
+def test_parse_agy_models_cli_output_handles_tab_delimited_piped_rows() -> None:
+    from omnigent.harnesses.antigravity_native.catalog import parse_agy_models_cli_output
+
+    raw = (
+        "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+        "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+    )
+    rows = parse_agy_models_cli_output(raw)
+    assert [row["id"] for row in rows] == [
+        "Gemini 4 Hydrogen (Low)",
+        "Gemini 4 Neon (High)",
+        "Orchestrator (Neon)",
+    ]
+    assert [row["cliSlug"] for row in rows] == [
+        "gemini-4-hydrogen-low",
+        "gemini-4-neon-high",
+        "gemini-pro-orchestrator-neon",
+    ]
