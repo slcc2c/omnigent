@@ -190,3 +190,128 @@ async def test_v1_status_exposes_active_cooldowns(client: httpx.AsyncClient) -> 
     assert row["harness_family"] == "claude"
     assert row["source"] == "turn_error"
     assert row["remaining_seconds"] > 0
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "You've hit your limit · resets Dec 5 at 3pm",
+        "You are out of extra usage until next week",
+        "Weekly limit reached for your plan",
+        "Your credit balance is too low to continue",
+        "Monthly spending limit exceeded",
+        "Codex stopped the goal: token budget reached.",
+        "Billing limit reached (insufficient_quota)",
+    ],
+)
+def test_is_rate_limit_error_detects_weekly_and_billing_phrases(message: str) -> None:
+    assert is_rate_limit_error(message) is True
+
+
+def test_parse_reset_timestamp_human_dates_up_to_seven_days() -> None:
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=UTC).timestamp()
+    ts = parse_reset_timestamp("You've hit your limit · resets Dec 5 at 3pm UTC", now=now)
+    assert ts is not None
+    expected = datetime(2026, 12, 5, 15, 0, tzinfo=UTC).timestamp()
+    assert ts == pytest.approx(expected)
+
+    # Year rollover: Dec 30 -> Jan 2 within 7-day horizon.
+    year_end = datetime(2026, 12, 30, 12, 0, tzinfo=UTC).timestamp()
+    ts_next_year = parse_reset_timestamp(
+        "Quota exhausted; resets Jan 2, 9:30 AM UTC", now=year_end
+    )
+    assert ts_next_year is not None
+    expected_next = datetime(2027, 1, 2, 9, 30, tzinfo=UTC).timestamp()
+    assert ts_next_year == pytest.approx(expected_next)
+
+    # Beyond 7-day horizon is ignored so caller falls back safely.
+    assert parse_reset_timestamp("Quota exhausted; resets Dec 20 at 3pm UTC", now=now) is None
+
+
+def test_global_scope_applies_across_hosts_and_persists_to_disk(tmp_path: Any) -> None:
+    import time
+
+    storage = tmp_path / "routing_cooldowns.json"
+    now = time.time()
+    tracker = RoutingCooldownTracker(storage_path=storage)
+    tracker.trip(
+        "host_a",
+        "claude",
+        reason="weekly limit",
+        source="turn_error",
+        ttl_seconds=3600,
+        global_scope=True,
+        now=now,
+    )
+    assert storage.is_file()
+
+    # Global cooldown blocks both host_a and host_b.
+    for host in ("host_a", "host_b"):
+        kept, skipped = tracker.filter_candidates(
+            host, ["claude-native", "codex-native"], now=now + 30
+        )
+        assert kept == ["codex-native"]
+        assert len(skipped) == 1 and skipped[0][0] == "claude"
+
+    # Fresh tracker instance reloads persisted entries and prunes expired ones.
+    reloaded = RoutingCooldownTracker(storage_path=storage)
+    assert reloaded.is_cooled_down("host_b", "claude", now=now + 60) is not None
+    assert reloaded.is_cooled_down("host_b", "claude", now=now + 3601) is None
+
+
+@pytest.mark.asyncio
+async def test_pinned_cooled_harness_appends_warning_to_rationale() -> None:
+    get_routing_cooldown_tracker().trip(
+        "host_pin",
+        "claude",
+        reason="weekly cap",
+        source="manual",
+        ttl_seconds=1800,
+        global_scope=True,
+    )
+    routing_client = _FakeRoutingClient(
+        RoutingResult(model="claude-sonnet-5-5", rationale="simple task", harness="claude-native")
+    )
+    with patch("omnigent.runtime._globals._caps", new=_FakeCaps(routing_client)):
+        harness, model, verdict, error = await route_session_harness(
+            "fix typo",
+            harness_candidates=("claude-native",),
+            catalog={"claude-native": ["claude-sonnet-5-5"]},
+            gateway_backed=False,
+            allow_static_fallback=False,
+            host_id="host_pin",
+        )
+    assert error is None
+    assert (harness, model) == ("claude-native", "claude-sonnet-5-5")
+    assert verdict is not None
+    assert "Warning: claude is currently rate-limited until " in verdict["rationale"]
+
+
+@pytest.mark.asyncio
+async def test_routing_cooldowns_rest_endpoints_set_list_and_clear(
+    client: httpx.AsyncClient,
+) -> None:
+    post_resp = await client.post(
+        "/v1/routing/cooldowns",
+        json={
+            "harness_family": "claude",
+            "duration_seconds": 900,
+            "reason": "weekly cap reached",
+        },
+    )
+    assert post_resp.status_code == 200, post_resp.text
+    created = post_resp.json()["cooldown"]
+    assert created["host"] == "*"
+    assert created["harness_family"] == "claude"
+    assert created["source"] == "manual"
+
+    list_resp = await client.get("/v1/routing/cooldowns")
+    assert list_resp.status_code == 200
+    assert len(list_resp.json()["cooldowns"]) == 1
+
+    del_resp = await client.delete("/v1/routing/cooldowns/claude")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["cleared"] == 1
+    assert del_resp.json()["cooldowns"] == []
