@@ -9240,6 +9240,7 @@ async def _maybe_trip_routing_cooldown(
             message=message,
             code=code,
             source=source,
+            global_scope=True,
         )
     except Exception:  # noqa: BLE001 — cooldown tracking must never disrupt error handling
         _logger.debug(
