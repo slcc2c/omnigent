@@ -4529,13 +4529,22 @@ class HostProcess:
                 _logger.warning("Antigravity model catalog unavailable", exc_info=True)
                 agy_rows = []
             if agy_rows:
+                from omnigent.models.model_override import validate_model_override
+
+                routable_agy: list[str] = []
+                for row in agy_rows:
+                    raw_id = row.get("id")
+                    if not isinstance(raw_id, str):
+                        continue
+                    try:
+                        routable_agy.append(validate_model_override(raw_id))
+                    except ValueError:
+                        continue
                 return HostModelOptionsResultFrame(
                     request_id=frame.request_id,
                     status="ok",
                     models=with_source(agy_rows),
-                    routable_models=[
-                        row["id"] for row in agy_rows if isinstance(row.get("id"), str)
-                    ],
+                    routable_models=routable_agy,
                 )
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
