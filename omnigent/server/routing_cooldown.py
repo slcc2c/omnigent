@@ -17,7 +17,9 @@ from typing import Any
 _logger = logging.getLogger(__name__)
 
 DEFAULT_COOLDOWN_SECONDS: float = 45 * 60.0
+DEFAULT_PROBE_INTERVAL_SECONDS: float = 4 * 3600.0
 COOLDOWN_ENV_VAR = "OMNIGENT_ROUTING_COOLDOWN_SECONDS"
+PROBE_INTERVAL_ENV_VAR = "OMNIGENT_ROUTING_COOLDOWN_PROBE_SECONDS"
 COOLDOWNS_PATH_ENV_VAR = "OMNIGENT_ROUTING_COOLDOWNS_PATH"
 _MAX_RESET_HORIZON_S: float = 7 * 24 * 3600.0
 _LOCAL_HOST_KEY = "local"
@@ -93,6 +95,18 @@ def default_cooldown_seconds() -> float:
     except ValueError:
         return DEFAULT_COOLDOWN_SECONDS
     return parsed if parsed > 0 else DEFAULT_COOLDOWN_SECONDS
+
+
+def default_probe_interval_seconds() -> float:
+    """Return the half-open re-probe interval for long cooldowns (default 4 hours)."""
+    raw = os.environ.get(PROBE_INTERVAL_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_PROBE_INTERVAL_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return DEFAULT_PROBE_INTERVAL_SECONDS
+    return parsed if parsed > 0 else DEFAULT_PROBE_INTERVAL_SECONDS
 
 
 def default_cooldowns_storage_path() -> Path | None:
@@ -185,6 +199,7 @@ class CooldownEntry:
     reason: str
     source: str
     tripped_at: float
+    last_probe_at: float | None = None
 
     def remaining_seconds(self, now: float | None = None) -> float:
         current = time.time() if now is None else now
@@ -194,7 +209,7 @@ class CooldownEntry:
         return datetime.fromtimestamp(self.expires_at, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def to_dict(self, now: float | None = None) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "host": self.host_key,
             "harness_family": self.harness_family,
             "reason": self.reason,
@@ -204,6 +219,9 @@ class CooldownEntry:
             "remaining_seconds": round(self.remaining_seconds(now), 1),
             "tripped_at": self.tripped_at,
         }
+        if self.last_probe_at is not None:
+            payload["last_probe_at"] = self.last_probe_at
+        return payload
 
 
 class RoutingCooldownTracker:
@@ -247,6 +265,7 @@ class RoutingCooldownTracker:
             if not isinstance(expires_at, (int, float)) or expires_at <= current:
                 continue
             tripped_at = item.get("tripped_at")
+            raw_probe = item.get("last_probe_at")
             loaded[(host, family)] = CooldownEntry(
                 host_key=host,
                 harness_family=family,
@@ -254,6 +273,7 @@ class RoutingCooldownTracker:
                 reason=str(item.get("reason") or "rate limited"),
                 source=str(item.get("source") or "persisted"),
                 tripped_at=float(tripped_at) if isinstance(tripped_at, (int, float)) else current,
+                last_probe_at=float(raw_probe) if isinstance(raw_probe, (int, float)) else None,
             )
         with self._lock:
             self._entries = loaded
@@ -318,15 +338,27 @@ class RoutingCooldownTracker:
         host_id: str | None,
         harness_family: str,
         *,
+        allow_half_open_probe: bool = False,
+        probe_interval_seconds: float | None = None,
         now: float | None = None,
     ) -> CooldownEntry | None:
-        """Return an active host-specific or global cooldown for *harness_family*, or ``None``."""
+        """Return an active host-specific or global cooldown for *harness_family*, or ``None``.
+
+        When *allow_half_open_probe* is True, a long cooldown (longer than the
+        probe interval) admits one half-open probe per interval so providers
+        self-heal automatically without manual clearing.
+        """
         current = time.time() if now is None else now
         host_key = self._host_key(host_id)
         keys = (
             [(host_key, harness_family), (GLOBAL_HOST_KEY, harness_family)]
             if host_key != GLOBAL_HOST_KEY
             else [(GLOBAL_HOST_KEY, harness_family)]
+        )
+        probe_interval = (
+            default_probe_interval_seconds()
+            if probe_interval_seconds is None
+            else probe_interval_seconds
         )
         with self._lock:
             mutated = False
@@ -338,6 +370,28 @@ class RoutingCooldownTracker:
                     del self._entries[key]
                     mutated = True
                     continue
+                if (
+                    allow_half_open_probe
+                    and probe_interval > 0
+                    and (entry.expires_at - entry.tripped_at) > probe_interval
+                    and (current - (entry.last_probe_at or entry.tripped_at)) >= probe_interval
+                ):
+                    self._entries[key] = CooldownEntry(
+                        host_key=entry.host_key,
+                        harness_family=entry.harness_family,
+                        expires_at=entry.expires_at,
+                        reason=entry.reason,
+                        source=entry.source,
+                        tripped_at=entry.tripped_at,
+                        last_probe_at=current,
+                    )
+                    self._save_to_disk_unlocked(now=current)
+                    _logger.info(
+                        "routing_cooldown: admitting half-open probe host=%s family=%s",
+                        entry.host_key,
+                        entry.harness_family,
+                    )
+                    return None
                 if mutated:
                     self._save_to_disk_unlocked(now=current)
                 return entry
@@ -432,7 +486,16 @@ class RoutingCooldownTracker:
         seen_skipped: set[str] = set()
         for harness in harnesses:
             family = harness_family(harness)
-            entry = self.is_cooled_down(host_id, family, now=now) if family is not None else None
+            entry = (
+                self.is_cooled_down(
+                    host_id,
+                    family,
+                    allow_half_open_probe=True,
+                    now=now,
+                )
+                if family is not None
+                else None
+            )
             if entry is not None and family is not None:
                 if family not in seen_skipped:
                     seen_skipped.add(family)
@@ -510,3 +573,28 @@ def maybe_trip_cooldown_from_error(
         global_scope=global_scope,
         now=now,
     )
+
+
+def maybe_clear_cooldown_on_success(
+    host_id: str | None,
+    harness: str | None,
+    *,
+    tracker: RoutingCooldownTracker | None = None,
+) -> int:
+    """Auto-clear any active host or global cooldown once a turn succeeds on *harness*."""
+    from omnigent.runner.subagent_routing import harness_family
+
+    family = harness_family(harness)
+    if family is None:
+        return 0
+    target_tracker = tracker or get_routing_cooldown_tracker()
+    cleared = target_tracker.clear(host_id=GLOBAL_HOST_KEY, harness_family=family)
+    if host_id:
+        cleared += target_tracker.clear(host_id=host_id, harness_family=family)
+    if cleared:
+        _logger.info(
+            "routing_cooldown: auto-cleared family=%s after successful turn (host=%s)",
+            family,
+            host_id or GLOBAL_HOST_KEY,
+        )
+    return cleared

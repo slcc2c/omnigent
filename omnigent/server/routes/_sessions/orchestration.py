@@ -9115,6 +9115,31 @@ async def _maybe_trip_routing_cooldown(
         )
 
 
+async def _maybe_clear_routing_cooldown(
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    conv: Conversation | None = None,
+) -> None:
+    """Auto-clear any active cooldown for the session's family after a successful turn."""
+    from omnigent.server.routing_cooldown import maybe_clear_cooldown_on_success
+
+    try:
+        target_conv = conv
+        if target_conv is None:
+            target_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if target_conv is None:
+            return
+        harness = _resolve_harness(target_conv)
+        maybe_clear_cooldown_on_success(target_conv.host_id, harness)
+    except Exception:  # noqa: BLE001 — recovery hook must never disrupt turn completion
+        _logger.debug(
+            "routing_cooldown: failed to auto-clear cooldown for session=%s",
+            session_id,
+            exc_info=True,
+        )
+
+
 async def _stamp_routing_auto_model_label(
     session_id: str,
     conversation_store: ConversationStore,
@@ -11016,6 +11041,11 @@ async def _relay_runner_stream_once(
                             # honor the completion and clear the disconnect cause.
                             # A genuine task failure keeps its sticky ``failed``
                             # (the guard only clears a ``runner_disconnected`` label).
+                            if status == "idle" and status_error is None and raw_response_id:
+                                await _maybe_clear_routing_cooldown(
+                                    session_id,
+                                    conversation_store,
+                                )
                             if (
                                 status == "idle"
                                 and _session_status_cache.get(session_id) == "failed"

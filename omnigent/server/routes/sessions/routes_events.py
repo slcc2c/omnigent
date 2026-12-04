@@ -3012,6 +3012,16 @@ def register_events_routes(
                 )
             elif status == "running" or recovered_from_failure:
                 await _persist_session_status_error_labels(session_id, None, conversation_store)
+            if status_error is None and (turn_completed or recovered_from_failure):
+                from omnigent.server.routes._sessions.orchestration import (
+                    _maybe_clear_routing_cooldown,
+                )
+
+                await _maybe_clear_routing_cooldown(
+                    session_id,
+                    conversation_store,
+                    conv=conv,
+                )
             _publish_status(
                 session_id,
                 status,
