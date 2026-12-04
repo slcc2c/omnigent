@@ -71,26 +71,28 @@ def test_persist_skips_an_empty_catalog(monkeypatch: pytest.MonkeyPatch, tmp_pat
 def test_cached_antigravity_catalog_rows_replays_store(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from omnigent.harnesses.antigravity_native.catalog import cached_antigravity_catalog_rows
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(agy_catalog, "_probe_agy_models_cli", list)
     persist_antigravity_catalog(_CATALOG)
 
-    rows = cached_antigravity_catalog_rows()
+    rows = agy_catalog.cached_antigravity_catalog_rows(filter_quota=False)
     assert [row["id"] for row in rows] == ["Gemini Flash", "Gemini Pro", "MODEL_PLACEHOLDER_M7"]
 
 
 def test_cached_antigravity_catalog_rows_falls_back_to_live_rpc(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
     from omnigent.harnesses.antigravity_native import rpc
-    from omnigent.harnesses.antigravity_native.catalog import cached_antigravity_catalog_rows
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(agy_catalog, "_probe_agy_models_cli", list)
     monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [52548])
     monkeypatch.setattr(rpc, "get_available_models", lambda _port: _CATALOG)
 
-    rows = cached_antigravity_catalog_rows()
+    rows = agy_catalog.cached_antigravity_catalog_rows(filter_quota=False)
     assert [row["id"] for row in rows] == ["Gemini Flash", "Gemini Pro", "MODEL_PLACEHOLDER_M7"]
     # Live probe persists for subsequent offline replays.
     stored = model_catalog_store.read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
@@ -147,8 +149,34 @@ def test_cached_antigravity_catalog_rows_falls_back_to_cli_and_persists(
         "Gemini 4 Hydrogen (Low)",
         "Gemini 4 Neon (High)",
     ]
-    stored = model_catalog_store.read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
+    stored = model_catalog_store.read_catalog(
+        CATALOG_HARNESS, agy_catalog.antigravity_cli_catalog_fingerprint()
+    )
     assert stored is not None and len(stored) == 2
+
+
+def test_persist_rpc_catalog_does_not_clobber_cli_slug_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cli_rows = agy_catalog.parse_agy_models_cli_output(
+        "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+    )
+    monkeypatch.setattr(agy_catalog, "_probe_agy_models_cli", lambda: cli_rows)
+
+    first = agy_catalog.cached_antigravity_catalog_rows(filter_quota=False)
+    assert [row["id"] for row in first] == ["gemini-4-hydrogen-low", "gemini-4-carbon-high"]
+
+    # Live RPC pane persists display-name rows under available-models-v2.
+    persist_antigravity_catalog(_CATALOG)
+
+    # Subsequent reads still return the slug-keyed CLI catalog without re-probing.
+    monkeypatch.setattr(agy_catalog, "_probe_agy_models_cli", list)
+    second = agy_catalog.cached_antigravity_catalog_rows(filter_quota=False)
+    assert [row["id"] for row in second] == ["gemini-4-hydrogen-low", "gemini-4-carbon-high"]
 
 
 def test_resolve_agy_cli_model_slug_maps_cached_display_name(
