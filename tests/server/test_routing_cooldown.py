@@ -315,3 +315,84 @@ async def test_routing_cooldowns_rest_endpoints_set_list_and_clear(
     assert del_resp.status_code == 200
     assert del_resp.json()["cleared"] == 1
     assert del_resp.json()["cooldowns"] == []
+
+
+def test_auto_clear_on_success_removes_global_and_host_cooldowns() -> None:
+    from omnigent.server.routing_cooldown import maybe_clear_cooldown_on_success
+
+    tracker = RoutingCooldownTracker()
+    tracker.trip("host_a", "claude", reason="weekly cap", ttl_seconds=7200, global_scope=True)
+    tracker.trip("host_a", "claude", reason="local 429", ttl_seconds=1800)
+    assert tracker.is_cooled_down("host_a", "claude") is not None
+
+    cleared = maybe_clear_cooldown_on_success("host_a", "claude-native", tracker=tracker)
+    assert cleared == 2
+    assert tracker.is_cooled_down("host_a", "claude") is None
+    assert tracker.is_cooled_down("host_b", "claude") is None
+
+
+def test_half_open_probe_admits_single_probe_after_interval_on_long_cooldown() -> None:
+    from omnigent.server.routing_cooldown import (
+        DEFAULT_PROBE_INTERVAL_SECONDS,
+        maybe_clear_cooldown_on_success,
+    )
+
+    tracker = RoutingCooldownTracker()
+    now = 1_800_000_000.0
+    # 3-day weekly cap (> 4h probe interval)
+    tracker.trip(
+        "host_a",
+        "claude",
+        reason="weekly limit",
+        ttl_seconds=3 * 24 * 3600,
+        global_scope=True,
+        now=now,
+    )
+
+    # Before 4h: stays blocked.
+    kept, skipped = tracker.filter_candidates(
+        "host_a",
+        ["claude-native", "codex-native"],
+        now=now + DEFAULT_PROBE_INTERVAL_SECONDS - 60,
+    )
+    assert kept == ["codex-native"]
+    assert len(skipped) == 1
+
+    # At 4h: admits exactly ONE half-open probe.
+    probe_time = now + DEFAULT_PROBE_INTERVAL_SECONDS + 1
+    kept_probe, skipped_probe = tracker.filter_candidates(
+        "host_a", ["claude-native", "codex-native"], now=probe_time
+    )
+    assert kept_probe == ["claude-native", "codex-native"]
+    assert skipped_probe == []
+
+    # Concurrent session 10s later stays gated until the next probe interval.
+    kept_concurrent, skipped_concurrent = tracker.filter_candidates(
+        "host_b", ["claude-native", "codex-native"], now=probe_time + 10
+    )
+    assert kept_concurrent == ["codex-native"]
+    assert len(skipped_concurrent) == 1
+
+    # When the probe succeeds, auto-clear closes the circuit completely.
+    assert maybe_clear_cooldown_on_success("host_a", "claude-native", tracker=tracker) == 1
+    assert tracker.active_cooldowns(now=probe_time + 20) == []
+
+
+def test_short_cooldown_expires_without_premature_half_open_probe() -> None:
+    tracker = RoutingCooldownTracker()
+    now = 1_800_000_000.0
+    # 45m cooldown (<= 4h probe interval)
+    tracker.trip("host_a", "claude", reason="429", ttl_seconds=2700, now=now)
+
+    kept, skipped = tracker.filter_candidates(
+        "host_a", ["claude-native", "codex-native"], now=now + 2600
+    )
+    assert kept == ["codex-native"]
+    assert len(skipped) == 1
+
+    # Auto-expires cleanly after 2700s.
+    kept_after, skipped_after = tracker.filter_candidates(
+        "host_a", ["claude-native", "codex-native"], now=now + 2701
+    )
+    assert kept_after == ["claude-native", "codex-native"]
+    assert skipped_after == []
