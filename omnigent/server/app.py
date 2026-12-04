@@ -4277,6 +4277,81 @@ def create_app(
             ],
         }
 
+    @app.get("/v1/routing/cooldowns")
+    async def list_routing_cooldowns(host_id: str | None = None) -> dict[str, Any]:
+        """List active Smart Routing provider cooldowns."""
+        from omnigent.server.routing_cooldown import get_routing_cooldown_tracker
+
+        entries = get_routing_cooldown_tracker().active_cooldowns(host_id=host_id)
+        return {"cooldowns": [entry.to_dict() for entry in entries]}
+
+    @app.post("/v1/routing/cooldowns")
+    async def set_routing_cooldown(request: Request) -> dict[str, Any]:
+        """Manually mute a provider family from Smart Routing until expiry."""
+        from fastapi import HTTPException
+
+        from omnigent.server.routing_cooldown import (
+            GLOBAL_HOST_KEY,
+            get_routing_cooldown_tracker,
+        )
+
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="request body must be a JSON object")
+        raw_family = body.get("harness_family")
+        family = raw_family.strip().lower() if isinstance(raw_family, str) else ""
+        if not family:
+            raise HTTPException(status_code=400, detail="harness_family is required")
+        raw_host = body.get("host_id")
+        host_id = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else None
+        raw_duration = body.get("duration_seconds")
+        ttl_seconds: float | None = None
+        if raw_duration is not None:
+            if not isinstance(raw_duration, (int, float)) or raw_duration <= 0:
+                raise HTTPException(
+                    status_code=400, detail="duration_seconds must be a positive number"
+                )
+            ttl_seconds = float(raw_duration)
+        raw_expires = body.get("expires_at")
+        expires_at: float | None = None
+        if raw_expires is not None:
+            if not isinstance(raw_expires, (int, float)):
+                raise HTTPException(
+                    status_code=400, detail="expires_at must be an epoch timestamp"
+                )
+            expires_at = float(raw_expires)
+        reason = str(body.get("reason") or "manually muted")[:240]
+        tracker = get_routing_cooldown_tracker()
+        entry = tracker.trip(
+            host_id or GLOBAL_HOST_KEY,
+            family,
+            reason=reason,
+            source="manual",
+            ttl_seconds=ttl_seconds,
+            expires_at=expires_at,
+            global_scope=host_id is None,
+        )
+        return {
+            "cooldown": entry.to_dict(),
+            "cooldowns": [item.to_dict() for item in tracker.active_cooldowns()],
+        }
+
+    @app.delete("/v1/routing/cooldowns/{harness_family}")
+    async def clear_routing_cooldown(
+        harness_family: str,
+        host_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Clear a provider family cooldown (or ``all`` to clear every active cooldown)."""
+        from omnigent.server.routing_cooldown import get_routing_cooldown_tracker
+
+        tracker = get_routing_cooldown_tracker()
+        target_family = None if harness_family.strip().lower() == "all" else harness_family.strip()
+        cleared = tracker.clear(host_id=host_id, harness_family=target_family)
+        return {
+            "cleared": cleared,
+            "cooldowns": [item.to_dict() for item in tracker.active_cooldowns()],
+        }
+
     @app.get(
         "/v1/branding/logo/{variant}",
         response_class=Response,

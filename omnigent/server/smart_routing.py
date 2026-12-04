@@ -2519,11 +2519,13 @@ async def route_session_harness(
         return None, None, None, "No routable harnesses are available on this runner."
 
     from omnigent.server.routing_cooldown import (
+        format_cooldown_warning,
         format_skip_note,
         get_routing_cooldown_tracker,
     )
 
-    kept_harnesses, skipped_cooldowns = get_routing_cooldown_tracker().filter_candidates(
+    cooldown_tracker = get_routing_cooldown_tracker()
+    kept_harnesses, skipped_cooldowns = cooldown_tracker.filter_candidates(
         host_id, list(harness_models)
     )
     if skipped_cooldowns:
@@ -2623,6 +2625,13 @@ async def route_session_harness(
     if skipped_cooldowns:
         skip_note = format_skip_note(skipped_cooldowns)
         rationale = f"{rationale} {skip_note}".strip() if rationale else skip_note
+    else:
+        cooled_chosen = cooldown_tracker.cooled_down_for_harnesses(
+            host_id, [chosen_harness] if chosen_harness else list(harness_models)
+        )
+        if cooled_chosen:
+            warn_note = format_cooldown_warning(cooled_chosen)
+            rationale = f"{rationale} {warn_note}".strip() if rationale else warn_note
     verdict: dict[str, Any] = {
         "model": chosen_model,
         "rationale": rationale,
@@ -2650,6 +2659,7 @@ async def route_turn(
     catalog: Sequence[str] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    host_id: str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Pick the best model for a turn via the deployment's routing backends.
 
@@ -2806,9 +2816,20 @@ async def route_turn(
     _logger.info("smart_routing: session=%s model=%s", session_id, model)
     # The rationale paraphrases the user's prompt, so it stays off INFO.
     _logger.debug("smart_routing: session=%s rationale=%s", session_id, result.rationale)
+    rationale = result.rationale
+    if harness:
+        from omnigent.server.routing_cooldown import (
+            format_cooldown_warning,
+            get_routing_cooldown_tracker,
+        )
+
+        cooled = get_routing_cooldown_tracker().cooled_down_for_harnesses(host_id, [harness])
+        if cooled:
+            warn_note = format_cooldown_warning(cooled)
+            rationale = f"{rationale} {warn_note}".strip() if rationale else warn_note
     verdict: dict[str, Any] = {
         "model": model,
-        "rationale": result.rationale,
+        "rationale": rationale,
         "router_source": call.source,
     }
     if raw_model and _bare_id(raw_model, prefixes) != _bare_id(model, prefixes):
