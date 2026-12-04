@@ -19,7 +19,7 @@ CATALOG_HARNESS = "antigravity-native"
 
 
 def antigravity_catalog_fingerprint() -> str:
-    """Fingerprint keying the agy catalog, including the agy binary identity.
+    """Fingerprint keying the agy RPC catalog, including the agy binary identity.
 
     :returns: A stable fingerprint string; an upgraded or missing agy changes it.
     """
@@ -31,6 +31,23 @@ def antigravity_catalog_fingerprint() -> str:
     except RuntimeError:
         command = None
     return fingerprint_of(CATALOG_HARNESS, "available-models-v2", binary_identity(command))
+
+
+def antigravity_cli_catalog_fingerprint() -> str:
+    """Fingerprint keying the slug-based ``agy models`` CLI catalog.
+
+    Kept separate from :func:`antigravity_catalog_fingerprint` so live RPC
+    ``persist_antigravity_catalog`` writes cannot overwrite CLI slugs with
+    display names.
+    """
+    from omnigent.harnesses.antigravity_native.launch import agy_binary_path
+    from omnigent.models.model_catalog_store import binary_identity, fingerprint_of
+
+    try:
+        command: str | None = agy_binary_path()
+    except RuntimeError:
+        command = None
+    return fingerprint_of(CATALOG_HARNESS, "cli-models-v1", binary_identity(command))
 
 
 def catalog_rows(catalog: Mapping[str, object]) -> list[dict[str, object]]:
@@ -155,41 +172,66 @@ def resolve_agy_cli_model_slug(model: str | None) -> str | None:
     try:
         from omnigent.models.model_catalog_store import read_catalog
 
-        cached = read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
-        if not cached:
-            return model
         lowered = model.lower()
-        for row in cached:
-            if not isinstance(row, Mapping):
+        for fingerprint in (
+            antigravity_cli_catalog_fingerprint(),
+            antigravity_catalog_fingerprint(),
+        ):
+            cached = read_catalog(CATALOG_HARNESS, fingerprint)
+            if not cached:
                 continue
-            slug = row.get("cliSlug")
-            if not isinstance(slug, str) or not slug:
-                continue
-            for key in ("displayName", "id", "model"):
-                val = row.get(key)
-                if isinstance(val, str) and val.lower() == lowered:
-                    return slug
+            for row in cached:
+                if not isinstance(row, Mapping):
+                    continue
+                slug = row.get("cliSlug")
+                if not isinstance(slug, str) or not slug:
+                    continue
+                for key in ("displayName", "id", "model"):
+                    val = row.get(key)
+                    if isinstance(val, str) and val.lower() == lowered:
+                        return slug
     except Exception:
         _logger.debug("could not resolve agy CLI slug for %r", model, exc_info=True)
     return model
 
 
 def cached_antigravity_catalog_rows(*, filter_quota: bool = True) -> list[dict[str, object]]:
-    """Return cached agy model rows, falling back to live RPC or ``agy models``.
+    """Return cached agy model rows, preferring the slug-keyed CLI catalog.
 
-    When *filter_quota* is True, proactively excludes models whose cached
-    ``RetrieveUserQuotaSummary`` bucket reports ``remainingFraction == 0``.
-    Never raises; returns an empty list when cache, RPC, and CLI all fail.
+    Checks the isolated ``cli-models-v1`` store first, then probes
+    ``agy models`` and caches it there so live RPC ``persist_antigravity_catalog``
+    writes never overwrite CLI slugs with display names. Falls back to the RPC
+    store and live RPC only when CLI discovery yields no rows.
     """
     rows: list[dict[str, object]] = []
     try:
         from omnigent.models.model_catalog_store import read_catalog
 
-        cached = read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
-        if cached:
-            rows = [dict(row) for row in cached if isinstance(row, Mapping)]
+        cached_cli = read_catalog(CATALOG_HARNESS, antigravity_cli_catalog_fingerprint())
+        if cached_cli:
+            rows = [dict(row) for row in cached_cli if isinstance(row, Mapping)]
     except Exception:
-        _logger.debug("could not read cached agy model catalog", exc_info=True)
+        _logger.debug("could not read cached agy CLI model catalog", exc_info=True)
+
+    if not rows:
+        rows = _probe_agy_models_cli()
+        if rows:
+            try:
+                from omnigent.models.model_catalog_store import write_catalog
+
+                write_catalog(CATALOG_HARNESS, antigravity_cli_catalog_fingerprint(), rows)
+            except Exception:
+                _logger.debug("could not persist CLI-probed agy catalog", exc_info=True)
+
+    if not rows:
+        try:
+            from omnigent.models.model_catalog_store import read_catalog
+
+            cached_rpc = read_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint())
+            if cached_rpc:
+                rows = [dict(row) for row in cached_rpc if isinstance(row, Mapping)]
+        except Exception:
+            _logger.debug("could not read cached agy RPC model catalog", exc_info=True)
 
     if not rows:
         try:
@@ -206,16 +248,6 @@ def cached_antigravity_catalog_rows(*, filter_quota: bool = True) -> list[dict[s
                     persist_antigravity_catalog(catalog)
         except Exception:
             _logger.debug("live agy model catalog probe failed", exc_info=True)
-
-    if not rows:
-        rows = _probe_agy_models_cli()
-        if rows:
-            try:
-                from omnigent.models.model_catalog_store import write_catalog
-
-                write_catalog(CATALOG_HARNESS, antigravity_catalog_fingerprint(), rows)
-            except Exception:
-                _logger.debug("could not persist CLI-probed agy catalog", exc_info=True)
 
     if filter_quota and rows:
         try:
