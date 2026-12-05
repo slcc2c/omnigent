@@ -634,6 +634,7 @@ def seed_isolated_agy_home(
     bridge_dir: Path,
     *,
     trusted_workspace: Path | str | None = None,
+    instructions: str | None = None,
 ) -> dict[str, str]:
     """Seed the per-session isolated agy Gemini dir and return env overrides.
 
@@ -655,6 +656,9 @@ def seed_isolated_agy_home(
         "Do you trust this project?" TUI gate for host-spawned sessions, mirroring
         ``ensure_claude_workspace_trusted`` while keeping trust scoped to this
         bridge-owned ``--gemini_dir``.
+    :param instructions: Optional custom agent prompt written atomically into
+        ``<iso_gemini>/GEMINI.md`` so custom ``antigravity-native`` agents
+        deliver their instructions without touching ``~/.gemini`` or the repo.
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
     """
@@ -686,11 +690,34 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_plugins(real_home, iso_gemini)
     _seed_isolated_agy_skills(real_home, iso_gemini)
     _seed_isolated_agy_hooks(real_home, iso_gemini)
+    _seed_isolated_agy_instructions(iso_gemini, instructions)
 
     if trusted_workspace is not None:
         _seed_isolated_agy_workspace_trust(iso_gemini, Path(trusted_workspace))
 
     return {}
+
+
+def _seed_isolated_agy_instructions(iso_gemini: Path, instructions: str | None) -> None:
+    """Write or clear a custom agent's ``GEMINI.md`` inside the isolated Gemini dir."""
+    target = iso_gemini / "GEMINI.md"
+    cleaned = instructions.strip() if isinstance(instructions, str) else ""
+    if not cleaned:
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        return
+    try:
+        iso_gemini.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="GEMINI.md.", dir=iso_gemini)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(cleaned + "\n")
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, target)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
+    except OSError:
+        _logger.warning("Could not write Antigravity instructions at %s", target, exc_info=True)
 
 
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:

@@ -424,8 +424,13 @@ def _latest_requested_model(steps: list[dict[str, object]]) -> str | None:
     return None
 
 
+def _normalize_model_token(value: str) -> str:
+    """Collapse punctuation/spacing so CLI slugs match RPC display names."""
+    return "".join(ch for ch in value.lower() if ch.isalnum())
+
+
 def _resolve_plan_model_enum(port: int, requested_model: str) -> str | None:
-    """Resolve a display name or enum string to an agy ``planModel`` enum."""
+    """Resolve a CLI slug, display name, or enum string to an agy ``planModel`` enum."""
     try:
         catalog = get_available_models(port)
     except Exception:  # noqa: BLE001 — fail open to enum passthrough or TUI fallback
@@ -433,7 +438,16 @@ def _resolve_plan_model_enum(port: int, requested_model: str) -> str | None:
         return requested_model if requested_model.startswith("MODEL_") else None
     models = catalog.get("models")
     if isinstance(models, dict):
-        lowered = requested_model.lower()
+        from omnigent.harnesses.antigravity_native.catalog import resolve_agy_display_name
+
+        candidates = [requested_model]
+        resolved_display = resolve_agy_display_name(requested_model)
+        if resolved_display and resolved_display not in candidates:
+            candidates.append(resolved_display)
+        lowered_candidates = {candidate.lower() for candidate in candidates}
+        normalized_candidates = {
+            norm for candidate in candidates if (norm := _normalize_model_token(candidate))
+        }
         for key, entry in models.items():
             if not isinstance(entry, dict):
                 continue
@@ -441,10 +455,13 @@ def _resolve_plan_model_enum(port: int, requested_model: str) -> str | None:
             display = entry.get("displayName")
             if isinstance(enum, str) and enum == requested_model:
                 return enum
-            if isinstance(key, str) and key.lower() == lowered and isinstance(enum, str):
+            if isinstance(key, str) and key.lower() in lowered_candidates and isinstance(enum, str):
                 return enum
-            if isinstance(display, str) and display.lower() == lowered and isinstance(enum, str):
-                return enum
+            if isinstance(display, str) and isinstance(enum, str):
+                if display.lower() in lowered_candidates:
+                    return enum
+                if _normalize_model_token(display) in normalized_candidates:
+                    return enum
     return requested_model if requested_model.startswith("MODEL_") else None
 
 

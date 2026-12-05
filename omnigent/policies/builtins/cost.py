@@ -417,6 +417,7 @@ def cost_budget(
     max_cost_usd: float | None = None,
     ask_thresholds_usd: list[float] | None = None,
     expensive_models: list[str] | None = None,
+    allow_unpriced: bool = False,
 ) -> PolicyCallable:
     """Factory: gate a session on cumulative LLM spend (USD).
 
@@ -504,6 +505,8 @@ def cost_budget(
             return _ALLOW
         context = event.get("context") or {}
         if _usage_is_unpriced(context.get("usage") or {}):
+            if allow_unpriced:
+                return _ALLOW
             if not (event.get("session_state") or {}).get(_UNPRICED_APPROVED_KEY):
                 return _UNPRICED_ASK
             return _ALLOW
@@ -1246,6 +1249,12 @@ POLICY_REGISTRY: list[dict[str, object]] = [
                     "tiers blocked once over budget. Omit (or pass []) for a true hard stop "
                     "that blocks all models; pass a non-empty list for a downgrade gate that "
                     "only blocks the named tiers.",
+                },
+                "allow_unpriced": {
+                    "type": "boolean",
+                    "description": "When true, allow sessions whose active model has no USD "
+                    "catalog pricing (such as subscription-included models) without prompting "
+                    "on turn 2+.",
                 },
             },
         },
