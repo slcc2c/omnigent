@@ -7359,9 +7359,27 @@ async def _auto_create_antigravity_terminal(
         raise RuntimeError(f"Invalid external_session_id for Antigravity session {session_id!r}.")
     resume = bool(external_session_id)
 
-    # agy model label from the session's model_override (None lets agy default).
+    # agy model label from the session's model_override, falling back to a custom
+    # agent spec's pinned executor model (None lets agy default).
+    _resolved_spec = _unwrap_resolved_spec(agent_spec)
     _model_override = snapshot.get("model_override")
     model = _model_override if isinstance(_model_override, str) and _model_override else None
+    if model is None and _resolved_spec is not None:
+        _spec_executor = getattr(_resolved_spec, "executor", None)
+        _spec_cfg = getattr(_spec_executor, "config", None)
+        _spec_model = _spec_cfg.get("model") if isinstance(_spec_cfg, dict) else None
+        if not isinstance(_spec_model, str) or not _spec_model.strip():
+            _raw_model = getattr(_spec_executor, "model", None)
+            _spec_name = getattr(_resolved_spec, "name", None)
+            if (
+                isinstance(_raw_model, str)
+                and _raw_model.strip()
+                and _raw_model.strip() != _spec_name
+                and _raw_model.strip() != "native-wrapper-bundle-source"
+            ):
+                _spec_model = _raw_model
+        if isinstance(_spec_model, str) and _spec_model.strip():
+            model = _spec_model.strip()
 
     # Bridge id mirrors the CLI/harness derivation: the session's bridge-id
     # label when present (so the spawn env built by
@@ -7417,12 +7435,19 @@ async def _auto_create_antigravity_terminal(
     # (file I/O) and done BEFORE terminal launch so agy sees the config on its
     # first MCP scan.
     await asyncio.to_thread(write_mcp_config, bridge_dir)
+    _spec_prompt = getattr(_resolved_spec, "instructions", None) if _resolved_spec is not None else None
+    _instructions = (
+        _spec_prompt.strip()
+        if isinstance(_spec_prompt, str) and _spec_prompt.strip()
+        else None
+    )
     env_overrides = {
         **env_overrides,
         **await asyncio.to_thread(
             seed_isolated_agy_home,
             bridge_dir,
             trusted_workspace=workspace,
+            instructions=_instructions,
         ),
     }
     startup_instructions = await _native_startup_instructions(

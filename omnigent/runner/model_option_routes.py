@@ -69,8 +69,13 @@ async def _warm_native_probe_catalogs(spec: AgentSpec) -> None:
             "claude-native": "claude",
             "codex": "codex",
             "codex-native": "codex",
+            "antigravity": "antigravity",
+            "antigravity-native": "antigravity",
         }.get(harness or "")
         if cli is None:
+            continue
+        if cli == "antigravity":
+            wanted.add(cli)
             continue
         try:
             provider = await asyncio.to_thread(resolve_model_provider, worker, harness)
@@ -84,6 +89,13 @@ async def _warm_native_probe_catalogs(spec: AgentSpec) -> None:
     async def _warm(cli: str) -> None:
         from omnigent.models import model_catalog_store
 
+        if cli == "antigravity":
+            from omnigent.harnesses.antigravity_native.catalog import (
+                cached_antigravity_catalog_rows,
+            )
+
+            await asyncio.to_thread(cached_antigravity_catalog_rows)
+            return
         if cli == "claude":
             from omnigent.harnesses.claude_native.main import (
                 ClaudeNativeUcodeConfig,

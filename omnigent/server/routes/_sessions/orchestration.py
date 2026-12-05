@@ -8660,18 +8660,6 @@ async def _forward_event_to_runner(
                     _logger.debug("routing: could not read parent for session=%s", session_id)
             _auto_host = await _session_routing_host(conv, host_store, _auto_parent)
             _auto_candidates: tuple[str, ...] = _AUTO_ROUTING_HARNESSES
-            _auto_readiness = (
-                getattr(_auto_host, "configured_harnesses", None)
-                if _auto_host is not None
-                else None
-            )
-            if (
-                isinstance(_auto_readiness, Mapping)
-                and "antigravity-native" in _auto_readiness
-                and _auto_readiness["antigravity-native"] not in _NATIVE_UNAVAILABLE_READINESS
-                and _oss_routing_available()
-            ):
-                _auto_candidates = (*_AUTO_ROUTING_HARNESSES, "antigravity-native")
             _auto_backed = _gateway_backed(_auto_host, _auto_candidates)
             # For a forced-auto child, route against the parent's catalog (full
             # spawnable-worker map) rather than the child's leaf "self" catalog.
@@ -12986,6 +12974,27 @@ def _create_resolved_harness(
     return canonicalize_harness(_spec_harness(loaded.spec)) or None
 
 
+def _spec_pinned_model(spec: AgentSpec | None) -> str | None:
+    """Return the model explicitly pinned by *spec*, if any."""
+    if spec is None:
+        return None
+    executor = getattr(spec, "executor", None)
+    cfg = getattr(executor, "config", None)
+    cfg_model = cfg.get("model") if isinstance(cfg, Mapping) else None
+    if isinstance(cfg_model, str) and cfg_model.strip():
+        return cfg_model.strip()
+    raw = getattr(executor, "model", None)
+    spec_name = getattr(spec, "name", None)
+    if (
+        isinstance(raw, str)
+        and raw.strip()
+        and raw.strip() != spec_name
+        and raw.strip() != "native-wrapper-bundle-source"
+    ):
+        return raw.strip()
+    return None
+
+
 def _fixed_native_routing_harness(
     body: SessionCreateInput,
     agent: Agent,
@@ -13021,6 +13030,20 @@ def _fixed_native_routing_harness(
     # A client-pinned model wins over the router, exactly as it does per turn.
     if body.model_override is not None:
         return None
+    # A custom agent spec that explicitly pins a model also wins over Smart Routing.
+    if (
+        agent_cache is not None
+        and agent.bundle_location is not None
+        and native_coding_agent_for_agent_name(agent.name) is None
+    ):
+        try:
+            loaded = agent_cache.load(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            )
+            if _spec_pinned_model(loaded.spec) is not None:
+                return None
+        except (KeyError, AttributeError, ValueError, ImportError, OSError):
+            _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
     harness = _create_resolved_harness(agent, body.harness_override, agent_cache)
     return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
 
@@ -14069,8 +14092,14 @@ async def _create_session_from_existing_agent(
         and automation_launch_options is None
     )
     needs_effort_from_spec = reasoning_effort is None and sub_spec is None
+    needs_model_from_spec = (
+        model_override is None
+        and not body.sub_agent_name
+        and native_coding_agent_for_agent_name(agent.name) is None
+        and native_coding_agent_for_harness(selected_harness) is not None
+    )
     if (
-        (needs_launch_args_from_spec or needs_effort_from_spec)
+        (needs_launch_args_from_spec or needs_effort_from_spec or needs_model_from_spec)
         and agent_cache is not None
         and agent.bundle_location is not None
     ):
@@ -14134,6 +14163,18 @@ async def _create_session_from_existing_agent(
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
 
+    if (
+        needs_model_from_spec
+        and own_spec is not None
+        and _spec_harness(own_spec) == selected_harness
+    ):
+        spec_model = _spec_pinned_model(own_spec)
+        if spec_model is not None:
+            model_override, _ = validate_session_model_metadata(
+                model_override=spec_model,
+                reasoning_effort=None,
+            )
+
     if reasoning_effort is None:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
         spec_effort = effort_spec.executor.reasoning_effort if effort_spec is not None else None
@@ -14178,9 +14219,9 @@ async def _create_session_from_existing_agent(
         initial_labels.update(_subagent_labels)
     elif (
         body.sub_agent_name is None
-        and native_coding_agent_for_harness(selected_harness) is not None
+        and (_harness_native := native_coding_agent_for_harness(selected_harness)) is not None
     ):
-        initial_labels[_CLAUDE_NATIVE_UI_LABEL_KEY] = _CLAUDE_NATIVE_UI_LABEL_VALUE
+        initial_labels.update(_harness_native.presentation_labels)
     elif body.sub_agent_name is None and body.host_id is not None:
         repl_labels = _repl_terminal_ui_labels(
             agent=agent,

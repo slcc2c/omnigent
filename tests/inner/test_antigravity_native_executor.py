@@ -841,3 +841,42 @@ def test_run_turn_with_model_override_falls_back_to_tui_when_port_missing(
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete)
     assert len(_injected(injected)) == 1
+
+
+def test_resolve_plan_model_enum_handles_cli_slugs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI slugs resolve to RPC planModel enums via cached displayName or normalized tokens."""
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
+    from omnigent.models import model_catalog_store
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        executor_mod,
+        "get_available_models",
+        lambda _port: {
+            "models": {
+                "m1": {"model": "MODEL_PLACEHOLDER_M1", "displayName": "Orchestrator (Neon)"},
+                "m2": {"model": "MODEL_PLACEHOLDER_M2", "displayName": "Gemini 4 Carbon (High)"},
+            }
+        },
+    )
+    # Without CLI catalog cache, normalized token matching still resolves standard slugs.
+    assert (
+        executor_mod._resolve_plan_model_enum(_PORT, "gemini-4-carbon-high")
+        == "MODEL_PLACEHOLDER_M2"
+    )
+    # With CLI catalog cache, non-literal slugs like gemini-pro-orchestrator-neon resolve too.
+    rows = agy_catalog.parse_agy_models_cli_output(
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+    )
+    model_catalog_store.write_catalog(
+        agy_catalog.CATALOG_HARNESS,
+        agy_catalog.antigravity_cli_catalog_fingerprint(),
+        rows,
+    )
+    assert (
+        executor_mod._resolve_plan_model_enum(_PORT, "gemini-pro-orchestrator-neon")
+        == "MODEL_PLACEHOLDER_M1"
+    )
