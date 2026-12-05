@@ -70,10 +70,10 @@ from omnigent.server.scheduled.run_reconciler import (
 from omnigent.server.scheduled.schedule import (
     continued_sandbox_host_id,
     fits_reminder,
-    is_trigger_automation,
     next_scheduled_time,
     occurrence_host_id,
     scheduled_trigger_key,
+    uses_fast_trigger_polling,
 )
 from omnigent.stores.host_store import delete_unused_host_in_session
 from omnigent.stores.scheduled_task_store import (
@@ -638,7 +638,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ):
                 require_active_account(session, row.user_id, generation=row.account_generation)
             schedule_before = (row.rrule, row.timezone, row.state)
-            trigger_before = is_trigger_automation(_to_entity(row))
+            trigger_before = uses_fast_trigger_polling(_to_entity(row))
             changed = False
             if name is not None and row.name != name:
                 row.name = name
@@ -722,7 +722,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             # Becoming or ceasing to be a trigger changes who picks the next poll.
             trigger_changed = (
                 self._trigger_poll_seconds is not None
-                and is_trigger_automation(_to_entity(row)) != trigger_before
+                and uses_fast_trigger_polling(_to_entity(row)) != trigger_before
             )
             if (row.rrule, row.timezone, row.state) != schedule_before or trigger_changed:
                 self._refresh_schedule(row, updated_at)
@@ -1368,7 +1368,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         if (
             row.next_run_at is not None
             and self._trigger_poll_seconds is not None
-            and is_trigger_automation(task)
+            and uses_fast_trigger_polling(task)
         ):
             # The scheduler picks a trigger's polls, so a saved trigger polls this soon,
             # though never past its schedule's next occurrence.

@@ -197,3 +197,16 @@ def is_trigger_automation(task: ScheduledTask) -> bool:
     if task.session_mode != "continue":
         return False
     return is_trigger_prompt(task.prompt)
+
+
+def has_custom_trigger_schedule(rrule: str) -> bool:
+    """Whether a trigger's saved rule restricts active windows or sets a non-default interval."""
+    parts = dict(part.split("=", 1) for part in rrule.strip().upper().split(";") if "=" in part)
+    if any(key in parts for key in ("BYHOUR", "BYDAY", "BYMONTH", "BYMONTHDAY")):
+        return True
+    return parts.get("FREQ") == "MINUTELY" and parts.get("INTERVAL") not in (None, "10")
+
+
+def uses_fast_trigger_polling(task: ScheduledTask) -> bool:
+    """Whether a trigger automation uses the server's two-minute poll cadence."""
+    return is_trigger_automation(task) and not has_custom_trigger_schedule(task.rrule)

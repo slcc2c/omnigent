@@ -71,14 +71,31 @@ export interface UnreadInboxItem {
   kind: "done" | "error";
 }
 
+/** Whether a conversation row is a background trigger-automation polling session. */
+export function isTriggerPollerSession(row: { title?: string | null }): boolean {
+  return typeof row.title === "string" && row.title.startsWith("[automation job] ");
+}
+
+/** Whether a conversation was started autonomously (sub-agent, spawned worker, or scheduled task). */
+export function isAutonomousSession(row: {
+  parent_session_id?: string | null;
+  labels?: Record<string, string> | null;
+}): boolean {
+  return (
+    row.parent_session_id != null ||
+    Boolean(row.labels?.["omnigent.created_by_session_id"]) ||
+    Boolean(row.labels?.["omnigent.scheduled_task_origin"])
+  );
+}
+
 /**
  * Collect sessions with unseen agent output, newest first.
  *
  * `isUnseen` is the sidebar dot's predicate (injected to keep this module
  * free of the read-state store), so both surfaces agree on what's unread.
  * Rows with pending approvals are skipped — they're already listed as
- * approval items, and one session shouldn't appear twice. Muted sessions are
- * skipped too, matching their hidden sidebar dot; their approvals still list.
+ * approval items, and one session shouldn't appear twice. Muted sessions and
+ * background trigger-polling sessions (`[automation job] ...`) are skipped too.
  */
 export function collectUnreadInboxItems(
   rows: Conversation[],
@@ -88,6 +105,7 @@ export function collectUnreadInboxItems(
     .filter(
       (row) =>
         !row.archived &&
+        !isTriggerPollerSession(row) &&
         (row.pending_elicitations_count ?? 0) === 0 &&
         showsUnreadFor(row, isUnseen(row.id, row.updated_at, row.status)),
     )

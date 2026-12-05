@@ -97,6 +97,7 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
+  isAutonomousSession,
   type CommentInboxItem,
   type InboxItem,
   type InboxSource,
@@ -187,7 +188,7 @@ const HOST_OFFLINE_REPLY_MESSAGE =
   "The host for this session is offline, so the reply wasn’t sent. Try again once it reconnects.";
 
 const INBOX_TABS: { value: InboxFilter; label: string }[] = [
-  { value: "all", label: "All" },
+  { value: "all", label: "Action required" },
   { value: "unread", label: "Unread" },
   { value: "awaiting", label: "Awaiting response" },
   { value: "advisor", label: PROACTIVE_AGENT_DISPLAY_NAME },
@@ -196,7 +197,7 @@ const INBOX_TABS: { value: InboxFilter; label: string }[] = [
 const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   all: {
     title: "Nothing waiting on you",
-    body: "When an agent replies or needs your input, or someone comments on a file, it will show up here.",
+    body: "Approvals, failed runs, unread inbox alerts, and file comments will show up here.",
   },
   unread: {
     title: "You’re all caught up",
@@ -279,11 +280,11 @@ export function InboxPage() {
   const advisorOnly = filter === "advisor";
   const isAdvisorItem = (item: Suggestion) =>
     advisorSettings !== undefined && item.agentId === advisorSettings.agent_id;
-  // The Unread tab pages through unread suggestions only, so an older unread
-  // one is reachable behind newer read ones.
+  // Default All and Unread tabs page through unread suggestions only so Mark as read
+  // clears items immediately; Omni Advisor retains read suggestions too.
   const proactiveInbox = useProactiveInbox(
     identityReady,
-    filter === "unread" ? UNREAD_ONLY : OPEN_SUGGESTION_STATUSES,
+    filter === "advisor" ? OPEN_SUGGESTION_STATUSES : UNREAD_ONLY,
   );
   // Suggestions expanded while unread, kept on screen until collapsed even
   // though marking them read takes them out of the Unread list.
@@ -347,21 +348,27 @@ export function InboxPage() {
   useUnseenTick();
   useMutedProjects();
   const unreadItems = collectUnreadInboxItems(allRows, isConversationUnseen);
+  const failedSessionItems = unreadItems.filter(
+    (entry) => entry.kind === "error" && isAutonomousSession(entry.row),
+  );
   const showApprovals = filter === "all" || filter === "awaiting";
-  // Unread sessions, file comments, and automation results.
+  // File comments and automation failures appear on Action required and Unread;
+  // normal Done chats and interactive failed chats appear only on Unread, while
+  // failed autonomous sessions appear on Action required too.
   const showUnread = filter === "all" || filter === "unread";
   const showSuggestions = filter !== "awaiting";
 
   // Latest-output preview per unread session. `updated_at` in the key
   // refetches after a new turn; a failed fetch just leaves the row bare.
   const previewQueries = useQueries({
-    queries: unreadItems.map(({ row }) => ({
+    queries: unreadItems.map(({ row, kind }) => ({
       queryKey: ["inbox-unread-preview", row.id, row.updated_at],
       queryFn: async () => {
         const page = await fetchSessionItemsPage(row.id, { limit: PREVIEW_SCAN_ITEMS });
         return latestOutput(page.items, PREVIEW_MAX_CHARS) ?? null;
       },
-      enabled: showUnread,
+      enabled:
+        filter === "unread" || (filter === "all" && kind === "error" && isAutonomousSession(row)),
       staleTime: Infinity,
       retry: 1,
     })),
@@ -400,13 +407,14 @@ export function InboxPage() {
 
   const visibleApprovals = showApprovals ? items : [];
   const visibleComments = showUnread ? commentInbox.items : [];
-  const visibleUnread = showUnread ? unreadItems : [];
+  const visibleUnread =
+    filter === "unread" ? unreadItems : filter === "all" ? failedSessionItems : [];
   const visibleAutomations = showUnread ? automationInbox.items : [];
   const listedSuggestionIds = new Set(proactiveInbox.items.map((item) => item.id));
-  // Only the Unread list drops a suggestion once it is read; elsewhere a
-  // dismissal or action hides the card at once.
+  // All and Unread drop a suggestion once it is read, keeping expanded ones
+  // pinned until collapsed; elsewhere a dismissal or action hides it at once.
   const pinned =
-    filter === "unread"
+    filter !== "advisor"
       ? Object.values(pinnedSuggestions).filter((item) => !listedSuggestionIds.has(item.id))
       : [];
   const listedSuggestions = [...proactiveInbox.items, ...pinned];
@@ -425,14 +433,17 @@ export function InboxPage() {
   const totalCount =
     items.length +
     commentInbox.items.length +
-    unreadItems.length +
+    failedSessionItems.length +
     automationInbox.items.length +
     proactiveInbox.items.length;
   const summary = [
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
     commentInbox.items.length > 0 &&
       (commentInbox.items.length === 1 ? "1 comment" : `${commentInbox.items.length} comments`),
-    unreadItems.length > 0 && `${unreadItems.length} unread`,
+    failedSessionItems.length > 0 &&
+      (failedSessionItems.length === 1
+        ? "1 failed session"
+        : `${failedSessionItems.length} failed sessions`),
     automationInbox.items.length > 0 &&
       (automationInbox.items.length === 1
         ? "1 failed automation"
@@ -514,6 +525,7 @@ export function InboxPage() {
     setExpandedOverrides((prev) => keep(prev, clearedKeys));
     setReplyDrafts((prev) => keep(prev, clearedSessions));
     setReplyStatuses((prev) => keep(prev, clearedSessions));
+    setPinnedSuggestions({});
     for (const { row } of unreadSessionsToClear) markConversationRead(row.id, row.updated_at);
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);

@@ -315,6 +315,12 @@ describe("collectUnreadInboxItems", () => {
       ),
       makeRow({ id: "archived", status: "idle", updated_at: 2_000, archived: true }),
       makeRow({ id: "awaiting", status: "idle", updated_at: 2_000, pending_elicitations_count: 1 }),
+      makeRow({
+        id: "poller",
+        title: "[automation job] GitHub PRs -> Auto Adversarial Review",
+        status: "idle",
+        updated_at: 2_000,
+      }),
       makeRow({ id: "unread", status: "idle", updated_at: 2_000 }),
     ];
     const items = collectUnreadInboxItems(rows, unseenAfter(1_000));

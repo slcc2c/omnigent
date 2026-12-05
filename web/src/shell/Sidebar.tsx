@@ -255,7 +255,7 @@ import {
   useReadStateSnapshot,
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
-import { collectUnreadInboxItems } from "@/lib/inbox";
+import { collectUnreadInboxItems, isAutonomousSession } from "@/lib/inbox";
 import { cn } from "@/lib/utils";
 import { useFloatingPanes } from "@/shell/useFloatingPanes";
 import { useOmnigentAnalytics } from "@/lib/analytics";
@@ -950,7 +950,7 @@ function SidebarImpl({
         (id, updatedAt, status) =>
           isConversationUnseen(id, updatedAt, status) &&
           (id !== activeConversationId || isExplicitlyUnread(id)),
-      ).length,
+      ).filter((entry) => entry.kind === "error" && isAutonomousSession(entry.row)).length,
   );
   const inboxCount = sidebarData.inboxCount + unreadInboxCount;
   const inboxCountIncomplete = sidebarData.inboxCountIncomplete;
