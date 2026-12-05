@@ -4457,6 +4457,15 @@ async def test_random_worktree_is_created_per_new_session(
     assert task.workspace == source
 
 
+def test_session_labels_auto_mute_automations_but_not_reminders() -> None:
+    from omnigent.stores.conversation_store import muted_label_key
+
+    automation = _task()
+    reminder = replace(_task(), kind="reminder")
+    assert fire_mod._session_labels(automation)[muted_label_key(automation.user_id)] == "1"
+    assert muted_label_key(reminder.user_id) not in fire_mod._session_labels(reminder)
+
+
 @pytest.mark.parametrize("failure", ["create", "update", "labels", "reasoning", "presentation"])
 async def test_random_worktree_rolls_back_when_session_creation_fails(
     monkeypatch: pytest.MonkeyPatch,

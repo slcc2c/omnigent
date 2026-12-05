@@ -507,8 +507,9 @@ UNATTENDED_RUN_NOTE = (
     "journal with sys_journal_read; if the session has no plan, write one with "
     "sys_journal_write_plan (one step is fine); and before your final reply, write a "
     "status for each step you worked on with sys_journal_write_status. Lead your final "
-    "reply with unresolved decisions and assumptions, prioritizing those the user is most "
-    "likely to want to change, then summarize what you did and anything you couldn't do.\n"
+    "reply with a plain one-line outcome headline. Include unresolved blockers or "
+    "assumptions afterward only when one actually occurred; never output empty 'None' "
+    "headers.\n"
     "</omnigent-automation-context>"
 )
 
@@ -2072,6 +2073,10 @@ def _session_labels(
         SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id,
         **managed_repo_labels(_sandbox_workspaces(task)),
     }
+    if task.kind == "automation":
+        from omnigent.stores.conversation_store import muted_label_key
+
+        labels[muted_label_key(task.user_id)] = "1"
     if task.execution_target == "managed_sandbox" and managed_host_id is not None:
         from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 

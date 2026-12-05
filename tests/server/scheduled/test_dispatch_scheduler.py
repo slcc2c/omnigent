@@ -2620,6 +2620,25 @@ async def test_trigger_automations_poll_every_two_minutes_whatever_their_schedul
     assert store.get(task.id).next_run_at == task.next_run_at + TRIGGER_POLL_SECONDS
 
 
+async def test_trigger_automation_respects_custom_rrule_interval_and_quiet_hours(store) -> None:
+    rrule = "FREQ=MINUTELY;INTERVAL=15;BYHOUR=7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22"
+    task = _task(store, rrule=rrule, prompt=_TRIGGER_PROMPT, session_mode="continue")
+    clock = FakeClock(task.next_run_at)
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(return_value=None),
+        now=clock.now,
+        busy_until=AsyncMock(return_value=None),
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_awaited_once()
+    assert store.get(task.id).next_run_at == next_scheduled_time(task, task.next_run_at)
+    assert store.get(task.id).next_run_at > task.next_run_at + TRIGGER_POLL_SECONDS
+
+
 async def test_an_uninitialized_trigger_automation_polls_within_two_minutes(
     store, monkeypatch
 ) -> None:

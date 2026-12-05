@@ -725,9 +725,40 @@ describe("InboxPage comments and errors", () => {
 });
 
 describe("InboxPage unread sessions", () => {
+  beforeEach(() => {
+    window.localStorage.setItem("omnigent:inbox-filter", "unread");
+  });
+
+  it("keeps normal Done and interactive failed chats off Action required while showing autonomous failed runs", async () => {
+    window.localStorage.removeItem("omnigent:inbox-filter");
+    const doneRow = unreadConversation({ id: "sess_done", title: "Done Chat", status: "idle" });
+    const interactiveFailedRow = unreadConversation({
+      id: "sess_interactive_failed",
+      title: "Interactive Failed Chat",
+      status: "failed",
+    });
+    const autonomousFailedRow = unreadConversation({
+      id: "sess_failed",
+      title: "Failed Worker Run",
+      status: "failed",
+      labels: { "omnigent.created_by_session_id": "sess_poller" },
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([doneRow, interactiveFailedRow, autonomousFailedRow]),
+    );
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-unread");
+    expect(item).toHaveAttribute("data-kind", "error");
+    expect(within(item).getByText("Failed Worker Run")).toBeInTheDocument();
+    expect(screen.queryByText("Done Chat")).not.toBeInTheDocument();
+    expect(screen.queryByText("Interactive Failed Chat")).not.toBeInTheDocument();
+    expect(screen.getByText("1 failed session")).toBeInTheDocument();
+  });
+
   it("lists a session with unseen output, previewing its latest reply", async () => {
     // WHY: agents often finish with output that needs follow-up but raise no
-    // approval; the inbox surfaces the same sessions the sidebar dots.
+    // approval; the Unread tab surfaces the same sessions the sidebar dots.
     const row = unreadConversation();
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
@@ -743,8 +774,7 @@ describe("InboxPage unread sessions", () => {
       await within(item).findByText(/Refactor finished; 3 files changed\./),
     ).toBeInTheDocument();
     expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledWith("sess_unread", { limit: 12 });
-    expect(screen.getByText("1 unread")).toBeInTheDocument();
-    expect(screen.queryByText("Nothing waiting on you")).not.toBeInTheDocument();
+    expect(screen.queryByText("You’re all caught up")).not.toBeInTheDocument();
   });
 
   it("labels a failed unseen turn as an error", async () => {
@@ -763,7 +793,7 @@ describe("InboxPage unread sessions", () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     renderPage();
 
-    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(await screen.findByText("You’re all caught up")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
   });
 
@@ -785,7 +815,7 @@ describe("InboxPage unread sessions", () => {
 
     fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
     await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(screen.getByText("You’re all caught up")).toBeInTheDocument();
   });
 
   it("clears an explicitly marked-unread session when opened from the inbox", async () => {
@@ -905,6 +935,10 @@ describe("InboxPage unread sessions", () => {
 });
 
 describe("InboxPage replies", () => {
+  beforeEach(() => {
+    window.localStorage.setItem("omnigent:inbox-filter", "unread");
+  });
+
   function expandUnread(): HTMLElement {
     const item = screen.getByTestId("inbox-unread");
     fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
@@ -1550,15 +1584,19 @@ describe("InboxPage replies", () => {
 
 describe("InboxPage recency groups", () => {
   it("interleaves kinds newest first under recency headers", async () => {
-    // WHY: items of every kind share one timeline, so a fresh reply sits
-    // above an older approval — the approval still opens by default.
+    // WHY: actionable items of every kind share one timeline, so a fresh failed
+    // session sits above an older approval — the approval still opens by default.
     const nowSeconds = Math.floor(Date.now() / 1000);
     const approvalRow = conversation({
       id: "sess_approval",
       title: "Approval Session",
       updated_at: nowSeconds - 3 * 86_400,
     });
-    const unreadRow = unreadConversation({ updated_at: nowSeconds - 30 });
+    const unreadRow = unreadConversation({
+      status: "failed",
+      updated_at: nowSeconds - 30,
+      labels: { "omnigent.created_by_session_id": "sess_poller" },
+    });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([approvalRow, unreadRow]),
     );
@@ -1572,8 +1610,8 @@ describe("InboxPage recency groups", () => {
     expect(regions.map((r) => r.getAttribute("aria-label"))).toEqual(["Just now", "This week"]);
     expect(within(regions[0]).getByTestId("inbox-unread")).toBeInTheDocument();
     expect(within(regions[1]).getByTestId("inbox-item")).toHaveAttribute("data-expanded", "true");
-    // The header pill totals every kind; its label spells out the breakdown.
-    expect(screen.getByText("1 approval · 1 unread")).toBeInTheDocument();
+    // The header pill totals every actionable kind; its label spells out the breakdown.
+    expect(screen.getByText("1 approval · 1 failed session")).toBeInTheDocument();
   });
 });
 
@@ -1590,11 +1628,14 @@ describe("InboxPage filter tabs", () => {
     renderPage();
   }
 
-  it("shows every kind under All, then narrows to one kind per tab", async () => {
+  it("shows actionable kinds under All, then narrows to Unread or Awaiting response", async () => {
     renderMixedInbox();
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Action required" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
     selectTab("Awaiting response");
     expect(screen.getByTestId("inbox-item")).toBeInTheDocument();
@@ -1603,8 +1644,8 @@ describe("InboxPage filter tabs", () => {
     selectTab("Unread");
     expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-item")).not.toBeInTheDocument();
-    // The header still totals every kind, so other tabs' contents stay visible.
-    expect(screen.getByText("1 approval · 1 unread")).toBeInTheDocument();
+    // The header totals actionable items (approvals, failures, unread suggestions, comments).
+    expect(screen.getByText("1 approval")).toBeInTheDocument();
   });
 
   it("restores the persisted tab on the next visit", async () => {
@@ -1893,7 +1934,7 @@ describe("agent suggestions", () => {
       "read",
     ]);
     stub({ items: [] });
-    selectTab("All");
+    selectTab("Action required");
     selectTab("Omni Advisor");
     expect(screen.getByText("No suggestions from Omni Advisor")).toBeInTheDocument();
   });
@@ -1943,7 +1984,10 @@ describe("agent suggestions", () => {
     renderPage();
 
     expect(screen.queryByRole("tab", { name: "Omni Advisor" })).toBeNull();
-    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Action required" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 
   it("drops an expanded suggestion once Omni Advisor is turned off", () => {
@@ -1958,7 +2002,7 @@ describe("agent suggestions", () => {
     advisor.settings = { enabled: false };
     stub({ items: [], enabled: false });
     selectTab("Unread");
-    selectTab("All");
+    selectTab("Action required");
 
     expect(screen.queryByText("Ramp up the flag")).toBeNull();
   });
@@ -1976,7 +2020,7 @@ describe("agent suggestions", () => {
     );
     // The hook drops the read item from the unread-only list.
     stub({ items: [], unreadCount: 0, update });
-    selectTab("All");
+    selectTab("Action required");
     selectTab("Unread");
 
     expect(screen.getByText("The PR merged yesterday.")).toBeInTheDocument();
@@ -2101,8 +2145,8 @@ describe("agent suggestions", () => {
     await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
   });
 
-  it("hides a dismissed suggestion at once outside Unread, where no pin holds it", async () => {
-    window.localStorage.setItem("omnigent:inbox-filter", "all");
+  it("hides a dismissed suggestion at once on Omni Advisor, where no pin holds it", async () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "advisor");
     const update = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
     stub({ items: [suggestion()], unreadCount: 1, update });
     const page = renderPage();
@@ -2178,7 +2222,10 @@ describe("InboxPage mark all as read", () => {
 
   it("clears every unread kind in one click and leaves approvals for an answer", async () => {
     // WHY: each kind keeps its own read state; one click must reach all of them.
-    const unread = unreadConversation();
+    const unread = unreadConversation({
+      status: "failed",
+      labels: { "omnigent.created_by_session_id": "sess_poller" },
+    });
     const approval = conversation({ id: "sess_approval", title: "Approval Session" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([unread, approval]),
@@ -2443,7 +2490,10 @@ describe("InboxPage mark all as read", () => {
     expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
     cleanup();
 
-    const unread = unreadConversation();
+    const unread = unreadConversation({
+      status: "failed",
+      labels: { "omnigent.created_by_session_id": "sess_poller" },
+    });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([unread]));
     renderPage();
     await screen.findByTestId("inbox-unread");
@@ -2473,7 +2523,7 @@ describe("InboxPage mark all as read", () => {
     expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
 
     await act(async () => settle(true));
-    selectTab("All");
+    selectTab("Action required");
     expect(screen.getByRole("button", { name: "Mark all as read" })).toBeEnabled();
   });
 });
