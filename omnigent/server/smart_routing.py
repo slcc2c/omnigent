@@ -592,6 +592,10 @@ Harness descriptions:
   refactors, test writing, and deep reasoning chains.
 - codex / codex-native: Codex harness; best for narrow, well-scoped
   code changes.
+- antigravity-native: Google Antigravity CLI harness (Gemini 4 family);
+  Hydrogen for fast execution, Orchestrator (Neon) for planner+executor
+  workflows, and Neon/Carbon for deep architecture, multimodal, and
+  long-context work.
 - pi: Multi-model headless harness; can run both Claude and GPT models;
   best for read-only exploration, review, and cross-vendor verification.
 

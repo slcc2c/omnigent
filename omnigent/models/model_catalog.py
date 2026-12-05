@@ -1604,14 +1604,23 @@ def _cli_login_probe_listing(
 def _antigravity_probe_listing() -> ModelListing | None:
     """Replay the cached agy model catalog for an Antigravity worker.
 
-    :returns: A probe-backed listing, or ``None`` when no agy pane has cached one.
+    Prefers the CLI-slug catalog so routed model ids satisfy identifier
+    validation, falling back to the RPC display-name cache when absent.
+
+    :returns: A probe-backed listing, or ``None`` when no agy catalog is cached.
     """
     try:
         from omnigent.harnesses.antigravity_native.catalog import (
             CATALOG_HARNESS,
             antigravity_catalog_fingerprint,
+            antigravity_cli_catalog_fingerprint,
         )
 
+        cli_listing = _probe_catalog_listing(
+            CATALOG_HARNESS, antigravity_cli_catalog_fingerprint(), "Antigravity"
+        )
+        if cli_listing is not None:
+            return cli_listing
         return _probe_catalog_listing(
             CATALOG_HARNESS, antigravity_catalog_fingerprint(), "Antigravity"
         )

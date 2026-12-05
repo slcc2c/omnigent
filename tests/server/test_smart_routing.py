@@ -4137,3 +4137,16 @@ def test_escalation_target_model_ratchets_upward_only_on_high_reasoning_triggers
     )
     # Already at top tier: no escalation.
     assert escalation_target_model("claude-opus-5-5", models, message="/plan next steps") is None
+
+
+def test_judge_rubric_describes_antigravity_native_harness() -> None:
+    from omnigent.server.smart_routing import _build_rubric
+
+    rubric = _build_rubric(
+        {
+            "claude-native": ["claude-haiku-5-5", "claude-opus-5-5"],
+            "antigravity-native": ["gemini-4-hydrogen-low", "gemini-pro-orchestrator-neon"],
+        }
+    )
+    assert "antigravity-native:" in rubric
+    assert "Orchestrator (Neon)" in rubric

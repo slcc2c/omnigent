@@ -2462,3 +2462,52 @@ def test_routed_spelling_types_a_managed_picker_row_verbatim() -> None:
         )
     finally:
         _orchestration._model_options_cache.pop("conv_managed", None)
+
+
+async def test_custom_antigravity_agent_pins_model_skips_router_and_sets_wrapper_labels(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Custom antigravity-native agents keep their spec model and attach wrapper labels."""
+    from omnigent.harness_plugins import ANTIGRAVITY_NATIVE_CODING_AGENT
+    from omnigent.runner.subagent_routing import ROUTING_AUTO_MODEL_LABEL_KEY
+    from omnigent.server.smart_routing import is_router_owned_model
+
+    created_agent = await create_test_agent(
+        client,
+        name="custom-agy-pinned",
+        executor={
+            "type": "omnigent",
+            "config": {
+                "harness": "antigravity-native",
+                "model": "gemini-pro-orchestrator-neon",
+            },
+        },
+    )
+    agent_id = created_agent["id"]
+
+    router = FakeRoutingClient(
+        RoutingResult(
+            model="gemini-4-hydrogen-low",
+            harness="antigravity-native",
+            rationale="simple task",
+        )
+    )
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=router)):
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent_id,
+                "cost_control_mode_override": "on",
+                "smart_routing_message": "quick greeting",
+            },
+        )
+    assert created.status_code == 201, created.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert conv is not None
+    assert conv.model_override == "gemini-pro-orchestrator-neon"
+    assert ROUTING_AUTO_MODEL_LABEL_KEY not in conv.labels
+    assert not is_router_owned_model(conv.model_override, conv.labels)
+    for key, value in ANTIGRAVITY_NATIVE_CODING_AGENT.presentation_labels.items():
+        assert conv.labels.get(key) == value
+    assert router.calls == []

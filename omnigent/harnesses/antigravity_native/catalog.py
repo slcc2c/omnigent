@@ -195,6 +195,40 @@ def resolve_agy_cli_model_slug(model: str | None) -> str | None:
     return model
 
 
+def resolve_agy_display_name(model: str | None) -> str | None:
+    """Translate a cached ``agy`` CLI slug to its human ``displayName``.
+
+    Reads only the on-disk catalog store (never spawns a subprocess) and
+    returns *model* unchanged when no matching ``displayName`` is cached.
+    """
+    if not model:
+        return model
+    try:
+        from omnigent.models.model_catalog_store import read_catalog
+
+        lowered = model.lower()
+        for fingerprint in (
+            antigravity_cli_catalog_fingerprint(),
+            antigravity_catalog_fingerprint(),
+        ):
+            cached = read_catalog(CATALOG_HARNESS, fingerprint)
+            if not cached:
+                continue
+            for row in cached:
+                if not isinstance(row, Mapping):
+                    continue
+                display = row.get("displayName")
+                if not isinstance(display, str) or not display:
+                    continue
+                for key in ("cliSlug", "id", "model", "displayName"):
+                    val = row.get(key)
+                    if isinstance(val, str) and val.lower() == lowered:
+                        return display
+    except Exception:
+        _logger.debug("could not resolve agy display name for %r", model, exc_info=True)
+    return model
+
+
 def cached_antigravity_catalog_rows(*, filter_quota: bool = True) -> list[dict[str, object]]:
     """Return cached agy model rows, preferring the slug-keyed CLI catalog.
 
