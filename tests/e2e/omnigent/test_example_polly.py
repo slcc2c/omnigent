@@ -82,7 +82,6 @@ def test_coding_subagents(polly_spec: AgentSpec) -> None:
     """
     fam = {a.name: a.executor.config.get("harness") for a in polly_spec.sub_agents}
     assert sorted(polly_spec.tools.agents) == [
-        "agy",
         "claude_code",
         "codex",
         "cursor",
@@ -95,10 +94,9 @@ def test_coding_subagents(polly_spec: AgentSpec) -> None:
     assert fam["opencode"] == "opencode-native"
     assert fam["cursor"] == "cursor-native"
     assert fam["hermes"] == "hermes-native"
-    assert fam["agy"] == "antigravity-native"
     assert fam["pi"] == "pi"
-    # Seven distinct vendors → any implementer's diff is reviewable by another.
-    assert len(set(fam.values())) == 7
+    # Six distinct vendors → any implementer's diff is reviewable by another.
+    assert len(set(fam.values())) == 6
     # Headless bypass knobs so workers don't stall on ApprovalCards.
     by_name = {a.name: a for a in polly_spec.sub_agents}
     assert by_name["claude_code"].executor.config.get("permission_mode") == "auto"
@@ -106,7 +104,7 @@ def test_coding_subagents(polly_spec: AgentSpec) -> None:
     assert by_name["codex"].executor.config.get("yolo") in (True, "True", "true")
     assert by_name["cursor"].executor.config.get("yolo") in (True, "True", "true")
     assert by_name["cursor"].executor.model == "grok-4.5"
-    for name in ("claude_code", "codex", "opencode", "cursor", "hermes", "agy", "pi"):
+    for name in ("claude_code", "codex", "opencode", "cursor", "hermes", "pi"):
         prompt = (_POLLY_BUNDLE / "agents" / name / "config.yaml").read_text(encoding="utf-8")
         assert "IMPLEMENT — write real product code" in prompt
         assert "REVIEW — verify another agent's diff" in prompt
@@ -251,7 +249,7 @@ def test_polly_test_count_ground_truth_guidance() -> None:
     assert "miscount`, `over-report`, or `fabrication`" in config_compact
     assert "exact file set/command/commit" in cross_review_compact
 
-    for name in ("claude_code", "codex", "opencode", "cursor", "hermes", "agy", "pi"):
+    for name in ("claude_code", "codex", "opencode", "cursor", "hermes", "pi"):
         worker = (_POLLY_BUNDLE / "agents" / name / "config.yaml").read_text(encoding="utf-8")
         worker_compact = " ".join(worker.split())
         assert "When you report test results, include the exact command and file set" in (
@@ -355,8 +353,8 @@ def test_investigation_skill_delegates_read_only_work() -> None:
     assert "Use for any read-only task: investigation, debugging, audit" in compact
     assert (
         "Dispatch each task to `claude_code`, `codex`, `opencode`, `cursor`, `hermes`, "
-        "`agy`, or `pi`: "
-        '`sys_session_send(agent="claude_code"|"codex"|"opencode"|"cursor"|"hermes"|"agy"|"pi", '
+        "or `pi`: "
+        '`sys_session_send(agent="claude_code"|"codex"|"opencode"|"cursor"|"hermes"|"pi", '
         'title="explore-<task_slug>", '
         'args={purpose: "explore", input: "<question + exact scope + evidence requested>"})`'
     ) in compact
@@ -397,7 +395,6 @@ def test_subagent_cancellation_guidance_present() -> None:
     ) in config_compact
     assert "`claude_code` workers are hard-stopped" in config_compact
     assert "`codex` cancellation is currently best-effort" in config_compact
-    assert "`agy` (`antigravity-native`) has no dedicated interrupt handler" in config_compact
 
     assert (
         "`sys_cancel_task` with `task_id` set to the recorded `conversation_id`"
@@ -428,7 +425,7 @@ def test_orchestrator_guardrails(polly_spec: AgentSpec) -> None:
 def test_subagent_guardrails(polly_spec: AgentSpec) -> None:
     """Each sub-agent carries the blast_radius gate (push/destructive)."""
     by_name = {a.name: a for a in polly_spec.sub_agents}
-    for name in ("claude_code", "codex", "opencode", "cursor", "hermes", "agy", "pi"):
+    for name in ("claude_code", "codex", "opencode", "cursor", "hermes", "pi"):
         guardrails = by_name[name].guardrails
         assert guardrails is not None, name
         assert [p.name for p in guardrails.policies] == ["blast_radius"], name
@@ -461,6 +458,6 @@ def test_function_policies_have_nonempty_arguments(polly_spec: AgentSpec) -> Non
             )
             checked += 1
     # orchestrator: blast_radius + spawn_bounds + headless_subagent_purpose_guard
-    # = 3; sub-agents: blast_radius x7 (claude_code, codex, opencode, cursor,
-    # hermes, agy, pi) = 7 -> 10 total. Fewer = a policy dropped.
-    assert checked == 10, f"expected 10 function policies in the bundle, inspected {checked}"
+    # = 3; sub-agents: blast_radius x6 (claude_code, codex, opencode, cursor,
+    # hermes, pi) = 6 -> 9 total. Fewer = a policy dropped.
+    assert checked == 9, f"expected 9 function policies in the bundle, inspected {checked}"

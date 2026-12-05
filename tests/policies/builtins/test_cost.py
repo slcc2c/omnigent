@@ -781,4 +781,25 @@ def test_cost_budget_allow_unpriced_skips_unpriced_ask() -> None:
 
     permissive_gate = cost_budget(max_cost_usd=10.0, allow_unpriced=True)
     assert permissive_gate(event) == {"result": "ALLOW"}
-    assert validate_factory_params(_HANDLER, {"max_cost_usd": 10.0, "allow_unpriced": True}) is None
+    assert (
+        validate_factory_params(_HANDLER, {"max_cost_usd": 10.0, "allow_unpriced": True}) is None
+    )
+
+
+def test_cost_budget_skips_soft_ask_in_child_session_but_enforces_hard_cap() -> None:
+    """Spawned child sessions abstain on soft ask_thresholds_usd while keeping max_cost_usd."""
+    gate = cost_budget(max_cost_usd=15.0, ask_thresholds_usd=[5.0], allow_unpriced=True)
+    child_soft = _tool(5.18, model="claude-haiku-5-5")
+    child_soft["context"]["conversation_id"] = "conv_child"
+    child_soft["context"]["root_conversation_id"] = "conv_root"
+    assert gate(child_soft) == {"result": "ALLOW"}
+
+    root_soft = _tool(5.18, model="claude-haiku-5-5")
+    root_soft["context"]["conversation_id"] = "conv_root"
+    root_soft["context"]["root_conversation_id"] = "conv_root"
+    assert gate(root_soft)["result"] == "ASK"
+
+    child_hard = _tool(15.50, model="claude-opus-4-8")
+    child_hard["context"]["conversation_id"] = "conv_child"
+    child_hard["context"]["root_conversation_id"] = "conv_root"
+    assert gate(child_hard)["result"] == "DENY"

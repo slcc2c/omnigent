@@ -39,7 +39,7 @@ describe("smartRoutingUnavailableReason", () => {
     ).toEqual({ kind: "wrappers-missing" });
   });
 
-  it("is null when at least two arms are ready even if antigravity-native is unready", () => {
+  it("ignores non-arm harnesses such as antigravity-native in unreadyHarnesses", () => {
     expect(
       smartRoutingUnavailableReason({
         routingEnabled: true,
@@ -58,7 +58,7 @@ describe("smartRoutingUnavailableReason", () => {
       }),
     ).toEqual({
       kind: "harnesses-unready",
-      harnesses: ["claude-native", "codex-native", "antigravity-native"],
+      harnesses: ["claude-native", "codex-native"],
     });
   });
 
@@ -163,7 +163,7 @@ describe("smartRoutingUnavailableReason", () => {
       }),
     ).toEqual({
       kind: "not-gateway-backed",
-      harnesses: ["claude-native", "codex-native", "antigravity-native"],
+      harnesses: ["claude-native", "codex-native"],
     });
   });
 
@@ -174,12 +174,12 @@ describe("smartRoutingUnavailableReason", () => {
       smartRoutingUnavailableReason({
         routingEnabled: true,
         wrappersRegistered: true,
-        unreadyHarnesses: ["claude-native", "antigravity-native"],
+        unreadyHarnesses: ["claude-native"],
         notGatewayBackedHarnesses: ["codex-native"],
       }),
     ).toEqual({
       kind: "harnesses-unready",
-      harnesses: ["claude-native", "antigravity-native"],
+      harnesses: ["claude-native"],
     });
   });
 
@@ -268,7 +268,7 @@ describe("smartRoutingDroppedMessage", () => {
 
   it("blames registration when a wrapper agent is missing", () => {
     expect(smartRoutingDroppedMessage({ kind: "wrappers-missing" }, context)).toBe(
-      "Smart Routing needs the Claude Code, Codex and Antigravity agents registered on this server — switched to Claude Code.",
+      "Smart Routing needs the Claude Code and Codex agents registered on this server — switched to Claude Code.",
     );
   });
 

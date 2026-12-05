@@ -446,6 +446,25 @@ def _build_sys_session_send_schema(
                                             "creates the session; ignored on continuation sends."
                                         ),
                                     },
+                                    "cwd": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": (
+                                            "Optional existing directory or git worktree path "
+                                            "for the child session's working directory. Applies "
+                                            "only when this send creates the session."
+                                        ),
+                                    },
+                                    "worktree": {
+                                        "type": "boolean",
+                                        "description": (
+                                            "Whether to provision a dedicated git worktree for "
+                                            "the child session on create. Defaults to true when "
+                                            "purpose is 'implement' and 'cwd' is omitted, and "
+                                            "false for read-only purposes ('review', 'explore', "
+                                            "'search')."
+                                        ),
+                                    },
                                 },
                                 "required": ["input"],
                                 "additionalProperties": False,

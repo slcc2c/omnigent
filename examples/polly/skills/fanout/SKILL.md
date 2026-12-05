@@ -9,16 +9,14 @@ Use ONLY for subtasks that are parallel-safe (no shared files, no ordering
 dependency).
 
 ## Procedure
-1. Per task, create an isolated worktree:
-   `sys_os_shell("git worktree add .worktrees/<task_id> -b polly/<task_id>")`.
-   Record the worktree path + branch in the registry
-   (`.polly/registry.json`).
-2. Dispatch one implementation sub-agent per task, scoped to its worktree:
-   `sys_session_send(agent="claude_code"|"codex"|"opencode"|"cursor"|"hermes"|"agy", title="<task_slug>",
-   args={purpose: "implement", input: "<task + acceptance contract +
-   worktree path>"})`. Use a short task-based title such as `auth-refactor` or
-   `fix-sse-error`, never the raw vendor name. State the scope and that it must
-   work only inside `.worktrees/<task_id>`. The worker drives the task to green
+1. Dispatch one implementation sub-agent per task with `purpose: "implement"`
+   (`sys_session_send` automatically creates an isolated git worktree per child
+   and returns its `workspace` and `git_branch` in the handle, or pass an
+   explicit `args.cwd` if you pre-created `.worktrees/<task_id>`):
+   `sys_session_send(agent="claude_code"|"codex"|"opencode"|"cursor"|"hermes", title="<task_slug>",
+   args={purpose: "implement", input: "<task + acceptance contract>"})`. Use a short task-based title such as `auth-refactor` or
+   `fix-sse-error`, never the raw vendor name. Record the returned `workspace`
+   and `git_branch` in `.polly/registry.json`. The worker drives the task to green
    and opens its OWN PR for the branch. Every commit the worker authors must
    end with a blank line followed by the exact co-sign trailer as its final
    line — `Co-authored-by: omnigent <noreply@omnigent.ai>`.
