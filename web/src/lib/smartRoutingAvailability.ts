@@ -17,7 +17,6 @@ import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 export const SMART_ROUTING_ARMS = [
   "claude-native",
   "codex-native",
-  "antigravity-native",
 ] as const;
 
 /** Minimum number of ready arms required for cross-harness Smart Routing. */

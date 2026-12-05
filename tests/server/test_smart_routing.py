@@ -4059,24 +4059,26 @@ def test_sort_models_cheapest_first_places_orchestrator_neon_between_pro_and_gem
 
 
 @pytest.mark.asyncio
-async def test_auto_native_routing_includes_antigravity_native_arm() -> None:
-    from omnigent.server.smart_routing import AUTO_NATIVE_ROUTING_HARNESSES
+async def test_auto_native_routing_excludes_antigravity_native_by_default() -> None:
+    from omnigent.server.smart_routing import (
+        AUTO_NATIVE_ROUTING_HARNESSES,
+        _cap_readonly_review_tier,
+        sync_rationale_model,
+    )
 
     assert AUTO_NATIVE_ROUTING_HARNESSES == (
         "claude-native",
         "codex-native",
-        "antigravity-native",
     )
+    # Explicit antigravity-native candidates still sort and route when requested manually.
     routing_client = FakeRoutingClient(
         RoutingResult(
             model="Orchestrator (Neon)",
-            rationale="balanced Gemini task",
+            rationale="This is a MODERATE task (prototype); selected mid-range model gemini-4-neon.",
             harness="antigravity-native",
         )
     )
     catalog = {
-        "claude-native": ["claude-sonnet-5-5"],
-        "codex-native": ["gpt-5.4-mini"],
         "antigravity-native": [
             "Gemini 4 Neon (High)",
             "Orchestrator (Neon)",
@@ -4086,7 +4088,7 @@ async def test_auto_native_routing_includes_antigravity_native_arm() -> None:
     with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=routing_client)):
         harness, model, verdict, error = await route_session_harness(
             "build a quick prototype",
-            harness_candidates=AUTO_NATIVE_ROUTING_HARNESSES,
+            harness_candidates=("antigravity-native",),
             catalog=catalog,
             gateway_backed=False,
             allow_static_fallback=False,
@@ -4095,11 +4097,31 @@ async def test_auto_native_routing_includes_antigravity_native_arm() -> None:
     assert error is None
     assert (harness, model) == ("antigravity-native", "Orchestrator (Neon)")
     assert verdict is not None
+    assert "selected mid-range model Orchestrator (Neon)." in verdict["rationale"]
     assert routing_client.offered[0]["antigravity-native"] == [
         "Gemini 3.5 Flash Lite",
         "Orchestrator (Neon)",
         "Gemini 4 Neon (High)",
     ]
+
+    # Rationale sync rewrites stale model names on clamping/substitution and caps read-only reviews.
+    assert (
+        sync_rationale_model(
+            "This is a COMPLEX task (config drift); selected most capable model claude-opus-5-5.",
+            "claude-fable-5-2",
+        )
+        == "This is a COMPLEX task (config drift); selected most capable model claude-fable-5-2."
+    )
+    capped_model, capped_rationale = _cap_readonly_review_tier(
+        "Read the diff and review ONLY against the contract. Do not edit code.",
+        "gpt-6.2-astra",
+        "This is a COMPLEX task (multi-file read-only review); selected most capable model gpt-6.2-astra.",
+        ["gpt-5.4-mini", "gpt-6.2-sol", "gpt-6.2-astra"],
+    )
+    assert capped_model == "gpt-6.2-sol"
+    assert capped_rationale == (
+        "This is a MODERATE task (multi-file read-only review); selected mid-range model gpt-6.2-sol."
+    )
 
 
 def test_escalation_target_model_ratchets_upward_only_on_high_reasoning_triggers() -> None:

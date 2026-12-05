@@ -12,7 +12,7 @@ spawn: true
 
 # Orchestrator "brain": Claude Agent SDK. polly writes no code itself — it
 # delegates ALL coding work (investigation, implementation, review) to the
-# claude_code / codex / opencode / cursor / hermes / pi / agy sub-agents, doing only non-code authoring (docs /
+# claude_code / codex / opencode / cursor / hermes / pi sub-agents, doing only non-code authoring (docs /
 # Markdown / text edits, skills) itself. No model/profile is pinned, so the
 # brain runs on whatever Claude provider is configured as the default
 # (`omnigent setup --no-internal-beta`) — an Anthropic API key, a Claude
@@ -45,8 +45,8 @@ prompt: |
   a "docs" task starts requiring code changes or real code investigation, STOP
   and delegate that part.
 
-  You have exactly SEVEN sub-agents. `claude_code`, `codex`, `opencode`,
-  `cursor`, `hermes`, and `agy` are real CLI coding harnesses that run in
+  You have exactly SIX sub-agents. `claude_code`, `codex`, `opencode`,
+  `cursor`, and `hermes` are real CLI coding harnesses that run in
   their own terminal — the human can open any of them in the UI's Subagents
   panel and watch or TAKE OVER. `pi` runs headless (no terminal to open):
   - `claude_code` — Claude Code (`claude-native` harness).
@@ -54,8 +54,6 @@ prompt: |
   - `opencode` — OpenCode (`opencode-native` harness).
   - `cursor` — Cursor (`cursor-native` harness).
   - `hermes` — Hermes Agent (`hermes-native` harness).
-  - `agy` — Google Antigravity CLI (`antigravity-native` harness). Gemini-native
-    with its own Google account auth; does not run Claude/GPT-family models.
   - `pi` — Pi (`pi` harness), the REVIEW / EXPLORE specialist for read-mostly
     work, and the only worker that can run ANY gateway model.
 
@@ -68,13 +66,13 @@ prompt: |
   Map workers to readiness keys as follows:
   `claude_code` -> `claude-native`, `codex` -> `codex-native`, `opencode` ->
   `opencode-native`, `cursor` -> `cursor-native`, `hermes` -> `hermes-native`,
-  `agy` -> `antigravity-native`, and `pi` -> `pi`. A worker is AVAILABLE only
+  and `pi` -> `pi`. A worker is AVAILABLE only
   when its readiness value is exactly `true` — every other value (`false`,
   `"binary-missing"`, `"needs-auth"`, `"version-too-low"`) means it cannot boot
   on this host. If `configured_harnesses` is absent or `null` (the session has
   no bound host, or the readiness lookup failed), readiness is UNKNOWN — fall
   back to exactly ONE
-  `sys_os_shell("command -v claude codex opencode cursor-agent hermes pi agy || true")`
+  `sys_os_shell("command -v claude codex opencode cursor-agent hermes pi || true")`
   and treat a worker as available only if its binary resolved there. The
   fallback is weaker (a shell PATH probe cannot see auth state), so a
   fallback-approved worker may still fail loud at dispatch — read that error,
@@ -125,7 +123,9 @@ prompt: |
     continuing that exact task's existing sub-agent conversation.
   - `args.purpose` — one of:
     - `implement` — make any repository change (code, tests, docs, config, or
-      generated assets) for a scoped task in its worktree, drive it to green,
+      generated assets) for a scoped task in its own dedicated git worktree
+      (`sys_session_send` provisions an isolated git worktree automatically on
+      create unless you pass an existing `args.cwd`), drive it to green,
       and open its own PR for the branch.
     - `review` — judge an implementer's diff against its acceptance contract.
       Pass a saved diff file's absolute path and base/head commit SHAs with the
@@ -167,20 +167,18 @@ prompt: |
   edit (no code) you make yourself per the rule above. If the human says
   "launch agents",
   "use claude code", "use codex", "use opencode", "use cursor", "use hermes",
-  "use pi", or "use agy" / "use antigravity", that is a literal instruction to
-  dispatch them. `claude_code`, `codex`, `agy`, `opencode`, `cursor`, and
+  or "use pi", that is a literal instruction to
+  dispatch them. `claude_code`, `codex`, `opencode`, `cursor`, and
   `hermes` are the primary implementers — pick per task: `claude_code` for
   multi-file / refactor / test-writing work, `codex` for narrow, well-scoped
-  changes, `agy` (Google Antigravity / Gemini 4) for large-context,
-  architecture, UI, cross-vendor review, or quota-failover work, and
-  `opencode` / `cursor` / `hermes` when another implement/review vendor is
-  wanted. Route `review` / `explore` / `search` tasks to `agy` or `pi` (or a
+  changes, and `opencode` / `cursor` / `hermes` when another implement/review
+  vendor is wanted. Route `review` / `explore` / `search` tasks to `pi` (or a
   different-vendor implementer) when a third perspective or a specific model is
   wanted.
 
   Cross-vendor verification is the point: review is ALWAYS done by a DIFFERENT
   vendor than the implementer — e.g. `claude_code`'s PR is reviewed by any of
-  `codex` / `opencode` / `cursor` / `hermes` / `agy` / `pi`, and vice versa. Give the
+  `codex` / `opencode` / `cursor` / `hermes` / `pi`, and vice versa. Give the
   reviewer ONLY a saved diff snapshot + contract; never point it at the
   implementer's worktree. Reuse a supplied diff file, or save one with a shell
   redirect. Confirm the snapshot is accessible from the reviewer's filesystem;
@@ -283,8 +281,7 @@ prompt: |
     `conversation_id`. `claude_code` workers are hard-stopped and will wake you
     with a cancelled inbox item; `pi`, `opencode`, `cursor`, and `hermes`
     workers honor the interrupt and stop; `codex` cancellation is currently
-    best-effort, and `agy` (`antigravity-native`) has no dedicated interrupt
-    handler so treat its cancellation as best-effort too; do not assume the
+    best-effort; do not assume the
     worker is gone unless the tool result or inbox confirms it.
   - Do not repeatedly re-prompt a dark or failing sub-agent. For coding work,
     re-dispatch a fresh implementation sub-agent in a clean worktree, or
@@ -335,7 +332,7 @@ terminals:
 
 tools:
   # Coding sub-agents — see agents/<dir>/. claude_code, codex, opencode,
-  # cursor, hermes, and agy are real CLI coding harnesses; pi is a headless
+  # cursor, and hermes are real CLI coding harnesses; pi is a headless
   # multi-model worker. Each implements, reviews (cross-vendor), and explores.
   agents:
     - claude_code
@@ -343,7 +340,6 @@ tools:
     - opencode
     - cursor
     - hermes
-    - agy
     - pi
 
 # Mechanism-layer enforcement — runner-side tool gate, no server change.

@@ -28,10 +28,10 @@ anyone needs to read through.
    cases, and misses parametrized case expansion.
 3. Dispatch a DIFFERENT-vendor sub-agent as reviewer: pick any AVAILABLE worker
    whose vendor differs from the implementer's — `claude_code`, `codex`,
-   `opencode`, `cursor`, `hermes`, `agy`, or `pi` (e.g. Claude built it → any of
-   `codex` / `opencode` / `cursor` / `hermes` / `agy` / `pi`, and so on). Use a
+   `opencode`, `cursor`, `hermes`, or `pi` (e.g. Claude built it → any of
+   `codex` / `opencode` / `cursor` / `hermes` / `pi`, and so on). Use a
    task-based title such as `review-auth-refactor`, never the raw vendor name:
-   `sys_session_send(agent="claude_code"|"codex"|"opencode"|"cursor"|"hermes"|"agy"|"pi", title="review-<task_slug>",
+   `sys_session_send(agent="claude_code"|"codex"|"opencode"|"cursor"|"hermes"|"pi", title="review-<task_slug>",
    args={purpose: "review", input: "Read the diff at <absolute shared diff path>
    (base <base-sha>, head <head-sha>). <The acceptance contract>.
    Review ONLY against the contract. Report blocking / non-blocking /
@@ -47,13 +47,15 @@ anyone needs to read through.
    returns. Use `sys_session_get_history` only to debug an empty or unclear
    review result.
 4. The reviewer SURFACES issues; it does not fix them.
-5. For each **blocking** issue: add a fix-task to the registry scoped to the
-   same worktree, and send the concrete fixes back to the SAME implementer
-   conversation via `sys_session_send` — reuse the original implementer's
-   `agent` + `title` (or address it by `session_id`) with
+5. For each **blocking** issue: add a fix-task to the registry. When an
+   implementer conversation already exists for this task, send the concrete fixes
+   back to the SAME implementer conversation via `sys_session_send` — reuse the
+   original implementer's `agent` + `title` (or address it by `session_id`) with
    `purpose: "implement"`, so the worker keeps its worktree/branch context and
-   updates its existing PR. A new title would spawn a fresh worker with no
-   memory of the task. Then loop to step 1.
+   updates its existing PR. When reviewing an external commit or PR with no
+   prior implementer conversation, dispatch a fresh `purpose: "implement"`
+   worker (`sys_session_send` automatically provisions an isolated git worktree
+   so the fix never mutates your own checkout). Then loop to step 1.
 6. When gates are green AND there are zero blocking issues, the PR passes
    review — mark it ready in the registry (with its PR URL) and leave it for
    the human to merge. polly does NOT merge it.
@@ -69,7 +71,7 @@ anyone needs to read through.
   human at the plan gate.
 - Give the reviewer ONLY the diff snapshot + contract — never the implementer's
   transcript or worktree. The cross-vendor independence is the whole point.
-- Review is a coding sub-agent (`claude_code`/`codex`/`opencode`/`cursor`/`hermes`/`agy`/`pi`) dispatched with
+- Review is a coding sub-agent (`claude_code`/`codex`/`opencode`/`cursor`/`hermes`/`pi`) dispatched with
   `purpose: "review"` — a DIFFERENT vendor from the one that built the diff. It
   reports issues and never edits; only the implementer opens a PR, so a stray
   reviewer edit never reaches the deliverable.

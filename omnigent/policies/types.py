@@ -260,6 +260,7 @@ class EvaluationContext:
     labels: dict[str, str] | None = None
     llm_client: PolicyLLMClient | None = None
     conversation_id: str | None = None
+    root_conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
     # True while the engine checks one path of a multi-path call (see the engine).
