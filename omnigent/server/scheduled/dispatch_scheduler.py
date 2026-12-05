@@ -33,6 +33,7 @@ from omnigent.server.scheduled.schedule import (
     retry_attempt,
     scheduled_trigger_key,
     timer_interval,
+    uses_fast_trigger_polling,
 )
 from omnigent.server.scheduled.telemetry import (
     run_log_context,
@@ -1053,7 +1054,11 @@ class PersistentTaskScheduler:
         its saved schedule's next occurrence, so ``COUNT`` or ``UNTIL`` still ends it.
         """
         occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
-        if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
+        if (
+            occurrence is not None
+            and self._busy_until is not None
+            and uses_fast_trigger_polling(task)
+        ):
             delay = await asyncio.to_thread(self.trigger_poll_seconds, task)
             return min(occurrence, now + delay)
         return occurrence

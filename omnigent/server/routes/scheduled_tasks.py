@@ -135,6 +135,7 @@ from omnigent.server.scheduled.schedule import (
     retry_attempt,
     timer_origin,
     timer_rule,
+    uses_fast_trigger_polling,
 )
 from omnigent.server.scheduled.session_triggers import (
     EVENT_TRIGGER_RULE,
@@ -687,7 +688,7 @@ def _to_response(
         "id": task.id,
         "name": task.name,
         "prompt": task.prompt,
-        "rrule": None if hide_trigger_rrule and is_trigger_automation(task) else task.rrule,
+        "rrule": None if hide_trigger_rrule and uses_fast_trigger_polling(task) else task.rrule,
         "trigger_config": task.trigger_config,
         # JSON key preserved for API/UI stability; the DB column + entity
         # attribute are now ``user_id``.
