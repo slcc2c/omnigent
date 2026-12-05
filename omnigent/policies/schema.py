@@ -230,6 +230,7 @@ class EventContext(TypedDict, total=False):
     # ``str | None``: the value is ``ctx.conversation_id``, injected by the
     # engine. ``None`` only in contexts with no engine.
     conversation_id: str | None
+    root_conversation_id: str | None
     # ``str | None``: the value is ``ctx.conversation_title``, ``None`` when
     # the conversation has no title yet.
     conversation_title: str | None

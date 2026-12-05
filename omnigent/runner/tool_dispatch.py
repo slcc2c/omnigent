@@ -2465,6 +2465,58 @@ def _subagent_cost_budget_from_args(
     return None
 
 
+def _subagent_purpose_from_args(args: _JsonObject) -> str | None:
+    """Extract optional ``purpose`` string from ``sys_session_send`` object args."""
+    raw_args = args.get("args")
+    if not isinstance(raw_args, dict):
+        return None
+    raw_purpose = raw_args.get("purpose")
+    if raw_purpose is None:
+        return None
+    if not isinstance(raw_purpose, str) or not raw_purpose.strip():
+        raise ValueError("'purpose' must be a non-empty string when provided")
+    return raw_purpose.strip().lower()
+
+
+def _subagent_cwd_from_args(args: _JsonObject) -> str | None:
+    """Extract optional ``cwd`` directory override from ``sys_session_send`` object args."""
+    raw_args = args.get("args")
+    if not isinstance(raw_args, dict):
+        return None
+    raw_cwd = raw_args.get("cwd")
+    if raw_cwd is None:
+        return None
+    if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+        raise ValueError("'cwd' must be a non-empty string when provided")
+    return raw_cwd.strip()
+
+
+def _subagent_worktree_from_args(args: _JsonObject) -> bool | None:
+    """Extract optional boolean ``worktree`` flag from ``sys_session_send`` object args."""
+    raw_args = args.get("args")
+    if not isinstance(raw_args, dict):
+        return None
+    raw_wt = raw_args.get("worktree")
+    if raw_wt is None:
+        return None
+    if not isinstance(raw_wt, bool):
+        raise ValueError("'worktree' must be a boolean when provided")
+    return raw_wt
+
+
+_BRANCH_SLUG_INVALID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _sanitize_subagent_branch_slug(name: str) -> str:
+    """Build a safe git branch segment from a sub-agent session title."""
+    cleaned = _BRANCH_SLUG_INVALID_RE.sub("-", name.strip()).strip("-./")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "-")
+    if cleaned.endswith(".lock"):
+        cleaned = cleaned[: -len(".lock")].rstrip("-./")
+    return (cleaned[:48].rstrip("-./")) or "task"
+
+
 def _subagent_allowed_harnesses(
     sub_agent_name: str, agent_spec: AgentSpec | None
 ) -> frozenset[str]:
@@ -2756,6 +2808,24 @@ async def _execute_subagent_tool(
     except (ValueError, TypeError) as exc:
         return f"Error: sys_session_send invalid 'cost_budget': {exc}"
 
+    try:
+        purpose = _subagent_purpose_from_args(args)
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'purpose': {exc}"
+
+    try:
+        cwd_override = _subagent_cwd_from_args(args)
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'cwd': {exc}"
+
+    try:
+        worktree_flag = _subagent_worktree_from_args(args)
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'worktree': {exc}"
+
+    if cwd_override is not None and worktree_flag is True:
+        return "Error: sys_session_send cannot combine 'cwd' with worktree=true"
+
     # By-session-id mode: post to an existing direct child instead of
     # spawning/continuing a named (agent, title) sub-agent.
     target_session_id = args.get("session_id")
@@ -2801,6 +2871,12 @@ async def _execute_subagent_tool(
                 "existing session. Re-send without 'cost_budget' to continue "
                 f"session {target_session_id!r}."
             )
+        if cwd_override is not None or worktree_flag is not None:
+            return (
+                "Error: sys_session_send 'cwd'/'worktree' applies only when a "
+                "sub-agent session is first created; it cannot change an "
+                f"existing session ({target_session_id!r})."
+            )
         dispatch_created_by = await _session_turn_actor(
             server_client=server_client,
             conversation_id=conversation_id,
@@ -2843,12 +2919,16 @@ async def _execute_subagent_tool(
     # list when it starts the child turn.
     # Try runner-local cache first, then fall back to server query.
     parent_agent_id = _runner_app.get_session_agent_id(conversation_id)
+    parent_workspace: str | None = None
     if parent_agent_id is None:
         try:
             sess_resp = await _get_session_metadata(server_client, conversation_id, timeout=10.0)
             if sess_resp.status_code == 200:
-                parent_agent_id = sess_resp.json().get("agent_id")
-        except (httpx.HTTPError, RuntimeError):
+                sess_payload = sess_resp.json()
+                if isinstance(sess_payload, dict):
+                    parent_agent_id = _optional_string(sess_payload.get("agent_id"))
+                    parent_workspace = _optional_string(sess_payload.get("workspace"))
+        except (httpx.HTTPError, RuntimeError, ValueError):
             pass
     if parent_agent_id is None:
         return "Error: cannot resolve parent agent_id for sub-agent dispatch"
@@ -2908,6 +2988,13 @@ async def _execute_subagent_tool(
                 f"{child_session_id}. Re-send without 'cost_budget' to "
                 "continue it, or sys_session_close it first to spawn a "
                 "fresh session with the requested budget."
+            )
+        if cwd_override is not None or worktree_flag is not None:
+            return (
+                f"Error: sys_session_send 'cwd'/'worktree' applies only when a "
+                f"sub-agent session is first created; {sub_agent_name!r} "
+                f"title {session_name!r} already exists as {child_session_id}. "
+                "Re-send without 'cwd'/'worktree' to continue it."
             )
         child_wrapper_label = _session_wrapper_label(existing)
         existing_work = _subagent_work.get_subagent_work(child_session_id)
@@ -3039,6 +3126,78 @@ async def _execute_subagent_tool(
                     f"Install/upgrade it with: {install} "
                     f"(or don't dispatch to {sub_agent_name!r} here)."
                 )
+        child_labels: dict[str, str] = {_subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: work_id}
+        provisioned_worktree_root: str | None = None
+        child_workspace_resolved: str | None = None
+        child_git_branch: str | None = None
+        if cwd_override is not None:
+            resolved_cwd = Path(cwd_override).expanduser()
+            if not resolved_cwd.is_dir():
+                return (
+                    f"Error: sys_session_send 'cwd' is not an existing directory: {cwd_override!r}"
+                )
+            child_workspace_resolved = str(resolved_cwd.resolve())
+        else:
+            should_create_worktree = (
+                worktree_flag if worktree_flag is not None else (purpose == "implement")
+            )
+            if should_create_worktree:
+                if parent_workspace is None:
+                    try:
+                        sess_resp = await _get_session_metadata(
+                            server_client, conversation_id, timeout=10.0
+                        )
+                        if sess_resp.status_code == 200:
+                            sess_payload = sess_resp.json()
+                            if isinstance(sess_payload, dict):
+                                parent_workspace = _optional_string(sess_payload.get("workspace"))
+                    except (httpx.HTTPError, RuntimeError, ValueError):
+                        pass
+                if parent_workspace is None:
+                    env_ws = os.environ.get("OMNIGENT_RUNNER_WORKSPACE", "").strip()
+                    parent_workspace = env_ws or None
+                if not parent_workspace:
+                    if worktree_flag is True:
+                        return (
+                            "Error: sys_session_send cannot create a git worktree: "
+                            "parent session has no workspace configured"
+                        )
+                else:
+                    from omnigent.host.git_worktree import WorktreeError, create_worktree
+                    from omnigent.server.routes._host_worktree import (
+                        WORKTREE_ROOT_LABEL_KEY,
+                        worktree_root_fingerprint,
+                    )
+
+                    branch_slug = _sanitize_subagent_branch_slug(str(session_name))
+                    branch_name = f"omni/{branch_slug}-{work_id[:8]}"
+                    try:
+                        created_wt = await asyncio.to_thread(
+                            create_worktree,
+                            repo_path=parent_workspace,
+                            branch_name=branch_name,
+                            timeout_s=30.0,
+                        )
+                    except WorktreeError as exc:
+                        if worktree_flag is True:
+                            return (
+                                f"Error: sys_session_send failed to create git worktree: "
+                                f"{exc.message}"
+                            )
+                        _logger.debug(
+                            "sys_session_send: skipping auto-worktree for %r in %r: %s",
+                            session_name,
+                            parent_workspace,
+                            exc.message,
+                        )
+                    else:
+                        provisioned_worktree_root = created_wt.worktree_path
+                        child_workspace_resolved = created_wt.workspace or created_wt.worktree_path
+                        child_git_branch = created_wt.branch
+                        child_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(
+                            created_wt.worktree_path
+                        )
+
         # Create child session on the server (no initial items —
         # those go via a separate POST so the server forwards them
         # to the runner and triggers a turn).
@@ -3047,8 +3206,15 @@ async def _execute_subagent_tool(
             "parent_session_id": conversation_id,
             "title": f"{sub_agent_name}:{session_name}",
             "sub_agent_name": sub_agent_name,
-            "labels": {_subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: work_id},
+            "labels": child_labels,
         }
+        if child_workspace_resolved is not None:
+            create_body["workspace"] = child_workspace_resolved
+        if child_git_branch is not None:
+            create_body["git"] = {
+                "branch_name": child_git_branch,
+                "existing_worktree": True,
+            }
         if harness_override_canonical is not None:
             create_body["harness_override"] = harness_override_canonical
         if model is not None:
@@ -3183,6 +3349,13 @@ async def _execute_subagent_tool(
                 "Retry the same send to continue in a fresh child."
             )
         if resp is None or resp.status_code >= 400:
+            if provisioned_worktree_root is not None:
+                from omnigent.host.git_worktree import WorktreeError, remove_worktree
+
+                with contextlib.suppress(WorktreeError):
+                    await asyncio.to_thread(
+                        remove_worktree, worktree_path=provisioned_worktree_root, force=True
+                    )
             status = resp.status_code if resp is not None else 0
             text = resp.text[:200] if resp is not None else "(no response)"
             return f"Error: failed to create child session: {status} {text}"
@@ -3356,18 +3529,21 @@ async def _execute_subagent_tool(
 
     # Return the structured handle mirrored from ``spawn.py``. The debug panel
     # parses this to discover child sessions in the sidebar.
-    return json.dumps(
-        {
-            "task_id": child_session_id,
-            "handle_id": child_session_id,
-            "conversation_id": child_session_id,
-            "kind": "sub_agent",
-            "agent": sub_agent_name,
-            "title": session_name,
-            "status": "launching",
-            "message": _subagent_launching_message(sub_agent_name, session_name, child_session_id),
-        }
-    )
+    handle_payload: _JsonObject = {
+        "task_id": child_session_id,
+        "handle_id": child_session_id,
+        "conversation_id": child_session_id,
+        "kind": "sub_agent",
+        "agent": sub_agent_name,
+        "title": session_name,
+        "status": "launching",
+        "message": _subagent_launching_message(sub_agent_name, session_name, child_session_id),
+    }
+    if created_child and child_workspace_resolved is not None:
+        handle_payload["workspace"] = child_workspace_resolved
+    if created_child and child_git_branch is not None:
+        handle_payload["git_branch"] = child_git_branch
+    return json.dumps(handle_payload)
 
 
 async def _send_to_existing_session(

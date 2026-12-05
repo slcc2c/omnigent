@@ -531,7 +531,16 @@ def cost_budget(
                 }
             # Already on a cheaper model — the downgrade gate is satisfied.
             return _ALLOW
-        if thresholds:
+        cid = context.get("conversation_id")
+        root_cid = context.get("root_conversation_id")
+        is_child_session = bool(
+            isinstance(cid, str)
+            and cid
+            and isinstance(root_cid, str)
+            and root_cid
+            and cid != root_cid
+        )
+        if thresholds and not is_child_session:
             # Highest checkpoint the cost has crossed so far.
             crossed = max((t for t in thresholds if cost >= t), default=None)
             if crossed is not None:

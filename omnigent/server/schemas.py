@@ -1855,7 +1855,12 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         :returns: The validated instance.
         :raises ValueError: If ``git`` is set but ``host_id`` is not.
         """
-        if self.git is not None and self.host_id is None and self.project_id is None:
+        if (
+            self.git is not None
+            and self.host_id is None
+            and self.project_id is None
+            and not (self.git.existing_worktree and self.parent_session_id is not None)
+        ):
             raise ValueError("git worktree creation requires host_id")
         return self
 

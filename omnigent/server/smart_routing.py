@@ -607,13 +607,17 @@ stable model intents and choose the corresponding relative position:
              Examples: greetings, quick lookups, one-line fixes, trivial Q&A.
 
   MODERATE → {balanced_intent}: middle available model
-             Examples: single-file edits, debugging a known issue, brief explanations.
+             Examples: single-file edits, debugging a known issue, brief explanations,
+             read-only diff/PR reviews, acceptance-contract audits, codebase lookups,
+             and issue triage.
 
   COMPLEX  → {powerful_intent}: last available model
              Examples: multi-file refactors, architecture decisions, security analysis,
              long reasoning chains, tasks requiring high accuracy or broad context,
              or short planning/interview triggers (e.g. "grill me", "/grill-me",
              "/plan", "/boost", "interview me", "red-team", "challenge this").
+             Keep bounded read-only reviews and contract checks on MODERATE unless
+             an explicit planning/red-team trigger is present.
              Do not judge complexity by prompt length alone.
 
 The rationale field must follow this exact pattern so the explanation is consistent
@@ -641,6 +645,68 @@ def _build_rubric(available_models: dict[str, list[str]]) -> str:
 
 
 _STATED_TIER = re.compile(r"This is an? (SIMPLE|MODERATE|COMPLEX) task\b")
+
+_RATIONALE_SELECTED_MODEL = re.compile(
+    r"(selected\s+)(cheapest|mid-range|most capable)(\s+model\s+)(.+?)(?=\.(?:\s|$)|;|$)",
+    re.IGNORECASE,
+)
+
+_TIER_DESCRIPTOR: dict[str, str] = {
+    "SIMPLE": "cheapest",
+    "MODERATE": "mid-range",
+    "COMPLEX": "most capable",
+}
+
+_READONLY_REVIEW_HINT = re.compile(
+    r"\b(?:read[\s-]?only|do\s+not\s+edit(?:\s+code)?|never\s+edit(?:\s+code)?|"
+    r"review\s+only\s+against\s+the\s+contract|report\s+blocking\s*/\s*non-blocking)\b",
+    re.IGNORECASE,
+)
+
+
+def sync_rationale_model(
+    rationale: str,
+    final_model: str,
+    *,
+    tier_override: str | None = None,
+) -> str:
+    """Keep rationale tier and 'selected ... model <id>' synced with *final_model*."""
+    if not rationale or not final_model:
+        return rationale
+    updated = rationale
+    if tier_override in _TIER_DESCRIPTOR:
+        updated = _STATED_TIER.sub(f"This is a {tier_override} task", updated, count=1)
+        descriptor = _TIER_DESCRIPTOR[tier_override]
+        return _RATIONALE_SELECTED_MODEL.sub(
+            rf"\g<1>{descriptor}\g<3>{final_model}",
+            updated,
+            count=1,
+        )
+    return _RATIONALE_SELECTED_MODEL.sub(
+        rf"\g<1>\g<2>\g<3>{final_model}",
+        updated,
+        count=1,
+    )
+
+
+def _cap_readonly_review_tier(
+    message: str, model: str, rationale: str, models: list[str]
+) -> tuple[str, str]:
+    """Keep bounded read-only reviews/audits on MODERATE unless explicitly escalated."""
+    if len(models) < 3 or model not in models or model != models[-1]:
+        return model, rationale
+    if is_high_reasoning_trigger(message) or not _READONLY_REVIEW_HINT.search(message):
+        return model, rationale
+    mid_model = models[len(models) // 2]
+    if mid_model == model:
+        return model, rationale
+    _logger.info(
+        "routing judge: capping read-only review %r to MODERATE arm %r",
+        model,
+        mid_model,
+    )
+    return mid_model, sync_rationale_model(rationale, mid_model, tier_override="MODERATE")
+
 
 # Short planning, interview, or critique starters look brief to a judge but
 # initiate high-reasoning sessions; keep them off the cheapest floor arm.
@@ -892,12 +958,17 @@ class LLMRoutingClient:
             )
 
         if model_is_candidate and chosen_harness is not None:
-            model = _reconcile_with_stated_tier(
-                model, str(rationale), available_models[chosen_harness]
+            arm_models = available_models[chosen_harness]
+            model = _reconcile_with_stated_tier(model, str(rationale), arm_models)
+            model, rationale = _cap_readonly_review_tier(
+                message, model, str(rationale), arm_models
             )
             model, rationale = _apply_high_reasoning_floor(
-                message, model, str(rationale), available_models[chosen_harness]
+                message, model, str(rationale), arm_models
             )
+            rationale = sync_rationale_model(str(rationale), model)
+        else:
+            rationale = sync_rationale_model(str(rationale), model, tier_override="SIMPLE")
         return RoutingResult(model=model, rationale=str(rationale), harness=chosen_harness)
 
 
@@ -2282,7 +2353,6 @@ _AUTO_ROUTING_HARNESSES: tuple[str, ...] = ("claude-sdk", "codex", "pi")
 AUTO_NATIVE_ROUTING_HARNESSES: tuple[str, ...] = (
     "claude-native",
     "codex-native",
-    "antigravity-native",
 )
 
 # The live runner catalog keys rows by WORKER name — the sub-agent names declared
@@ -2625,7 +2695,7 @@ async def route_session_harness(
 
     # The UI shows what the router said, not only what we could run — but only
     # when they are genuinely different models, not the same one spelled bare.
-    rationale = result.rationale
+    rationale = sync_rationale_model(result.rationale, chosen_model)
     if skipped_cooldowns:
         skip_note = format_skip_note(skipped_cooldowns)
         rationale = f"{rationale} {skip_note}".strip() if rationale else skip_note
@@ -2820,7 +2890,7 @@ async def route_turn(
     _logger.info("smart_routing: session=%s model=%s", session_id, model)
     # The rationale paraphrases the user's prompt, so it stays off INFO.
     _logger.debug("smart_routing: session=%s rationale=%s", session_id, result.rationale)
-    rationale = result.rationale
+    rationale = sync_rationale_model(result.rationale, model)
     if harness:
         from omnigent.server.routing_cooldown import (
             format_cooldown_warning,

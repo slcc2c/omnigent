@@ -948,3 +948,17 @@ async def test_project_smart_routing_default_applies_unless_model_or_mode_is_exp
         project_store=project_store,
     )
     assert explicit_off.body.cost_control_mode_override == "off"
+
+    subagent_only = project_store.create(
+        "587b7cb7ac30abf4debfaa578d052ec6",
+        "subagent-only-routed-project",
+        ALICE,
+        {"agent_id": CUSTOM_AGENT_ID, "cost_control_mode": "off", "subagent_routing": "on"},
+    )
+    subagent_resolved = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(project_id=subagent_only.id),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert subagent_resolved.body.cost_control_mode_override == "off"
+    assert subagent_resolved.body.subagent_routing_override == "on"
