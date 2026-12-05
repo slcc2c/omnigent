@@ -1209,7 +1209,6 @@ async def test_auto_routing_is_refused_when_no_router_can_serve_an_off_gateway_a
 _OFF_GATEWAY_CATALOG = {
     "claude-native": ["claude-opus-4-8"],
     "codex-native": ["gpt-5-5"],
-    "antigravity-native": ["gemini-2.5-pro"],
 }
 
 
@@ -1300,9 +1299,9 @@ async def test_a_judge_only_deployment_routes_across_all_ready_native_harnesses(
     body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
     judge = FakeRoutingClient(
         RoutingResult(
-            model="gemini-2.5-pro",
-            rationale="gemini task",
-            harness="antigravity-native",
+            model="gpt-5-5",
+            rationale="This is a MODERATE task (narrow change); selected mid-range model gpt-5-5.",
+            harness="codex-native",
         )
     )
     host = SimpleNamespace(
@@ -1334,10 +1333,10 @@ async def test_a_judge_only_deployment_routes_across_all_ready_native_harnesses(
         )
 
     assert error is None
-    assert (agent_name, model) == ("antigravity-native-ui", "gemini-2.5-pro")
+    assert (agent_name, model) == ("codex-native-ui", "gpt-5-5")
     assert verdict is not None
     assert verdict["router_source"] == "oss-llm"
-    assert list(judge.offered[0]) == ["claude-native", "codex-native", "antigravity-native"]
+    assert list(judge.offered[0]) == ["claude-native", "codex-native"]
 
 
 async def test_judge_only_routes_claude_and_codex_when_agy_is_missing() -> None:

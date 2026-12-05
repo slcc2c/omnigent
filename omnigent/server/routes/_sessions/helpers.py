@@ -12649,6 +12649,8 @@ async def _handle_advise_models_mcp(
                 }
             )
         else:
+            from omnigent.server.smart_routing import sync_rationale_model
+
             # Prefer the judge's harness pick; fall back to model ownership.
             chosen_agent = (
                 harness_to_agent.get(verdict.harness) if verdict.harness else None
@@ -12658,7 +12660,7 @@ async def _handle_advise_models_mcp(
                     "title": title,
                     "agent": chosen_agent,
                     "model": verdict.model,
-                    "rationale": verdict.rationale,
+                    "rationale": sync_rationale_model(verdict.rationale, verdict.model),
                 }
             )
 

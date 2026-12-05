@@ -115,11 +115,17 @@ async def resolve_project_session_create(
             updates["cost_control_mode_override"] = saved_cost_mode
         elif isinstance(saved_smart_routing, bool):
             updates["cost_control_mode_override"] = "on" if saved_smart_routing else "off"
-        if (
-            updates.get("cost_control_mode_override") == "on"
-            and "subagent_routing_override" not in fields_set
-            and "subagent_routing_override" in body.__class__.model_fields
-        ):
+    if (
+        getattr(body, "parent_session_id", None) is None
+        and "subagent_routing_override" not in fields_set
+        and "subagent_routing_override" in body.__class__.model_fields
+    ):
+        saved_subagent_routing = config.get("subagent_routing")
+        if saved_subagent_routing in ("on", "off"):
+            updates["subagent_routing_override"] = saved_subagent_routing
+        elif isinstance(saved_subagent_routing, bool):
+            updates["subagent_routing_override"] = "on" if saved_subagent_routing else "off"
+        elif updates.get("cost_control_mode_override") == "on":
             updates["subagent_routing_override"] = "on"
     resolved_data = body.model_dump()
     resolved_data.update(updates)

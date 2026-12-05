@@ -245,6 +245,9 @@ def _build_event(ctx: EvaluationContext) -> PolicyEvent:
             # The conversation this event belongs to, injected by
             # the engine.
             "conversation_id": ctx.conversation_id,
+            # Root conversation of the spawn tree; differs from conversation_id
+            # on spawned sub-agent children.
+            "root_conversation_id": ctx.root_conversation_id,
             # The conversation's readable title. None when untitled.
             "conversation_title": ctx.conversation_title,
             # RESPONSE phase only: whether this text ends a successful

@@ -800,11 +800,29 @@ async def _decide(
     if not candidates:
         return _unavailable_decision(f"no candidate models for harness {req.harness}")
 
-    # An explicit ``requested_model`` never short-circuits this call: the
-    # router's pick is the verdict, and the ask only decides how the rationale
-    # words it. Fail-open still preserves the ask — a router outage returns an
-    # allow with no model, the hook leaves ``tool_input`` untouched, and the
-    # spawn runs on exactly the model it named.
+    if not gateway_backed and req.requested_model:
+        from omnigent.server.smart_routing import _bare_id
+
+        req_bare = _bare_id(req.requested_model)
+        pinned_match = next(
+            (
+                candidate
+                for candidate in candidates.get(req.harness, ())
+                if _bare_id(candidate) == req_bare
+            ),
+            None,
+        )
+        if pinned_match is not None:
+            return SubagentRouteDecision(
+                action="allow",
+                model=pinned_match,
+                rationale=f"Spawn pinned explicit model {pinned_match}; honored.",
+                router_source="pinned",
+            )
+
+    # On gateway-backed external routing, an explicit ``requested_model`` does not
+    # short-circuit this call: the router's pick is the verdict, and the ask only
+    # decides how the rationale words it. Fail-open still preserves the ask.
     raised: str | None = None
     client: Any = backends.any()  # type: ignore[explicit-any]
     source: str | None = None
@@ -879,7 +897,7 @@ def _decision_from_result(
     # The external router still returns the legacy ``databricks-*`` spelling,
     # while Unity Catalog candidates use ``system.ai.*``. Resolve a same-arm
     # pick onto the exact offered id before enforcing the offer boundary.
-    from omnigent.server.smart_routing import _bare_id
+    from omnigent.server.smart_routing import _bare_id, sync_rationale_model
 
     offered_model = next(
         (
@@ -892,6 +910,7 @@ def _decision_from_result(
     )
     if offered_model is not None:
         model = offered_model
+    rationale = sync_rationale_model(rationale, model)
     # Only report a raw pick that actually differs from the resolved model, so
     # the raw_model field means "the router asked for something else". A
     # prefix-only spelling difference is the same arm, not a substitution.

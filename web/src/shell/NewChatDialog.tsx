@@ -5065,7 +5065,6 @@ function NewChatLandingContent({
     return {
       claude: byHarness("claude-native"),
       codex: byHarness("codex-native"),
-      antigravity: byHarness("antigravity-native"),
     };
   }, [harnessEntries]);
   // Why Smart Routing can't be offered right now, or null when it can. The
@@ -5076,11 +5075,8 @@ function NewChatLandingContent({
       smartRoutingUnavailableReason({
         routingEnabled: smartRoutingEnabled,
         wrappersRegistered:
-          [
-            smartRoutingWrappers.claude,
-            smartRoutingWrappers.codex,
-            smartRoutingWrappers.antigravity,
-          ].filter(Boolean).length >= MIN_SMART_ROUTING_ARMS,
+          [smartRoutingWrappers.claude, smartRoutingWrappers.codex].filter(Boolean).length >=
+          MIN_SMART_ROUTING_ARMS,
         unreadyHarnesses: SMART_ROUTING_ARMS.filter((harness) =>
           harnessUnconfiguredOnHost(harness, harnessWarningHost),
         ),
@@ -6059,10 +6055,7 @@ function NewChatLandingContent({
   const handleSelectSmartRoutingHarness = () => {
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
-    const placeholder =
-      smartRoutingWrappers.claude ??
-      smartRoutingWrappers.codex ??
-      smartRoutingWrappers.antigravity;
+    const placeholder = smartRoutingWrappers.claude ?? smartRoutingWrappers.codex;
     if (placeholder == null) return;
     setPickerEdits(null);
     agentFromConfigRef.current = false;

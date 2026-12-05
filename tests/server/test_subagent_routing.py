@@ -344,6 +344,23 @@ async def test_the_router_is_called_even_when_the_spawn_names_a_model() -> None:
     assert "it is a routable arm" not in decision.rationale
 
 
+async def test_off_gateway_spawn_honors_explicit_in_family_requested_model() -> None:
+    """Off-gateway subscription hosts preserve an explicit in-family subagent model pin."""
+    client = FakeRoutingClient(RoutingResult(model="claude-haiku-5-5", rationale="cheap"))
+    decision = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="claude-native", requested_model="claude-sonnet-5-5"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": ["claude-haiku-5-5", "claude-sonnet-5-5"]},
+        gateway_backed=False,
+        allow_static_fallback=False,
+    )
+    assert decision.action == "allow"
+    assert decision.model == "claude-sonnet-5-5"
+    assert client.calls == []
+    assert "pinned explicit model claude-sonnet-5-5" in decision.rationale
+
+
 async def test_an_ask_matches_the_pick_on_the_bare_arm() -> None:
     """Any spelling of the ask compares against the arm the router picked."""
     client = FakeRoutingClient(RoutingResult(model=GLM_SERVABLE, rationale="delegate down"))
