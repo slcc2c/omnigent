@@ -103,3 +103,22 @@ async def test_a_failing_probe_is_swallowed(warm_env: AsyncMock) -> None:
     warm_env.side_effect = RuntimeError("probe failed")
 
     await model_option_routes._warm_native_probe_catalogs(_spec("claude-native"))
+
+
+@pytest.mark.asyncio
+async def test_antigravity_worker_catalog_is_warmed(
+    warm_env: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
+
+    called: list[bool] = []
+    monkeypatch.setattr(
+        agy_catalog,
+        "cached_antigravity_catalog_rows",
+        lambda: called.append(True) or [{"id": "gemini-4-neon-high"}],
+    )
+
+    await model_option_routes._warm_native_probe_catalogs(_spec("antigravity-native"))
+
+    assert called == [True]
+    warm_env.assert_not_awaited()

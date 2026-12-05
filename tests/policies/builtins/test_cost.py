@@ -768,3 +768,17 @@ def test_registry_validates_factory_params() -> None:
     assert err_unknown is not None and "bogus" in err_unknown
     # Wrong type for the hard limit.
     assert validate_factory_params(_HANDLER, {"max_cost_usd": "lots"}) is not None
+
+
+def test_cost_budget_allow_unpriced_skips_unpriced_ask() -> None:
+    event = {
+        "type": "request",
+        "context": {"usage": {"input_tokens": 500, "output_tokens": 50}, "model": "sub-model"},
+        "session_state": {},
+    }
+    strict_gate = cost_budget(max_cost_usd=10.0)
+    assert strict_gate(event)["result"] == "ASK"
+
+    permissive_gate = cost_budget(max_cost_usd=10.0, allow_unpriced=True)
+    assert permissive_gate(event) == {"result": "ALLOW"}
+    assert validate_factory_params(_HANDLER, {"max_cost_usd": 10.0, "allow_unpriced": True}) is None

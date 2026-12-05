@@ -218,3 +218,44 @@ def test_parse_agy_models_cli_output_handles_tab_delimited_piped_rows() -> None:
         "gemini-4-neon-high",
         "gemini-pro-orchestrator-neon",
     ]
+
+
+def test_resolve_agy_display_name_maps_cached_cli_slug(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native import catalog as agy_catalog
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    rows = agy_catalog.parse_agy_models_cli_output(
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+    )
+    model_catalog_store.write_catalog(
+        CATALOG_HARNESS, agy_catalog.antigravity_cli_catalog_fingerprint(), rows
+    )
+
+    assert (
+        agy_catalog.resolve_agy_display_name("gemini-pro-orchestrator-neon")
+        == "Orchestrator (Neon)"
+    )
+    assert agy_catalog.resolve_agy_display_name("gemini-4-carbon-high") == "Gemini 4 Carbon (High)"
+    assert agy_catalog.resolve_agy_display_name("unknown-model") == "unknown-model"
+    assert agy_catalog.resolve_agy_display_name(None) is None
+
+
+def test_seed_isolated_agy_home_writes_and_clears_instructions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native.bridge import (
+        agy_gemini_dir,
+        seed_isolated_agy_home,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bridge_dir = tmp_path / "bridge"
+    seed_isolated_agy_home(bridge_dir, instructions="  Follow repo tests.  ")
+    gemini_md = agy_gemini_dir(bridge_dir) / "GEMINI.md"
+    assert gemini_md.read_text(encoding="utf-8") == "Follow repo tests.\n"
+
+    seed_isolated_agy_home(bridge_dir, instructions=None)
+    assert not gemini_md.exists()
