@@ -75,6 +75,14 @@ export interface SuggestionPage {
 /** States still waiting on the viewer; done and dismissed items leave the Inbox. */
 export const OPEN_SUGGESTION_STATUSES: readonly SuggestionStatus[] = ["unread", "read"];
 
+/** Prefix shared by synthetic session IDs minted by `POST /v1/inbox/system`. */
+export const SYSTEM_SESSION_PREFIX = "0000000000000000";
+
+/** Whether a suggestion came from a local system daemon rather than a chat session. */
+export function isSystemSuggestion(item: Pick<Suggestion, "sourceSessionId">): boolean {
+  return item.sourceSessionId.startsWith(SYSTEM_SESSION_PREFIX);
+}
+
 /** What the UI calls the proactive agent; the one place to change when it is renamed. */
 export const PROACTIVE_AGENT_DISPLAY_NAME = "Omni Advisor";
 /** What Omni Advisor's switch says it does, for the viewer's own switch and the workspace's. */
