@@ -131,6 +131,7 @@ import {
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
   DISMISS_REASONS,
+  isSystemSuggestion,
   listSuggestions,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
@@ -788,8 +789,8 @@ export function InboxPage() {
           </FileViewerContext.Provider>
           <SuggestionMedia media={item.media} />
           <SuggestionLinks item={item} />
-          {/* Omni Advisor runs in hidden sessions; any other agent's session is the source. */}
-          {!fromAdvisor && (
+          {/* Omni Advisor runs in hidden sessions; system daemons have no backing session. */}
+          {!fromAdvisor && !isSystemSuggestion(item) && (
             <SuggestionOrigin
               sessionId={item.sourceSessionId}
               row={rowsById.get(item.sourceSessionId)}
