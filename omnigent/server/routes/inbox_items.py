@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import re
 import time
+import uuid
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
@@ -21,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from omnigent.entities import InboxItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.workflow import _find_spec_by_name
-from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, bind_host_is_loopback
 from omnigent.server.inbox_dedupe import (
     DedupeInputs,
     InvalidLinkError,
@@ -55,6 +56,20 @@ _CURSOR = re.compile(r"([0-9]{1,19}):([0-9a-f]{32})")
 MAX_EPOCH = 2**63 - 1
 # Matches the ``topic`` column, measured after normalization.
 MAX_TOPIC_CHARS = 128
+SYSTEM_SOURCE_HEADER = "X-Omnigent-System-Source"
+# 16 hex zeros + 16 random hex chars form a valid 32-hex Uuid16 that identifies
+# system-posted items without sharing a session bucket (avoiding the per-session cap).
+SYSTEM_SESSION_PREFIX = "0000000000000000"
+_SYSTEM_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_PROXY_HEADERS = (
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-real-ip",
+)
 
 InboxItemKind = Literal["followup", "info", "reminder"]
 InboxItemStatus = Literal["unread", "read", "done", "dismissed"]
@@ -208,24 +223,13 @@ def create_inbox_items_router(
             )
         return agent.id
 
-    @router.post("/inbox/items")
-    async def create_inbox_item(request: Request, body: CreateInboxItemRequest) -> dict[str, Any]:
-        """Post an item to the caller's Inbox, or return the item it repeats."""
-        owner = _owner(request)
-        source_session_id = await asyncio.to_thread(
-            lambda: require_agent_origin(
-                request,
-                action=_POST_ACTION,
-                owner=owner,
-                auth_provider=auth_provider,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                required=True,
-            )
-        )
-        assert source_session_id is not None
-        agent_id = await asyncio.to_thread(_posting_agent, source_session_id)
-
+    async def _create_item_for_origin(
+        *,
+        owner: str,
+        source_session_id: str,
+        agent_id: str,
+        body: CreateInboxItemRequest,
+    ) -> dict[str, Any]:
         links = [link.model_dump(exclude_none=True) for link in body.links]
         try:
             # Every link is validated; the first one names what the item is about.
@@ -287,6 +291,66 @@ def create_inbox_items_router(
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
         return {"item": _item_json(item), "duplicate": False}
+
+    @router.post("/inbox/items")
+    async def create_inbox_item(request: Request, body: CreateInboxItemRequest) -> dict[str, Any]:
+        """Post an item to the caller's Inbox, or return the item it repeats."""
+        owner = _owner(request)
+        source_session_id = await asyncio.to_thread(
+            lambda: require_agent_origin(
+                request,
+                action=_POST_ACTION,
+                owner=owner,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                required=True,
+            )
+        )
+        assert source_session_id is not None
+        agent_id = await asyncio.to_thread(_posting_agent, source_session_id)
+        return await _create_item_for_origin(
+            owner=owner,
+            source_session_id=source_session_id,
+            agent_id=agent_id,
+            body=body,
+        )
+
+    @router.post("/inbox/system")
+    async def create_system_inbox_item(
+        request: Request, body: CreateInboxItemRequest
+    ) -> dict[str, Any]:
+        """Post an item from a trusted local host daemon on direct loopback."""
+        owner = _owner(request)
+        if request.client is None or not bind_host_is_loopback(request.client.host):
+            raise OmnigentError(
+                "System Inbox posts require a direct loopback connection",
+                code=ErrorCode.FORBIDDEN,
+            )
+        if any(header in request.headers for header in _PROXY_HEADERS):
+            raise OmnigentError(
+                "System Inbox posts cannot be proxied",
+                code=ErrorCode.FORBIDDEN,
+            )
+        if auth_provider is not None and owner != RESERVED_USER_LOCAL:
+            raise OmnigentError(
+                "System Inbox posts are only available in local single-user mode",
+                code=ErrorCode.FORBIDDEN,
+            )
+        source = (request.headers.get(SYSTEM_SOURCE_HEADER) or "").strip()
+        if not source or _SYSTEM_SOURCE_RE.fullmatch(source) is None:
+            raise OmnigentError(
+                f"System Inbox posts require a valid {SYSTEM_SOURCE_HEADER} header",
+                code=ErrorCode.FORBIDDEN,
+            )
+        source_session_id = f"{SYSTEM_SESSION_PREFIX}{uuid.uuid4().hex[:16]}"
+        agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"omnigent.system.{source}").hex
+        return await _create_item_for_origin(
+            owner=owner,
+            source_session_id=source_session_id,
+            agent_id=agent_id,
+            body=body,
+        )
 
     @router.get("/inbox/items")
     async def list_inbox_items(

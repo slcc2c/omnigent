@@ -22,7 +22,11 @@ from omnigent.runner.identity import (
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.routes.inbox_items import MAX_ITEMS_PER_SESSION
+from omnigent.server.routes.inbox_items import (
+    MAX_ITEMS_PER_SESSION,
+    SYSTEM_SESSION_PREFIX,
+    SYSTEM_SOURCE_HEADER,
+)
 from omnigent.spec.types import ToolGroupsConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -508,3 +512,113 @@ async def test_a_per_request_gate_turns_the_routes_on_and_off(
         gate["on"] = True
         assert (await c.get("/v1/inbox/items")).status_code == 200
         assert (await c.get("/v1/info")).json()["inbox_items_available"] is True
+
+
+async def test_system_post_creates_item_and_dedupes_without_session_cap(
+    client: httpx.AsyncClient,
+) -> None:
+    headers = {SYSTEM_SOURCE_HEADER: "buzz-bridge"}
+    first = await client.post(
+        "/v1/inbox/system", json=_body(topic="atelier-drill-1"), headers=headers
+    )
+    assert first.status_code == 200, first.text
+    payload = first.json()
+    assert payload["duplicate"] is False
+    item = payload["item"]
+    assert item["source_session_id"].startswith(SYSTEM_SESSION_PREFIX)
+    assert len(item["source_session_id"]) == 32
+    assert len(item["agent_id"]) == 32
+
+    listed = (await client.get("/v1/inbox/items")).json()
+    assert [entry["id"] for entry in listed["data"]] == [item["id"]]
+
+    # Repeat returns duplicate; expired item is replaced.
+    repeat = await client.post(
+        "/v1/inbox/system", json=_body(topic="atelier-drill-1"), headers=headers
+    )
+    assert repeat.status_code == 200
+    assert repeat.json()["duplicate"] is True
+
+    expired = await client.post(
+        "/v1/inbox/system",
+        json=_body(topic="atelier-expiring", expires_at=1),
+        headers=headers,
+    )
+    assert expired.status_code == 200
+    replaced = await client.post(
+        "/v1/inbox/system",
+        json=_body(topic="atelier-expiring", title="Fresh alert"),
+        headers=headers,
+    )
+    assert replaced.status_code == 200
+    assert replaced.json()["duplicate"] is False
+    assert replaced.json()["item"]["id"] != expired.json()["item"]["id"]
+
+    # Deterministic agent_id across posts, and >MAX_ITEMS_PER_SESSION succeeds.
+    for idx in range(MAX_ITEMS_PER_SESSION + 2):
+        resp = await client.post(
+            "/v1/inbox/system",
+            json=_body(topic=f"atelier-many-{idx}", links=[]),
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["item"]["agent_id"] == item["agent_id"]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {SYSTEM_SOURCE_HEADER: ""},
+        {SYSTEM_SOURCE_HEADER: "Buzz-Bridge"},
+        {SYSTEM_SOURCE_HEADER: "buzz bridge"},
+        {SYSTEM_SOURCE_HEADER: "buzz/bridge"},
+        {SYSTEM_SOURCE_HEADER: "buzz-bridge", "X-Forwarded-For": "203.0.113.5"},
+        {SYSTEM_SOURCE_HEADER: "buzz-bridge", "CF-Connecting-IP": "203.0.113.5"},
+        {SYSTEM_SOURCE_HEADER: "buzz-bridge", "Forwarded": "for=203.0.113.5"},
+    ],
+    ids=[
+        "missing-source",
+        "empty-source",
+        "uppercase-source",
+        "space-source",
+        "slash-source",
+        "xff-proxy",
+        "cf-proxy",
+        "forwarded-proxy",
+    ],
+)
+async def test_system_post_rejects_bad_source_or_proxy_headers(
+    client: httpx.AsyncClient, headers: dict[str, str]
+) -> None:
+    resp = await client.post("/v1/inbox/system", json=_body(), headers=headers)
+    assert resp.status_code == 403, resp.text
+
+
+async def test_system_post_rejects_non_loopback_peer(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    transport = httpx.ASGITransport(app=_app(stores, tmp_path), client=("192.0.2.10", 54321))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        resp = await c.post(
+            "/v1/inbox/system",
+            json=_body(),
+            headers={SYSTEM_SOURCE_HEADER: "buzz-bridge"},
+        )
+    assert resp.status_code == 403, resp.text
+
+
+async def test_system_post_rejects_multi_user_auth(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    transport = httpx.ASGITransport(app=_app(stores, tmp_path, auth=True))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        resp = await c.post(
+            "/v1/inbox/system",
+            json=_body(),
+            headers={
+                "X-Forwarded-Email": "alice@example.com",
+                SYSTEM_SOURCE_HEADER: "buzz-bridge",
+            },
+        )
+    assert resp.status_code == 403, resp.text

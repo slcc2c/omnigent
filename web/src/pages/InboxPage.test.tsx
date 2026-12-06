@@ -1955,6 +1955,29 @@ describe("agent suggestions", () => {
     expect(screen.getByTestId("inbox-suggestion-origin")).toHaveTextContent("Posted from");
   });
 
+  it("omits session origin link for system-posted suggestions while keeping links and actions", () => {
+    const sysItem = suggestion({
+      id: "sug_sys",
+      title: "Atelier incident (3 down)",
+      agentId: "33333333333333333333333333333333",
+      sourceSessionId: "0000000000000000abcdef0123456789",
+      links: [{ type: "url", ref: "https://home.slcc2c.com", label: "Atelier Console" }],
+      actions: [{ label: "Diagnose in Atelier", prompt: "Diagnose the active Atelier incident" }],
+    });
+    stub({ items: [sysItem], unreadCount: 1 });
+    renderPage();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Suggested follow-up: Atelier incident (3 down)" }),
+    );
+    expect(screen.queryByTestId("inbox-suggestion-origin")).toBeNull();
+    expect(screen.getByRole("link", { name: "Atelier Console" })).toHaveAttribute(
+      "href",
+      "https://home.slcc2c.com/",
+    );
+    expect(screen.getByRole("button", { name: "Diagnose in Atelier" })).toBeInTheDocument();
+  });
+
   it("has no Omni Advisor tab while it is off for the viewer", () => {
     window.localStorage.setItem("omnigent:inbox-filter", "advisor");
     advisor.settings = { enabled: false };
