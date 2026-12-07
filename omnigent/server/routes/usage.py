@@ -66,6 +66,22 @@ def _session_models(usage: dict[str, Any]) -> dict[str, float]:
     return models
 
 
+def _session_api_equivalent_models(usage: dict[str, Any]) -> dict[str, float]:
+    """Project a session's ``by_model`` map into ``{model_id: api_equivalent_usd}``."""
+    by_model = usage.get("by_model")
+    if not isinstance(by_model, dict):
+        return {}
+    models: dict[str, float] = {}
+    for name, bucket in by_model.items():
+        if not isinstance(bucket, dict) or "api_equivalent_usd" not in bucket:
+            continue
+        try:
+            models[str(name)] = float(bucket["api_equivalent_usd"])
+        except (TypeError, ValueError):
+            continue
+    return models
+
+
 def _collect_other_harnesses(
     primary: str | None,
     tree: list[Conversation],
@@ -115,6 +131,16 @@ def _session_cost(usage: dict[str, Any]) -> float:
         return 0.0
 
 
+def _session_api_equivalent(usage: dict[str, Any]) -> float:
+    """Read a session's informational ``api_equivalent_usd``, or ``0.0``."""
+    if "api_equivalent_usd" not in usage:
+        return 0.0
+    try:
+        return float(usage["api_equivalent_usd"])
+    except (TypeError, ValueError):
+        return 0.0
+
+
 @restart_on_stale_cursor
 def _build_usage_report(
     conversation_store: ConversationStore,
@@ -154,10 +180,17 @@ def _build_usage_report(
     rollup_user = user_id if user_id is not None else RESERVED_USER_LOCAL
 
     today = _utc_today()
+    day_7d = _day_offset(today, days=6)
+    day_30d = _day_offset(today, days=29)
     cost_today = conversation_store.sum_daily_cost(rollup_user, today)
-    cost_7d = conversation_store.sum_daily_cost(rollup_user, _day_offset(today, days=6))
-    cost_30d = conversation_store.sum_daily_cost(rollup_user, _day_offset(today, days=29))
+    cost_7d = conversation_store.sum_daily_cost(rollup_user, day_7d)
+    cost_30d = conversation_store.sum_daily_cost(rollup_user, day_30d)
     total = conversation_store.sum_daily_cost(rollup_user, _EPOCH_DAY)
+
+    api_eq_today = 0.0
+    api_eq_7d = 0.0
+    api_eq_30d = 0.0
+    api_eq_total = 0.0
 
     sessions: list[SessionUsage] = []
     after: str | None = None
@@ -190,6 +223,18 @@ def _build_usage_report(
                 if include_page_details
                 else None
             )
+            api_eq = _session_api_equivalent(usage)
+            if api_eq > 0:
+                api_eq_total += api_eq
+                session_day = datetime.fromtimestamp(conv.updated_at, tz=UTC).date().isoformat()
+                if session_day >= today:
+                    api_eq_today += api_eq
+                if session_day >= day_7d:
+                    api_eq_7d += api_eq
+                if session_day >= day_30d:
+                    api_eq_30d += api_eq
+            raw_mode = usage.get("billing_mode")
+            billing_mode = raw_mode if isinstance(raw_mode, str) and raw_mode else None
             sessions.append(
                 SessionUsage(
                     id=conv.id,
@@ -197,7 +242,10 @@ def _build_usage_report(
                     updated_at=conv.updated_at,
                     title=conv.title,
                     cost_usd=_session_cost(usage),
+                    api_equivalent_usd=api_eq,
+                    billing_mode=billing_mode,
                     models=_session_models(usage),
+                    api_equivalent_models=_session_api_equivalent_models(usage),
                     harness=primary_harness,
                     other_harnesses=other_harnesses,
                     llm_model=(
@@ -223,6 +271,10 @@ def _build_usage_report(
         cost_last_7d=cost_7d,
         cost_last_30d=cost_30d,
         total_cost_usd=total,
+        api_equivalent_today=api_eq_today,
+        api_equivalent_last_7d=api_eq_7d,
+        api_equivalent_last_30d=api_eq_30d,
+        total_api_equivalent_usd=api_eq_total,
         daily_costs=[DailyCost(day=d, cost_usd=c) for d, c in daily_costs_raw],
         sessions=sessions,
     )

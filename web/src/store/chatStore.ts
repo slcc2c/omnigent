@@ -1223,6 +1223,8 @@ export interface ConversationState {
    * ``null`` while unknown or unpriced, never a misleading ``$0.00``.
    */
   sessionCostUsd: number | null;
+  sessionApiEquivalentUsd: number | null;
+  sessionBillingMode: "metered" | "subscription" | "local" | null;
   /**
    * Per-model usage breakdown over the active session's subtree (itself +
    * sub-agents), keyed by raw harness model id. Hydrated separately on
@@ -2820,6 +2822,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   contextWindow: null,
   tokensUsed: null,
   sessionCostUsd: null,
+  sessionApiEquivalentUsd: null,
+  sessionBillingMode: null,
   sessionUsageByModel: null,
   sessionUsageLoading: false,
   gitBranch: null,
@@ -7291,6 +7295,16 @@ async function bindStream(
             : session.costHidden
               ? null
               : (session.totalCostUsd ?? state.sessionCostUsd),
+        sessionApiEquivalentUsd:
+          state.sessionApiEquivalentUsd !== stateBeforeFetch.sessionApiEquivalentUsd
+            ? state.sessionApiEquivalentUsd
+            : session.costHidden
+              ? null
+              : (session.apiEquivalentUsd ?? state.sessionApiEquivalentUsd),
+        sessionBillingMode:
+          state.sessionBillingMode !== stateBeforeFetch.sessionBillingMode
+            ? state.sessionBillingMode
+            : (session.billingMode ?? state.sessionBillingMode),
         sessionUsageByModel:
           state.sessionUsageByModel !== stateBeforeFetch.sessionUsageByModel
             ? state.sessionUsageByModel
@@ -7365,6 +7379,10 @@ async function hydrateSessionUsage(id: string): Promise<void> {
       state.sessionCostUsd === before.sessionCostUsd
         ? {
             sessionCostUsd: usage.costHidden ? null : (usage.totalCostUsd ?? state.sessionCostUsd),
+            sessionApiEquivalentUsd: usage.costHidden
+              ? null
+              : (usage.apiEquivalentUsd ?? state.sessionApiEquivalentUsd),
+            sessionBillingMode: usage.billingMode ?? state.sessionBillingMode,
           }
         : {}),
       ...(revisions.models === revisionsBeforeFetch.models &&
@@ -10959,6 +10977,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         tokensUsed?: number;
         contextWindow?: number;
         sessionCostUsd?: number | null;
+        sessionApiEquivalentUsd?: number | null;
+        sessionBillingMode?: "metered" | "subscription" | "local" | null;
         sessionUsageByModel?: Record<string, ModelUsage>;
       } = {};
       if (event.contextTokens !== undefined) {
@@ -10969,13 +10989,26 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       if (event.costHidden) {
         patch.sessionCostUsd = null;
-      } else if (event.totalCostUsd !== undefined) {
-        patch.sessionCostUsd = event.totalCostUsd;
+        patch.sessionApiEquivalentUsd = null;
+      } else {
+        if (event.totalCostUsd !== undefined) {
+          patch.sessionCostUsd = event.totalCostUsd;
+        }
+        if (event.apiEquivalentUsd !== undefined) {
+          patch.sessionApiEquivalentUsd = event.apiEquivalentUsd;
+        }
+      }
+      if (event.billingMode !== undefined) {
+        patch.sessionBillingMode = event.billingMode;
       }
       if (event.usageByModel !== undefined) {
         patch.sessionUsageByModel = event.usageByModel;
       }
-      const costChanged = event.totalCostUsd !== undefined || event.costHidden === true;
+      const costChanged =
+        event.totalCostUsd !== undefined ||
+        event.apiEquivalentUsd !== undefined ||
+        event.billingMode !== undefined ||
+        event.costHidden === true;
       const modelsChanged = event.usageByModel !== undefined || event.costHidden === true;
       if (costChanged || modelsChanged) {
         const entry =

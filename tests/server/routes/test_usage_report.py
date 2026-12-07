@@ -260,3 +260,55 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
     assert store.sum_daily_cost("alice", "0000-00-00") == 7.0  # all-time
     assert store.sum_daily_cost("alice", "2026-08-01") == 0.0  # nothing in range
     assert store.sum_daily_cost("nobody", "0000-00-00") == 0.0
+
+
+def test_build_usage_report_separates_metered_and_subscription_api_equivalent(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    now = 1_700_000_000
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+        lambda: now,
+    )
+    monkeypatch.setattr("omnigent.db.utils.now_epoch", lambda: now)
+
+    sub_conv = store.create_conversation(title="sub-session", agent_id=_AGENT_ID)
+    store.set_session_usage(
+        sub_conv.id,
+        {
+            "input_tokens": 1000,
+            "output_tokens": 500,
+            "api_equivalent_usd": 4.25,
+            "billing_mode": "subscription",
+            "by_model": {"claude-opus-4-8": {"api_equivalent_usd": 4.25}},
+        },
+    )
+
+    metered_conv = store.create_conversation(title="metered-session", agent_id=_AGENT_ID)
+    store.set_session_usage(
+        metered_conv.id,
+        {
+            "input_tokens": 500,
+            "output_tokens": 200,
+            "total_cost_usd": 0.12,
+            "billing_mode": "metered",
+            "by_model": {"gateway-model": {"total_cost_usd": 0.12}},
+        },
+    )
+    store.add_daily_cost("local", "2023-11-14", 0.12)
+
+    report = _build_usage_report(store, None)
+    assert report.total_cost_usd == pytest.approx(0.12)
+    assert report.total_api_equivalent_usd == pytest.approx(4.25)
+    assert report.api_equivalent_today == pytest.approx(4.25)
+
+    by_id = {s.id: s for s in report.sessions}
+    assert by_id[sub_conv.id].cost_usd == 0.0
+    assert by_id[sub_conv.id].api_equivalent_usd == pytest.approx(4.25)
+    assert by_id[sub_conv.id].billing_mode == "subscription"
+    assert by_id[sub_conv.id].api_equivalent_models == {"claude-opus-4-8": 4.25}
+    assert by_id[metered_conv.id].cost_usd == pytest.approx(0.12)
+    assert by_id[metered_conv.id].api_equivalent_usd == 0.0
+    assert by_id[metered_conv.id].billing_mode == "metered"

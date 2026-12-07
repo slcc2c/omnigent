@@ -801,6 +801,9 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
                 bucket = by_model.setdefault(model_id, {})
                 for sub_key, sub_value in model_delta.items():
                     _add_usage_increment(bucket, sub_key, sub_value)
+        elif key == "billing_mode":
+            if isinstance(value, str) and value:
+                current["billing_mode"] = value
         else:
             _add_usage_increment(current, key, value)
 

@@ -111,6 +111,22 @@ _UNPRICED_ASK: PolicyResponse = {
 }
 
 
+_NON_METERED_BILLING_MODES = frozenset({"subscription", "local"})
+
+
+def _is_non_metered_session(event: PolicyEvent, *, usage_key: str = "usage") -> bool:
+    """Return ``True`` when the session runs on a subscription or local provider."""
+    context = event.get("context") or {}
+    usage = context.get(usage_key) or {}
+    if isinstance(usage, Mapping) and usage.get("billing_mode") in _NON_METERED_BILLING_MODES:
+        return True
+    if usage_key != "usage":
+        root_usage = context.get("usage") or {}
+        if isinstance(root_usage, Mapping) and root_usage.get("billing_mode") in _NON_METERED_BILLING_MODES:
+            return True
+    return False
+
+
 def _usage_is_unpriced(usage: Mapping[str, object]) -> bool:
     """Return ``True`` when token usage is present but cost is unpriced.
 
@@ -504,6 +520,8 @@ def cost_budget(
         if not isinstance(phase, str) or phase not in _GATED_PHASES:
             return _ALLOW
         context = event.get("context") or {}
+        if _is_non_metered_session(event):
+            return _ALLOW
         if _usage_is_unpriced(context.get("usage") or {}):
             if allow_unpriced:
                 return _ALLOW
@@ -709,6 +727,8 @@ def user_daily_cost_budget(
         if not isinstance(phase, str) or phase not in _GATED_PHASES:
             return _ALLOW
         context = event.get("context") or {}
+        if _is_non_metered_session(event):
+            return _ALLOW
         if _usage_is_unpriced(context.get("usage") or {}):
             if not (event.get("session_state") or {}).get(_UNPRICED_APPROVED_KEY):
                 return _UNPRICED_ASK
@@ -900,6 +920,8 @@ def subagent_cost_budget(
         if not isinstance(phase, str) or phase not in _GATED_PHASES:
             return _ALLOW
         context = event.get("context") or {}
+        if _is_non_metered_session(event, usage_key="subtree_usage"):
+            return _ALLOW
         if _usage_is_unpriced(context.get("subtree_usage") or {}):
             if not (event.get("session_state") or {}).get(_UNPRICED_APPROVED_KEY):
                 return _UNPRICED_ASK
@@ -1160,6 +1182,8 @@ def user_period_cost_budget(
         if not isinstance(phase, str) or phase not in _GATED_PHASES:
             return _ALLOW
         context = event.get("context") or {}
+        if _is_non_metered_session(event):
+            return _ALLOW
         if _usage_is_unpriced(context.get("usage") or {}):
             if not (event.get("session_state") or {}).get(_UNPRICED_APPROVED_KEY):
                 return _UNPRICED_ASK

@@ -13,7 +13,10 @@ interface SessionUsageWire {
   updated_at: number;
   title: string | null;
   cost_usd: number;
+  api_equivalent_usd?: number;
+  billing_mode?: string | null;
   models: Record<string, number>;
+  api_equivalent_models?: Record<string, number>;
   harness: string | null;
   other_harnesses: string[] | null;
   llm_model: string | null;
@@ -25,6 +28,10 @@ interface UsageReportWire {
   cost_last_7d: number;
   cost_last_30d: number;
   total_cost_usd: number;
+  api_equivalent_today?: number;
+  api_equivalent_last_7d?: number;
+  api_equivalent_last_30d?: number;
+  total_api_equivalent_usd?: number;
   daily_costs: DailyCostWire[];
   sessions: SessionUsageWire[];
 }
@@ -42,7 +49,10 @@ export interface SessionUsage {
   updatedAt: number;
   title: string | null;
   costUsd: number;
+  apiEquivalentUsd: number;
+  billingMode: string | null;
   models: Record<string, number>;
+  apiEquivalentModels: Record<string, number>;
   harness: string | null;
   otherHarnesses: string[] | null;
   llmModel: string | null;
@@ -54,6 +64,10 @@ export interface UsageReport {
   costLast7d: number;
   costLast30d: number;
   totalCostUsd: number;
+  apiEquivalentToday: number;
+  apiEquivalentLast7d: number;
+  apiEquivalentLast30d: number;
+  totalApiEquivalentUsd: number;
   dailyCosts: DailyCost[];
   sessions: SessionUsage[];
 }
@@ -69,6 +83,10 @@ export async function fetchUsageReport(): Promise<UsageReport> {
     costLast7d: wire.cost_last_7d,
     costLast30d: wire.cost_last_30d,
     totalCostUsd: wire.total_cost_usd,
+    apiEquivalentToday: wire.api_equivalent_today ?? 0,
+    apiEquivalentLast7d: wire.api_equivalent_last_7d ?? 0,
+    apiEquivalentLast30d: wire.api_equivalent_last_30d ?? 0,
+    totalApiEquivalentUsd: wire.total_api_equivalent_usd ?? 0,
     dailyCosts: (wire.daily_costs ?? []).map((d) => ({ day: d.day, costUsd: d.cost_usd })),
     sessions: (wire.sessions ?? []).map((s) => ({
       id: s.id,
@@ -76,7 +94,10 @@ export async function fetchUsageReport(): Promise<UsageReport> {
       updatedAt: s.updated_at,
       title: s.title,
       costUsd: s.cost_usd,
+      apiEquivalentUsd: s.api_equivalent_usd ?? 0,
+      billingMode: s.billing_mode ?? null,
       models: s.models ?? {},
+      apiEquivalentModels: s.api_equivalent_models ?? {},
       harness: s.harness ?? null,
       otherHarnesses: s.other_harnesses ?? null,
       llmModel: s.llm_model ?? null,

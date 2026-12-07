@@ -13,7 +13,7 @@ import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from omnigent.onboarding.providers import (
     ModelInfo,
@@ -441,3 +441,73 @@ def fetch_model_pricing_with_provider(
 
     # Step 3: No pricing available
     return None
+
+
+BillingMode = Literal["metered", "subscription", "local"]
+
+_NON_METERED_BILLING_MODES: frozenset[str] = frozenset({"subscription", "local"})
+_GEMINI_OAUTH_NATIVE_HARNESSES: frozenset[str] = frozenset(
+    {"antigravity-native", "agy-native", "native-antigravity", "native-agy"}
+)
+
+
+def is_non_metered_billing_mode(mode: str | None) -> bool:
+    """Return whether *mode* represents a flat-rate subscription or local provider."""
+    return isinstance(mode, str) and mode in _NON_METERED_BILLING_MODES
+
+
+def resolve_session_billing_mode(
+    provider_config: Any | None = None,
+    harness: str | None = None,
+    provider_entry: ProviderEntry | None = None,
+) -> BillingMode:
+    """Classify a session's provider as ``metered``, ``subscription``, or ``local``.
+
+    Flat-rate CLI subscriptions (``kind: subscription``) and self-hosted local
+    endpoints (``kind: local`` without explicit positive pricing) are non-metered:
+    catalog token estimates are tracked separately as ``api_equivalent_usd`` and
+    never billed to ``total_cost_usd`` or gated by USD cost-budget policies.
+    """
+    canonical_harness: str | None = None
+    if harness is not None:
+        from omnigent.harness_aliases import canonicalize_harness
+
+        canonical_harness = canonicalize_harness(harness) or harness
+
+    provider = provider_entry
+    family_name: str | None = None
+    if canonical_harness is not None:
+        try:
+            from omnigent.onboarding.provider_config import (
+                default_provider_for_harness,
+                provider_family_for_harness,
+            )
+
+            family_name = provider_family_for_harness(canonical_harness)
+            if provider is None and provider_config is not None:
+                provider = default_provider_for_harness(provider_config, canonical_harness)
+        except Exception:
+            _logger.debug("provider billing-mode lookup failed; defaulting to metered", exc_info=True)
+
+    # Native Gemini OAuth harnesses fall back to unrelated gateways when no gemini
+    # provider is configured; treat them as subscription unless a gemini family exists.
+    if canonical_harness in _GEMINI_OAUTH_NATIVE_HARNESSES:
+        if provider is None or provider.family("gemini") is None:
+            return "subscription"
+
+    if provider is None:
+        return "metered"
+
+    kind = getattr(provider, "kind", None)
+    if kind == "subscription":
+        return "subscription"
+    if kind == "local":
+        family = provider.family(family_name) if family_name is not None else None
+        pricing = getattr(family, "pricing", None) if family is not None else None
+        if pricing is not None and (
+            getattr(pricing, "input_per_million", 0.0) > 0
+            or getattr(pricing, "output_per_million", 0.0) > 0
+        ):
+            return "metered"
+        return "local"
+    return "metered"
