@@ -226,14 +226,21 @@ function ModelUsageBreakdown({ usageByModel }: { usageByModel: Record<string, Mo
                   </span>
                 </div>
               ))}
-              {usage.totalCostUsd != null && (
+              {usage.totalCostUsd != null ? (
                 <div className="flex items-baseline justify-between gap-3 pl-2 text-sm">
                   <span className="text-muted-foreground/70">Cost</span>
                   <span className="tabular-nums text-muted-foreground">
                     {formatSessionCostUsd(usage.totalCostUsd)}
                   </span>
                 </div>
-              )}
+              ) : usage.apiEquivalentUsd != null && usage.apiEquivalentUsd > 0 ? (
+                <div className="flex items-baseline justify-between gap-3 pl-2 text-sm">
+                  <span className="text-muted-foreground/70">Est. API value</span>
+                  <span className="tabular-nums text-muted-foreground">
+                    ~{formatSessionCostUsd(usage.apiEquivalentUsd)} est.
+                  </span>
+                </div>
+              ) : null}
             </div>
           );
         })}
@@ -1346,6 +1353,8 @@ export function AgentInfoContent({
   // by SSE ``session_usage``). ``null`` when the session is unpriced (no
   // turn priced yet) — omit the row rather than show "$0.00" / "—".
   const sessionCostUsd = useChatStore((s) => s.sessionCostUsd);
+  const sessionApiEquivalentUsd = useChatStore((s) => s.sessionApiEquivalentUsd);
+  const sessionBillingMode = useChatStore((s) => s.sessionBillingMode);
   // Per-model usage breakdown, live from the store (seeded on bind, updated
   // by SSE ``session_usage``). ``null`` until usage is first recorded. The
   // popover renders it directly — the frontend derives any aggregate view
@@ -1460,19 +1469,41 @@ export function AgentInfoContent({
       {sessionId &&
         !hideSessionCost &&
         (sessionCostUsd != null ||
+          sessionBillingMode === "subscription" ||
+          sessionBillingMode === "local" ||
+          (sessionApiEquivalentUsd != null && sessionApiEquivalentUsd > 0) ||
           (usageByModel != null && Object.keys(usageByModel).length > 0)) && (
           <div className="flex flex-col gap-2 py-3">
-            {sessionCostUsd != null && (
+            {(sessionCostUsd != null ||
+              sessionBillingMode === "subscription" ||
+              sessionBillingMode === "local") && (
               <div className="flex items-baseline justify-between gap-3">
                 <SectionLabel>Session cost</SectionLabel>
                 <span
                   className="font-mono text-sm tabular-nums text-muted-foreground"
                   data-testid="agent-info-session-cost"
                 >
-                  {formatSessionCostUsd(sessionCostUsd)}
+                  {sessionCostUsd != null
+                    ? formatSessionCostUsd(sessionCostUsd)
+                    : sessionBillingMode === "local"
+                      ? "Local"
+                      : "Subscription"}
                 </span>
               </div>
             )}
+            {sessionCostUsd == null &&
+              sessionApiEquivalentUsd != null &&
+              sessionApiEquivalentUsd > 0 && (
+                <div className="flex items-baseline justify-between gap-3">
+                  <SectionLabel>Est. API value</SectionLabel>
+                  <span
+                    className="font-mono text-sm tabular-nums text-muted-foreground"
+                    data-testid="agent-info-api-equivalent"
+                  >
+                    ~{formatSessionCostUsd(sessionApiEquivalentUsd)}
+                  </span>
+                </div>
+              )}
             {usageByModel != null && Object.keys(usageByModel).length > 0 && (
               <ModelUsageBreakdown usageByModel={usageByModel} />
             )}

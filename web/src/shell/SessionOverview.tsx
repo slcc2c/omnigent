@@ -52,8 +52,11 @@ export function useDockedOverviewOpen(): readonly [boolean, (open: boolean) => v
 /** The bound session's cost: a spinner while the first read runs, then the value. */
 function SessionCostValue({ unavailable }: { unavailable: string }) {
   const cost = useChatStore((s) => s.sessionCostUsd);
+  const billingMode = useChatStore((s) => s.sessionBillingMode);
   const loading = useChatStore((s) => s.loadingConversation || s.sessionUsageLoading);
   if (cost !== null) return formatSessionCostUsd(cost);
+  if (billingMode === "subscription") return "Subscription";
+  if (billingMode === "local") return "Local";
   return loading ? <Spinner aria-label="Loading cost" className="size-3.5" /> : unavailable;
 }
 
@@ -152,9 +155,12 @@ export function SessionOverview({
   changesSessionId?: string;
 }) {
   const usageByModel = useChatStore((s) => s.sessionUsageByModel);
+  const apiEquivalentUsd = useChatStore((s) => s.sessionApiEquivalentUsd);
+  const sessionCostUsd = useChatStore((s) => s.sessionCostUsd);
   // Most expensive model first; unpriced models last.
   const models = Object.entries(usageByModel ?? {}).sort(
-    ([, a], [, b]) => (b.totalCostUsd ?? -1) - (a.totalCostUsd ?? -1),
+    ([, a], [, b]) =>
+      (b.totalCostUsd ?? b.apiEquivalentUsd ?? -1) - (a.totalCostUsd ?? a.apiEquivalentUsd ?? -1),
   );
   const tokenCounts = models.map(([, usage]) => usage.totalTokens);
   // A model without a count would make the sum partial, so show none.
@@ -181,9 +187,18 @@ export function SessionOverview({
         <OverviewRow label="Session cost" testId="session-overview-cost">
           <SessionCostValue unavailable="Unavailable" />
         </OverviewRow>
+        {sessionCostUsd === null && apiEquivalentUsd !== null && apiEquivalentUsd > 0 && (
+          <OverviewRow label="Est. API value" testId="session-overview-api-equivalent">
+            <span className="text-muted-foreground">~{formatSessionCostUsd(apiEquivalentUsd)}</span>
+          </OverviewRow>
+        )}
         {models.map(([model, usage]) => (
           <OverviewRow key={model} label={model} title={model}>
-            {usage.totalCostUsd !== null && formatSessionCostUsd(usage.totalCostUsd)}
+            {usage.totalCostUsd !== null
+              ? formatSessionCostUsd(usage.totalCostUsd)
+              : usage.apiEquivalentUsd != null && usage.apiEquivalentUsd > 0
+                ? `~${formatSessionCostUsd(usage.apiEquivalentUsd)} est.`
+                : null}
           </OverviewRow>
         ))}
         {totalTokens !== null && (

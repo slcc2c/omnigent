@@ -2328,6 +2328,7 @@ class ModelUsage(BaseModel):
     cache_read_input_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
     total_cost_usd: float | None = None
+    api_equivalent_usd: float | None = None
 
 
 class BackgroundTaskInfo(BaseModel):
@@ -2680,6 +2681,8 @@ class SessionResponse(BaseModel):
     context_window: int | None = None
     last_total_tokens: int | None = None
     total_cost_usd: float | None = None
+    api_equivalent_usd: float | None = None
+    billing_mode: Literal["metered", "subscription", "local"] | None = None
     cost_hidden: bool | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
     usage_included: bool = True
@@ -4391,7 +4394,10 @@ class SessionUsage(BaseModel):
     updated_at: int
     title: str | None = None
     cost_usd: float = 0.0
+    api_equivalent_usd: float = 0.0
+    billing_mode: str | None = None
     models: dict[str, float] = Field(default_factory=dict)
+    api_equivalent_models: dict[str, float] = Field(default_factory=dict)
     harness: str | None = None
     other_harnesses: list[str] | None = None
     llm_model: str | None = None
@@ -4435,6 +4441,10 @@ class UsageReport(BaseModel):
     cost_last_7d: float = 0.0
     cost_last_30d: float = 0.0
     total_cost_usd: float = 0.0
+    api_equivalent_today: float = 0.0
+    api_equivalent_last_7d: float = 0.0
+    api_equivalent_last_30d: float = 0.0
+    total_api_equivalent_usd: float = 0.0
     daily_costs: list[DailyCost] = Field(default_factory=list)
     sessions: list[SessionUsage] = Field(default_factory=list)
 
@@ -4689,6 +4699,8 @@ class SessionUsageEvent(_SSEEventBase):
     context_tokens: int | None = None
     context_window: int | None = None
     total_cost_usd: float | None = None
+    api_equivalent_usd: float | None = None
+    billing_mode: Literal["metered", "subscription", "local"] | None = None
     cost_hidden: bool | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
 

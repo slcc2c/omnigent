@@ -299,6 +299,7 @@ const MODEL_USAGE_FIELDS: readonly { wire: string; camel: keyof ModelUsage }[] =
   { wire: "cache_read_input_tokens", camel: "cacheReadInputTokens" },
   { wire: "cache_creation_input_tokens", camel: "cacheCreationInputTokens" },
   { wire: "total_cost_usd", camel: "totalCostUsd" },
+  { wire: "api_equivalent_usd", camel: "apiEquivalentUsd" },
 ];
 
 /**
@@ -636,6 +637,23 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       }
       totalCostUsd = rawCost;
     }
+    const rawApiEq = raw.api_equivalent_usd;
+    let apiEquivalentUsd: number | undefined;
+    if (rawApiEq !== undefined && rawApiEq !== null) {
+      if (typeof rawApiEq !== "number" || !Number.isFinite(rawApiEq) || rawApiEq < 0) {
+        return null;
+      }
+      apiEquivalentUsd = rawApiEq;
+    }
+    const rawBillingMode = raw.billing_mode;
+    let billingMode: "metered" | "subscription" | "local" | undefined;
+    if (
+      rawBillingMode === "metered" ||
+      rawBillingMode === "subscription" ||
+      rawBillingMode === "local"
+    ) {
+      billingMode = rawBillingMode;
+    }
     const costHidden = raw.cost_hidden === true;
     // Per-model breakdown (cumulative subtree map). The server sends the full
     // merged map when it changes, so a present value replaces the cached map
@@ -649,6 +667,8 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       contextTokens === undefined &&
       contextWindow === undefined &&
       totalCostUsd === undefined &&
+      apiEquivalentUsd === undefined &&
+      billingMode === undefined &&
       !costHidden &&
       usageByModel === undefined
     ) {
@@ -660,6 +680,8 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+      ...(apiEquivalentUsd !== undefined ? { apiEquivalentUsd } : {}),
+      ...(billingMode !== undefined ? { billingMode } : {}),
       ...(costHidden ? { costHidden } : {}),
       ...(usageByModel !== undefined ? { usageByModel } : {}),
     } satisfies SessionUsageEvent;

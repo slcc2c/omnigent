@@ -607,6 +607,8 @@ export interface SessionUsageEvent {
   contextTokens?: number;
   contextWindow?: number;
   totalCostUsd?: number;
+  apiEquivalentUsd?: number;
+  billingMode?: "metered" | "subscription" | "local";
   costHidden?: true;
   usageByModel?: Record<string, ModelUsage>;
 }

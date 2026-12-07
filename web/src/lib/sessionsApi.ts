@@ -111,6 +111,7 @@ interface ModelUsageWire {
   cache_read_input_tokens?: number | null;
   cache_creation_input_tokens?: number | null;
   total_cost_usd?: number | null;
+  api_equivalent_usd?: number | null;
 }
 
 /**
@@ -216,6 +217,8 @@ interface SessionResponseWire {
   last_total_tokens?: number | null;
   usage_included?: boolean;
   total_cost_usd?: number | null;
+  api_equivalent_usd?: number | null;
+  billing_mode?: "metered" | "subscription" | "local" | null;
   /** `true` when the operator hides USD cost; clients clear any cached cost. */
   cost_hidden?: boolean | null;
   /**
@@ -339,6 +342,9 @@ function usageByModelFromWire(
       cacheReadInputTokens: usage.cache_read_input_tokens ?? null,
       cacheCreationInputTokens: usage.cache_creation_input_tokens ?? null,
       totalCostUsd: usage.total_cost_usd ?? null,
+      ...(usage.api_equivalent_usd !== undefined
+        ? { apiEquivalentUsd: usage.api_equivalent_usd ?? null }
+        : {}),
     };
   }
   return out;
@@ -421,6 +427,8 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     lastTotalTokens: wire.last_total_tokens,
     usageIncluded: wire.usage_included ?? true,
     totalCostUsd: wire.total_cost_usd,
+    ...(wire.api_equivalent_usd !== undefined ? { apiEquivalentUsd: wire.api_equivalent_usd } : {}),
+    ...(wire.billing_mode !== undefined ? { billingMode: wire.billing_mode } : {}),
     costHidden: wire.cost_hidden === true,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
     lastTaskError: wire.last_task_error,
@@ -1675,6 +1683,8 @@ export async function getSessionSignInLink(
 export interface SessionUsageSnapshot {
   id: string;
   totalCostUsd: number | null;
+  apiEquivalentUsd: number | null;
+  billingMode: "metered" | "subscription" | "local" | null;
   costHidden: boolean;
   usageByModel: Record<string, ModelUsage> | null;
 }
@@ -1696,11 +1706,16 @@ export async function getSessionUsage(
   );
   const wire =
     await readJsonOrThrow<
-      Pick<SessionResponseWire, "id" | "total_cost_usd" | "cost_hidden" | "usage_by_model">
+      Pick<
+        SessionResponseWire,
+        "id" | "total_cost_usd" | "api_equivalent_usd" | "billing_mode" | "cost_hidden" | "usage_by_model"
+      >
     >(res);
   return {
     id: wire.id,
     totalCostUsd: wire.total_cost_usd ?? null,
+    apiEquivalentUsd: wire.api_equivalent_usd ?? null,
+    billingMode: wire.billing_mode ?? null,
     costHidden: wire.cost_hidden === true,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
   };

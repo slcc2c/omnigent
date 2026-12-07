@@ -422,3 +422,63 @@ def test_get_model_context_window_encoded_and_offline_fallback(
     assert get_model_context_window("claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("anthropic/claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("uncatalogued-model") == 128_000
+
+
+def test_resolve_session_billing_mode_classifies_subscription_local_and_metered() -> None:
+    """Subscription, local, and Gemini OAuth native harnesses resolve non-metered."""
+    from omnigent.llms.context_window import (
+        is_non_metered_billing_mode,
+        resolve_session_billing_mode,
+    )
+    from omnigent.onboarding.provider_config import (
+        FamilyConfig,
+        ModelPricingConfig,
+        ProviderEntry,
+    )
+
+    local_free = ProviderEntry(
+        name="local-llm",
+        kind="local",
+        families={"openai": FamilyConfig(base_url="http://localhost:11434/v1", api_key="local")},
+    )
+    local_priced = ProviderEntry(
+        name="local-billed",
+        kind="local",
+        families={
+            "openai": FamilyConfig(
+                base_url="http://localhost:11434/v1",
+                api_key="local",
+                pricing=ModelPricingConfig(input_per_million=0.5, output_per_million=1.0),
+            )
+        },
+    )
+    cfg: dict[str, object] = {
+        "providers": {
+            "claude": {"kind": "subscription", "cli": "claude", "default": True},
+            "codex": {"kind": "subscription", "cli": "codex", "default": True},
+            "local-llm": {
+                "kind": "local",
+                "openai": {"base_url": "http://localhost:11434/v1", "api_key": "local"},
+            },
+            "paid-gateway": {
+                "kind": "gateway",
+                "default": "pi",
+                "openai": {
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "test-key",
+                    "pricing": {"input_per_million": 0.14, "output_per_million": 0.42},
+                },
+            },
+        }
+    }
+
+    assert resolve_session_billing_mode(cfg, "claude-native") == "subscription"
+    assert resolve_session_billing_mode(cfg, "claude-sdk") == "subscription"
+    assert resolve_session_billing_mode(cfg, "codex-native") == "subscription"
+    assert resolve_session_billing_mode(cfg, "antigravity-native") == "subscription"
+    assert resolve_session_billing_mode(cfg, "pi") == "metered"
+    assert resolve_session_billing_mode(cfg, "codex", provider_entry=local_free) == "local"
+    assert resolve_session_billing_mode(cfg, "codex", provider_entry=local_priced) == "metered"
+    assert is_non_metered_billing_mode("subscription") is True
+    assert is_non_metered_billing_mode("local") is True
+    assert is_non_metered_billing_mode("metered") is False
