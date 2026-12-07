@@ -275,7 +275,9 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
+    _api_equivalent_cost_for_display,
     _await_settled_managed_launch,
+    _billing_mode_for_display,
     _blocked_on_for,
     _build_new_item,
     _build_policy_engine_from_spec,
@@ -346,8 +348,6 @@ from omnigent.server.routes._sessions.helpers import (
     _persist_stored_session_bundle,
     _policy_notice_from_ensure_response,
     _poll_request_disconnect,
-    _api_equivalent_cost_for_display,
-    _billing_mode_for_display,
     _priced_cost_for_display,
     _provision_managed_sandbox,
     _prune_pre_resolved_harness_elicitations,
@@ -13067,7 +13067,9 @@ def _fixed_native_routing_harness(
             if _spec_pinned_model(loaded.spec) is not None:
                 return None
         except (KeyError, AttributeError, ValueError, ImportError, OSError):
-            _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
+            _logger.debug(
+                "create-time routing: agent %r failed to load", agent.name, exc_info=True
+            )
     harness = _create_resolved_harness(agent, body.harness_override, agent_cache)
     return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
 
