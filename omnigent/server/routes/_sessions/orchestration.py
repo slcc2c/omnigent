@@ -346,6 +346,8 @@ from omnigent.server.routes._sessions.helpers import (
     _persist_stored_session_bundle,
     _policy_notice_from_ensure_response,
     _poll_request_disconnect,
+    _api_equivalent_cost_for_display,
+    _billing_mode_for_display,
     _priced_cost_for_display,
     _provision_managed_sandbox,
     _prune_pre_resolved_harness_elicitations,
@@ -1569,8 +1571,15 @@ def _publish_ancestor_subtree_costs(tree: list[Conversation], session_id: str) -
     for ancestor_id in ancestor_ids_from_tree(tree, session_id):
         ancestor_usage = _sum_subtree_usage(tree, ancestor_id)
         subtree_cost = _priced_cost_for_display(ancestor_usage)
+        subtree_api_eq = _api_equivalent_cost_for_display(ancestor_usage)
+        subtree_billing_mode = _billing_mode_for_display(ancestor_usage)
         usage_by_model = _usage_by_model_for_display(ancestor_usage)
-        if subtree_cost is None and usage_by_model is None:
+        if (
+            subtree_cost is None
+            and subtree_api_eq is None
+            and subtree_billing_mode is None
+            and usage_by_model is None
+        ):
             # Ancestor's subtree has no priced cost or token usage yet —
             # leave its badge showing "—"/its snapshot value rather than
             # emit $0.00.
@@ -1581,6 +1590,10 @@ def _publish_ancestor_subtree_costs(tree: list[Conversation], session_id: str) -
         }
         if subtree_cost is not None:
             payload["total_cost_usd"] = subtree_cost
+        if subtree_api_eq is not None:
+            payload["api_equivalent_usd"] = subtree_api_eq
+        if subtree_billing_mode is not None:
+            payload["billing_mode"] = subtree_billing_mode
         if cost_display_hidden():
             payload["cost_hidden"] = True
         if usage_by_model is not None:
@@ -1854,6 +1867,8 @@ def _build_session_response(
         # back to this conversation's own usage otherwise. A priced
         # cumulative total, or None (rendered "—") when never priced.
         total_cost_usd=_priced_cost_for_display(display_usage),
+        api_equivalent_usd=_api_equivalent_cost_for_display(display_usage),
+        billing_mode=_billing_mode_for_display(display_usage),
         cost_hidden=True if cost_display_hidden() else None,
         # Per-model breakdown over the same subtree usage. None (omitted)
         # when no per-model usage was recorded.
@@ -2131,6 +2146,23 @@ def _accumulate_session_usage(
             )
         )
     )
+    from omnigent.llms.context_window import (
+        compute_llm_cost,
+        fetch_model_pricing_with_provider,
+        is_non_metered_billing_mode,
+        resolve_session_billing_mode,
+    )
+    from omnigent.onboarding.provider_config import load_config
+
+    harness, provider_entry = _resolve_session_pricing_context(conv)
+    provider_config = load_config() if provider_entry is None else None
+    billing_mode = resolve_session_billing_mode(
+        provider_config=provider_config,
+        harness=harness,
+        provider_entry=provider_entry,
+    )
+    non_metered = is_non_metered_billing_mode(billing_mode)
+
     if llm_model:
         if (
             isinstance(provider_cost, (int, float))
@@ -2140,14 +2172,6 @@ def _accumulate_session_usage(
             cost_delta = float(provider_cost)
             priced = True
         else:
-            from omnigent.llms.context_window import (
-                compute_llm_cost,
-                fetch_model_pricing_with_provider,
-            )
-            from omnigent.onboarding.provider_config import load_config
-
-            harness, provider_entry = _resolve_session_pricing_context(conv)
-            provider_config = load_config() if provider_entry is None else None
             pricing = fetch_model_pricing_with_provider(
                 llm_model,
                 provider_config=provider_config,
@@ -2156,11 +2180,6 @@ def _accumulate_session_usage(
             )
             priced = pricing is not None
             if pricing is not None:
-                # Cache-aware: price the sanitized cache-read / cache-creation
-                # token counts at their own (cheaper read / pricier write)
-                # rates. Pass the validated locals, not the raw response usage
-                # — a forged negative / non-finite count must not reach the
-                # cost sum (compute_llm_cost multiplies without a lower bound).
                 cost_delta = compute_llm_cost(
                     {
                         "input_tokens": input_tokens,
@@ -2171,26 +2190,20 @@ def _accumulate_session_usage(
                     pricing,
                 )
 
-    # Build the delta dict and atomically apply it to the persisted
-    # session_usage in a single DB transaction (SELECT FOR UPDATE on
-    # PostgreSQL; SQLite's exclusive write lock on SQLite). This is the fix
-    # for the read-modify-write race that caused concurrent completions to
-    # overwrite each other's deltas (#9).
     delta: dict[str, Any] = {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
         "cache_read_input_tokens": cache_read_input_tokens,
         "cache_creation_input_tokens": cache_creation_input_tokens,
+        "billing_mode": billing_mode,
     }
     if priced:
-        delta["total_cost_usd"] = cost_delta
+        if non_metered:
+            delta["api_equivalent_usd"] = cost_delta
+        else:
+            delta["total_cost_usd"] = cost_delta
     if llm_model:
-        # Per-model attribution. Tokens are attributed whenever the model is
-        # known — including unpriced turns — so the per-model token view is
-        # complete; cost is attributed only when this model's turn was priced
-        # (keeping the model's cost key absent otherwise, matching the flat
-        # "priced ⟺ key present" contract).
         model_delta: dict[str, Any] = {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -2199,12 +2212,15 @@ def _accumulate_session_usage(
             "cache_creation_input_tokens": cache_creation_input_tokens,
         }
         if priced:
-            model_delta["total_cost_usd"] = cost_delta
+            if non_metered:
+                model_delta["api_equivalent_usd"] = cost_delta
+            else:
+                model_delta["total_cost_usd"] = cost_delta
         delta["by_model"] = {llm_model: model_delta}
 
     new_current = conversation_store.increment_session_usage(session_id, delta)
-    # Per-user daily rollup (policy-gated; this is the per-turn delta).
-    _record_daily_cost(conv, cost_delta, conversation_store)
+    if not non_metered:
+        _record_daily_cost(conv, cost_delta, conversation_store)
     return _priced_cost_for_display(new_current)
 
 
@@ -2383,7 +2399,25 @@ def _persist_native_cumulative_usage(
     else:
         current.pop("native_cost_complete", None)
     old_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
+    old_api_eq = float(current.get("api_equivalent_usd", 0.0) or 0.0)
     old_policy_cost = float(current.get("policy_cost_usd", 0.0) or 0.0)
+    from omnigent.llms.context_window import (
+        compute_llm_cost,
+        fetch_model_pricing_with_provider,
+        is_non_metered_billing_mode,
+        resolve_session_billing_mode,
+    )
+    from omnigent.onboarding.provider_config import load_config
+
+    harness, provider_entry = _resolve_session_pricing_context(conv)
+    provider_config = load_config() if provider_entry is None else None
+    billing_mode = resolve_session_billing_mode(
+        provider_config=provider_config,
+        harness=harness,
+        provider_entry=provider_entry,
+    )
+    non_metered = is_non_metered_billing_mode(billing_mode)
+    current["billing_mode"] = billing_mode
     # Old cumulative token totals, captured before the overwrites below so
     # per-model attribution can add only this report's growth (new - old).
     old_tokens = {key: int(current.get(key, 0) or 0) for key in _MODEL_TOKEN_KEYS}
@@ -2451,18 +2485,12 @@ def _persist_native_cumulative_usage(
         else None
     )
     if cost is not None:
-        # Monotonic: a reported total below the persisted one is ignored.
-        current["total_cost_usd"] = max(old_cost, float(cost))
+        if non_metered:
+            current["api_equivalent_usd"] = max(old_api_eq, float(cost))
+        else:
+            current["total_cost_usd"] = max(old_cost, float(cost))
     elif has_tokens:
         if isinstance(model_name, str) and model_name:
-            from omnigent.llms.context_window import (
-                compute_llm_cost,
-                fetch_model_pricing_with_provider,
-            )
-            from omnigent.onboarding.provider_config import load_config
-
-            harness, provider_entry = _resolve_session_pricing_context(conv)
-            provider_config = load_config() if provider_entry is None else None
             pricing = fetch_model_pricing_with_provider(
                 model_name,
                 provider_config=provider_config,
@@ -2470,59 +2498,42 @@ def _persist_native_cumulative_usage(
                 provider_entry=provider_entry,
             )
             if pricing is not None:
-                # SET (cumulative) — price the running token totals.
-                # ``current`` carries the cache-read split when the harness
-                # reports it (codex-native does), so compute_llm_cost prices
-                # cache reads at their own rate; it falls back to the input
-                # rate for cache tokens when the catalog omits a cache price
-                # (e.g. ``databricks-*`` entries today).
-                # Monotonic, like the explicit-cost branch: token totals are
-                # also client-SET, so a lowered token report can't drop the
-                # priced cost below the persisted figure.
-                current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                estimated = compute_llm_cost(current, pricing)
+                if non_metered:
+                    current["api_equivalent_usd"] = max(old_api_eq, estimated)
+                else:
+                    current["total_cost_usd"] = max(old_cost, estimated)
 
-    # ADD this report's growth (new - old) to the active model, not the whole
-    # cumulative total, so per-model buckets sum to the flat total across model
-    # switches. Clamp >= 0 so a lowered report never claws a bucket back (flat
-    # tokens are SET not clamped, so buckets can exceed them then — fail-safe).
     if isinstance(model_name, str) and model_name:
         bucket = _model_usage_bucket(current, model_name)
         for key in _MODEL_TOKEN_KEYS:
             if key in current:
                 bucket[key] = int(bucket.get(key, 0)) + max(0, int(current[key]) - old_tokens[key])
-        if "total_cost_usd" in current:
+        if non_metered:
+            if "api_equivalent_usd" in current:
+                bucket["api_equivalent_usd"] = float(bucket.get("api_equivalent_usd", 0.0)) + max(
+                    0.0, float(current["api_equivalent_usd"]) - old_api_eq
+                )
+        elif "total_cost_usd" in current:
             bucket["total_cost_usd"] = float(bucket.get("total_cost_usd", 0.0)) + max(
                 0.0, float(current["total_cost_usd"]) - old_cost
             )
 
-    # Enforcement value (claude-native display/policy split). Stored
-    # separately from the displayed ``total_cost_usd`` so the gate can read
-    # the real-time figure (incl. in-flight sub-agent spend) while the badge
-    # shows the frozen statusLine total. Monotonic, like total_cost_usd: this
-    # is the value the cost-budget gate actually reads, so a forged low report
-    # must never lower it. When an in-flight estimate later resolves below a
-    # prior peak the clamp keeps the peak — conservative (the gate errs toward
-    # MORE enforcement, never less), which is the safe direction for a budget.
-    if policy_cost is not None:
-        current["policy_cost_usd"] = max(old_policy_cost, float(policy_cost))
-    if subagent_costs:
-        stored = current.get("subagent_costs_usd")
-        merged: dict[str, float] = dict(stored) if isinstance(stored, dict) else {}
-        for child_id, child_cost in subagent_costs.items():
-            # Past the cap, new children stay unestimated; known ones keep updating.
-            if child_id in merged or len(merged) < _MAX_SUBAGENT_COSTS:
-                merged[child_id] = max(float(merged.get(child_id, 0.0)), child_cost)
-        current["subagent_costs_usd"] = merged
+    if not non_metered:
+        if policy_cost is not None:
+            current["policy_cost_usd"] = max(old_policy_cost, float(policy_cost))
+        if subagent_costs:
+            stored = current.get("subagent_costs_usd")
+            merged: dict[str, float] = dict(stored) if isinstance(stored, dict) else {}
+            for child_id, child_cost in subagent_costs.items():
+                if child_id in merged or len(merged) < _MAX_SUBAGENT_COSTS:
+                    merged[child_id] = max(float(merged.get(child_id, 0.0)), child_cost)
+            current["subagent_costs_usd"] = merged
 
     conversation_store.set_session_usage(session_id, current)
-    # Per-user daily rollup. Native reports cumulative totals, so the turn's
-    # delta is the increase in cumulative cost. Uses the authoritative
-    # ``total_cost_usd`` (= statusLine S), NOT ``policy_cost_usd`` — the
-    # daily report must reflect real spend, not the real-time gate estimate.
-    new_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
-    # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
-    # daily rollup from ever being clawed back even if that invariant changes.
-    _record_daily_cost(conv, max(0.0, new_cost - old_cost), conversation_store)
+    if not non_metered:
+        new_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
+        _record_daily_cost(conv, max(0.0, new_cost - old_cost), conversation_store)
     return _priced_cost_for_display(current)
 
 
@@ -2645,12 +2656,9 @@ async def _persist_external_session_usage(
         root_conversation_id=conv.root_conversation_id if conv is not None else None,
     )
     subtree_cost = _priced_cost_for_display(subtree_usage)
+    subtree_api_eq = _api_equivalent_cost_for_display(subtree_usage)
+    subtree_billing_mode = _billing_mode_for_display(subtree_usage)
     usage_by_model = _usage_by_model_for_display(subtree_usage)
-    # Only include fields that were sent; the client treats absent
-    # fields as "no change" so a window-only update doesn't zero tokens.
-    # ``total_cost_usd`` is included only when the subtree is priced
-    # (``exclude_none`` strips it otherwise) — an unpriced session keeps
-    # showing "—" from the snapshot rather than a misleading $0.00.
     event_payload: dict[str, Any] = {
         "type": "session.usage",
         "conversation_id": session_id,
@@ -2661,6 +2669,10 @@ async def _persist_external_session_usage(
         event_payload["context_window"] = raw_window
     if subtree_cost is not None:
         event_payload["total_cost_usd"] = subtree_cost
+    if subtree_api_eq is not None:
+        event_payload["api_equivalent_usd"] = subtree_api_eq
+    if subtree_billing_mode is not None:
+        event_payload["billing_mode"] = subtree_billing_mode
     if cost_display_hidden():
         event_payload["cost_hidden"] = True
     if usage_by_model is not None:
@@ -11625,9 +11637,13 @@ async def _relay_runner_stream_once(
                                 conversation_store,
                             )
                             _subtree_cost = _priced_cost_for_display(_subtree_usage)
+                            _subtree_api_eq = _api_equivalent_cost_for_display(_subtree_usage)
+                            _subtree_billing_mode = _billing_mode_for_display(_subtree_usage)
                             _usage_by_model = _usage_by_model_for_display(_subtree_usage)
                             if (
                                 _subtree_cost is not None
+                                or _subtree_api_eq is not None
+                                or _subtree_billing_mode is not None
                                 or _usage_by_model is not None
                                 or _context_labels
                             ):
@@ -11647,6 +11663,10 @@ async def _relay_runner_stream_once(
                                     _usage_payload["context_window"] = int(_ctx_window_label)
                                 if _subtree_cost is not None:
                                     _usage_payload["total_cost_usd"] = _subtree_cost
+                                if _subtree_api_eq is not None:
+                                    _usage_payload["api_equivalent_usd"] = _subtree_api_eq
+                                if _subtree_billing_mode is not None:
+                                    _usage_payload["billing_mode"] = _subtree_billing_mode
                                 if cost_display_hidden():
                                     _usage_payload["cost_hidden"] = True
                                 if _usage_by_model is not None:
@@ -11659,7 +11679,11 @@ async def _relay_runner_stream_once(
                                 )
                                 # Ancestors' badges only move on cost/usage, not a
                                 # context-only publish — keep the roll-up gated.
-                                if _subtree_cost is not None or _usage_by_model is not None:
+                                if (
+                                    _subtree_cost is not None
+                                    or _subtree_api_eq is not None
+                                    or _usage_by_model is not None
+                                ):
                                     await asyncio.to_thread(
                                         _publish_ancestor_subtree_costs,
                                         _usage_tree,

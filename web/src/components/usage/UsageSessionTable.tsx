@@ -144,7 +144,15 @@ export function UsageSessionTable({ sessions, now }: Props) {
                 )}
               </td>
               <td className="px-3 py-2 text-right tabular-nums">
-                {formatSessionCostUsd(s.costUsd)}
+                {s.costUsd > 0
+                  ? formatSessionCostUsd(s.costUsd)
+                  : s.billingMode === "subscription" || s.billingMode === "local" || s.apiEquivalentUsd > 0
+                    ? s.apiEquivalentUsd > 0
+                      ? `${s.billingMode === "local" ? "Local" : "Sub"} (~${formatSessionCostUsd(s.apiEquivalentUsd)} est.)`
+                      : s.billingMode === "local"
+                        ? "Local"
+                        : "Sub"
+                    : formatSessionCostUsd(s.costUsd)}
               </td>
               <td className="whitespace-nowrap px-3 py-2 text-right text-muted-foreground">
                 {formatRelativeDate(s.updatedAt, currentTime)}

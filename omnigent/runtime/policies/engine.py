@@ -121,6 +121,7 @@ class PolicyEngine:
         | list[DailyCostState]
         | None = None,
         token_pricing: ModelPricing | None = None,
+        billing_mode: str | None = None,
         initial_model: str | None = None,
         conversation_store: ConversationStore,
         root_conversation_id: str | None = None,
@@ -158,6 +159,11 @@ class PolicyEngine:
         # ``None`` → not needed → never injected.
         self._user_daily_cost = initial_user_daily_cost
         self._token_pricing = token_pricing
+        self._billing_mode = billing_mode
+        if billing_mode:
+            self._usage["billing_mode"] = billing_mode
+            if self._subtree_usage is not None:
+                self._subtree_usage["billing_mode"] = billing_mode
         self._model = initial_model
         self._store = conversation_store
         self._llm_client = llm_client
@@ -750,6 +756,9 @@ class PolicyEngine:
         self._usage["total_tokens"] += total_tokens
         self._usage["cache_read_input_tokens"] += cache_read_input_tokens
         self._usage["cache_creation_input_tokens"] += cache_creation_input_tokens
+        from omnigent.llms.context_window import is_non_metered_billing_mode
+
+        non_metered = is_non_metered_billing_mode(self._billing_mode)
         if self._token_pricing is not None:
             delta_usage = {
                 "input_tokens": input_tokens,
@@ -758,16 +767,34 @@ class PolicyEngine:
                 "cache_creation_input_tokens": cache_creation_input_tokens,
             }
             delta_cost = compute_llm_cost(delta_usage, self._token_pricing)
-            self._usage["total_cost_usd"] += delta_cost
+            if non_metered:
+                self._usage["api_equivalent_usd"] = (
+                    float(self._usage.get("api_equivalent_usd", 0.0) or 0.0) + delta_cost
+                )
+            else:
+                self._usage["total_cost_usd"] = (
+                    float(self._usage.get("total_cost_usd", 0.0) or 0.0) + delta_cost
+                )
         else:
             delta_cost = 0.0
+        if self._billing_mode:
+            self._usage["billing_mode"] = self._billing_mode
         if self._subtree_usage is not None:
             self._subtree_usage["input_tokens"] += input_tokens
             self._subtree_usage["output_tokens"] += output_tokens
             self._subtree_usage["total_tokens"] += total_tokens
             self._subtree_usage["cache_read_input_tokens"] += cache_read_input_tokens
             self._subtree_usage["cache_creation_input_tokens"] += cache_creation_input_tokens
-            self._subtree_usage["total_cost_usd"] += delta_cost
+            if non_metered:
+                self._subtree_usage["api_equivalent_usd"] = (
+                    float(self._subtree_usage.get("api_equivalent_usd", 0.0) or 0.0) + delta_cost
+                )
+            else:
+                self._subtree_usage["total_cost_usd"] = (
+                    float(self._subtree_usage.get("total_cost_usd", 0.0) or 0.0) + delta_cost
+                )
+            if self._billing_mode:
+                self._subtree_usage["billing_mode"] = self._billing_mode
         self._store.set_session_usage(self._conversation_id, dict(self._usage))
 
     def _inject_usage(self, ctx: EvaluationContext) -> EvaluationContext:

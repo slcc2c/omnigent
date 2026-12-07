@@ -855,55 +855,50 @@ def build_policy_engine(
     # provider config first for custom pricing (self-hosted models), then
     # fall back to catalog. Use the effective model from the session (honors
     # model_override) rather than the static spec model.
+    # Resolve provider config, harness, and billing mode once so both
+    # non-metered policy exemption and token pricing share the same binding.
+    from omnigent.llms.context_window import resolve_session_billing_mode
+    from omnigent.onboarding.provider_config import load_config
+    from omnigent.spec.types import ProviderAuth
+
+    provider_config = load_config()
+    spec_harness = (
+        child_spec.executor.harness_kind
+        if child_spec is not None
+        else spec.executor.harness_kind
+    )
+    harness = (
+        conv.harness_override if conv is not None and conv.harness_override else spec_harness
+    )
+    _executor = child_spec.executor if child_spec is not None else spec.executor
+    _provider_entry = None
+    if (
+        isinstance(_executor.auth, ProviderAuth)
+        and _executor.auth.name
+        and harness is not None
+    ):
+        try:
+            from omnigent.inference_config import load_runtime_inference_config
+            from omnigent.onboarding.detected import resolve_named_provider
+
+            _provider_entry = resolve_named_provider(
+                _executor.auth.name, load_runtime_inference_config(provider_config)
+            )
+            if _provider_entry is None:
+                _logger.warning(
+                    "session executor names provider %r but it is not "
+                    "configured; pricing falls back to the default provider",
+                    _executor.auth.name,
+                )
+        except Exception:
+            _logger.warning("named-provider lookup failed for pricing", exc_info=True)
+    billing_mode = resolve_session_billing_mode(
+        provider_config=provider_config,
+        harness=harness,
+        provider_entry=_provider_entry,
+    )
     token_pricing: Any = None
     if initial_model:
-        # Load provider config to check for custom pricing
-        from omnigent.onboarding.provider_config import load_config
-
-        provider_config = load_config()
-        # Match the harness running this session; an override wins over the
-        # agent's configured executor harness. A sub-agent session runs the
-        # CHILD spec's executor.
-        spec_harness = (
-            child_spec.executor.harness_kind
-            if child_spec is not None
-            else spec.executor.harness_kind
-        )
-        harness = (
-            conv.harness_override if conv is not None and conv.harness_override else spec_harness
-        )
-        # Price sessions on non-default providers at their configured rate,
-        # not the harness default's. A sub-agent session runs the CHILD
-        # spec's executor, so its auth decides the provider identity.
-        from omnigent.spec.types import ProviderAuth
-
-        _executor = child_spec.executor if child_spec is not None else spec.executor
-        _provider_entry = None
-        if (
-            isinstance(_executor.auth, ProviderAuth)
-            and _executor.auth.name
-            and harness is not None
-        ):
-            try:
-                from omnigent.inference_config import load_runtime_inference_config
-                from omnigent.onboarding.detected import resolve_named_provider
-
-                _provider_entry = resolve_named_provider(
-                    _executor.auth.name, load_runtime_inference_config(provider_config)
-                )
-                if _provider_entry is None:
-                    # A declared provider absent from config silently reverts
-                    # to default-provider pricing; surface the misconfiguration.
-                    _logger.warning(
-                        "session executor names provider %r but it is not "
-                        "configured; pricing falls back to the default provider",
-                        _executor.auth.name,
-                    )
-            except Exception:
-                # Provider resolution must never break policy pricing; fall back
-                # to the default-provider lookup. Warn, not debug: this runs once
-                # per policy build, so a broken config is worth surfacing.
-                _logger.warning("named-provider lookup failed for pricing", exc_info=True)
         token_pricing = fetch_model_pricing_with_provider(
             initial_model,
             provider_config=provider_config,
@@ -945,6 +940,7 @@ def build_policy_engine(
         initial_subtree_usage=initial_subtree_usage,
         initial_user_daily_cost=initial_user_daily_cost,
         token_pricing=token_pricing,
+        billing_mode=billing_mode,
         initial_model=initial_model,
         conversation_store=conversation_store,
         root_conversation_id=root_conversation_id,
@@ -1269,6 +1265,7 @@ _SUMMABLE_USAGE_KEYS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
     "total_cost_usd",
+    "api_equivalent_usd",
 )
 
 
@@ -1503,10 +1500,14 @@ def _sum_subtree_usage(
     # policy seed can pick it without a second tree pass.
     policy_cost_total = 0.0
     any_policy_cost = False
+    billing_modes: set[str] = set()
     for tree_conv in tree:
         if tree_conv.id not in subtree_ids:
             continue
         session_usage = tree_conv.session_usage
+        mode = session_usage.get("billing_mode")
+        if isinstance(mode, str) and mode:
+            billing_modes.add(mode)
         for key in _SUMMABLE_USAGE_KEYS:
             value = session_usage.get(key)
             if value is not None:
@@ -1530,6 +1531,12 @@ def _sum_subtree_usage(
             any_policy_cost = True
     if any_policy_cost:
         totals["policy_cost_usd"] = policy_cost_total
+    if "total_cost_usd" in totals or "metered" in billing_modes:
+        totals["billing_mode"] = "metered"
+    elif "subscription" in billing_modes:
+        totals["billing_mode"] = "subscription"
+    elif "local" in billing_modes:
+        totals["billing_mode"] = "local"
     if by_model_totals:
         totals["by_model"] = by_model_totals
     return totals

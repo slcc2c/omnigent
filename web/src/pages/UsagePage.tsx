@@ -99,6 +99,11 @@ export function UsagePage() {
     return filteredSessions.reduce((sum, s) => sum + s.costUsd, 0);
   }, [filteredCosts, filteredSessions]);
 
+  const totalApiEquivalent = useMemo(
+    () => filteredSessions.reduce((sum, s) => sum + (s.apiEquivalentUsd ?? 0), 0),
+    [filteredSessions],
+  );
+
   return (
     <PageScroll>
       <div className="mx-auto w-full max-w-4xl px-4 py-8">
@@ -181,14 +186,25 @@ export function UsagePage() {
 
         {data && (
           <div className="flex flex-col gap-8">
-            <div className="rounded-lg border border-border bg-card p-4">
-              <p className="text-xs text-muted-foreground">Total cost</p>
-              <p className="mt-1 text-2xl font-semibold tabular-nums">
-                {formatSessionCostUsd(totalCost)}
-              </p>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                {filteredSessions.length} session{filteredSessions.length !== 1 && "s"}
-              </p>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="rounded-lg border border-border bg-card p-4">
+                <p className="text-xs text-muted-foreground">Billed spend</p>
+                <p className="mt-1 text-2xl font-semibold tabular-nums">
+                  {formatSessionCostUsd(totalCost)}
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {filteredSessions.length} session{filteredSessions.length !== 1 && "s"}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-card p-4">
+                <p className="text-xs text-muted-foreground">Subscription value (est.)</p>
+                <p className="mt-1 text-2xl font-semibold tabular-nums text-muted-foreground">
+                  ~{formatSessionCostUsd(totalApiEquivalent)}
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  API-equivalent value on flat-rate plans
+                </p>
+              </div>
             </div>
 
             <section>

@@ -2570,6 +2570,26 @@ def _priced_cost_for_display(usage: dict[str, Any]) -> float | None:
         return None
 
 
+def _api_equivalent_cost_for_display(usage: dict[str, Any]) -> float | None:
+    """Extract informational ``api_equivalent_usd`` for non-metered sessions."""
+    if "api_equivalent_usd" not in usage or cost_display_hidden():
+        return None
+    try:
+        return float(usage["api_equivalent_usd"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _billing_mode_for_display(
+    usage: dict[str, Any],
+) -> Literal["metered", "subscription", "local"] | None:
+    """Extract persisted ``billing_mode`` for display when valid."""
+    mode = usage.get("billing_mode")
+    if mode in ("metered", "subscription", "local"):
+        return mode
+    return None
+
+
 def _model_usage_bucket(usage: dict[str, Any], model: str) -> dict[str, float]:
     """
     Get-or-create the per-model usage sub-bucket inside ``usage["by_model"]``.
@@ -2661,6 +2681,9 @@ def _usage_by_model_for_display(usage: dict[str, Any]) -> dict[str, ModelUsage] 
         cost = _priced_cost_for_display(bucket)
         if cost is not None:
             fields["total_cost_usd"] = cost
+        api_eq = _api_equivalent_cost_for_display(bucket)
+        if api_eq is not None:
+            fields["api_equivalent_usd"] = api_eq
         result[model] = ModelUsage(**fields)
     return result or None
 
@@ -13534,6 +13557,8 @@ __all__ = [
     "_poll_request_disconnect",
     "_presentation_labels_for_agent",
     "_presentation_labels_for_agent_impl",
+    "_api_equivalent_cost_for_display",
+    "_billing_mode_for_display",
     "_priced_cost_for_display",
     "_provision_managed_sandbox",
     "_proxy_get_session_resources_to_runner",

@@ -256,6 +256,8 @@ export interface NestedSessionItem {
  * `totalCostUsd` is `null` when the model's turns were unpriced. Mirrors
  * `omnigent.server.schemas.ModelUsage`.
  */
+export type BillingMode = "metered" | "subscription" | "local";
+
 export interface ModelUsage {
   inputTokens: number | null;
   outputTokens: number | null;
@@ -263,6 +265,7 @@ export interface ModelUsage {
   cacheReadInputTokens: number | null;
   cacheCreationInputTokens: number | null;
   totalCostUsd: number | null;
+  apiEquivalentUsd?: number | null;
 }
 
 /**
@@ -454,6 +457,10 @@ export interface Session {
    * unpriced, so unknown spend is never displayed as ``$0.00``.
    */
   totalCostUsd?: number | null;
+  /** Informational API-equivalent USD estimate for subscription/local sessions. */
+  apiEquivalentUsd?: number | null;
+  /** Billing mode of the session's provider ("metered", "subscription", or "local"). */
+  billingMode?: BillingMode | null;
   /** True when the operator hides USD cost: clear a cached cost, keep tokens. */
   costHidden?: boolean;
   /**

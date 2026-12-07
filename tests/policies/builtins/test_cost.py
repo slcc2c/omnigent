@@ -803,3 +803,42 @@ def test_cost_budget_skips_soft_ask_in_child_session_but_enforces_hard_cap() -> 
     child_hard["context"]["conversation_id"] = "conv_child"
     child_hard["context"]["root_conversation_id"] = "conv_root"
     assert gate(child_hard)["result"] == "DENY"
+
+
+def test_cost_budget_exempts_subscription_and_local_billing_modes() -> None:
+    """Non-metered sessions never trigger caps, soft ASKs, or unpriced ASKs."""
+    from omnigent.policies.builtins.cost import (
+        subagent_cost_budget,
+        user_daily_cost_budget,
+        user_period_cost_budget,
+    )
+
+    for mode in ("subscription", "local"):
+        event = {
+            "type": "tool_call",
+            "context": {
+                "usage": {
+                    "input_tokens": 50_000,
+                    "output_tokens": 10_000,
+                    "api_equivalent_usd": 12.50,
+                    "billing_mode": mode,
+                },
+                "subtree_usage": {
+                    "input_tokens": 50_000,
+                    "output_tokens": 10_000,
+                    "api_equivalent_usd": 12.50,
+                    "billing_mode": mode,
+                },
+                "user_daily_cost": [{"cost_usd": 99.0, "ask_approved_usd": 0.0}],
+                "model": "claude-opus-4-8",
+            },
+            "session_state": {},
+        }
+        assert cost_budget(max_cost_usd=0.01, ask_thresholds_usd=[0.005])(event) == {
+            "result": "ALLOW"
+        }
+        assert user_daily_cost_budget(max_cost_usd=0.01)(event) == {"result": "ALLOW"}
+        assert subagent_cost_budget(max_cost_usd=0.01)(event) == {"result": "ALLOW"}
+        assert user_period_cost_budget(max_cost_usd=0.01, period="day")(event) == {
+            "result": "ALLOW"
+        }

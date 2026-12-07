@@ -1683,6 +1683,8 @@ describe("getSessionUsage", () => {
     expect(usage).toEqual({
       id: "conv with space",
       totalCostUsd: 3.5,
+      apiEquivalentUsd: null,
+      billingMode: null,
       costHidden: false,
       usageByModel: {
         "model-a": {
@@ -1724,6 +1726,8 @@ describe("getSessionUsage", () => {
       expect(await getSessionUsage("conv_usage_projection")).toEqual({
         id: "conv_usage_projection",
         totalCostUsd: 3.5,
+        apiEquivalentUsd: null,
+        billingMode: null,
         costHidden: false,
         usageByModel: null,
       });
@@ -1741,8 +1745,41 @@ describe("getSessionUsage", () => {
     expect(await getSessionUsage("conv_abc")).toEqual({
       id: "conv_abc",
       totalCostUsd: cost,
+      apiEquivalentUsd: null,
+      billingMode: null,
       costHidden: false,
       usageByModel: null,
+    });
+  });
+
+  it("maps subscription billing_mode and api_equivalent_usd separately from total_cost_usd", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: "conv_sub",
+        total_cost_usd: null,
+        api_equivalent_usd: 4.25,
+        billing_mode: "subscription",
+        usage_by_model: { "model-a": { input_tokens: 100, api_equivalent_usd: 4.25 } },
+      }),
+    );
+
+    expect(await getSessionUsage("conv_sub")).toEqual({
+      id: "conv_sub",
+      totalCostUsd: null,
+      apiEquivalentUsd: 4.25,
+      billingMode: "subscription",
+      costHidden: false,
+      usageByModel: {
+        "model-a": {
+          inputTokens: 100,
+          outputTokens: null,
+          totalTokens: null,
+          cacheReadInputTokens: null,
+          cacheCreationInputTokens: null,
+          totalCostUsd: null,
+          apiEquivalentUsd: 4.25,
+        },
+      },
     });
   });
 
