@@ -723,6 +723,15 @@ async def _publish_and_wait_for_harness_elicitation(
             params=params,
         )
         event_payload = event.model_dump()
+        from omnigent.server.approval_summaries import (
+            cache_approval_summary,
+            get_cached_approval_summary,
+            summarize_approval_async,
+        )
+
+        cached_summary = get_cached_approval_summary(elicitation_id)
+        if cached_summary and not event_payload["params"].get("plain_summary"):
+            event_payload["params"]["plain_summary"] = cached_summary
         session_stream.publish(session_id, event_payload)
         published_request = True
         if conversation_store is not None:
@@ -734,6 +743,29 @@ async def _publish_and_wait_for_harness_elicitation(
             )
         # A retry joined to this prompt keeps the wait open after this
         # request's own client leaves (see _join_parked_harness_elicitation).
+
+        async def _publish_approval_summary() -> None:
+            summary = await summarize_approval_async(params)
+            if not summary or future.done() or parked.resolved_elsewhere.is_set():
+                return
+            cache_approval_summary(elicitation_id, summary)
+            summary_payload = {
+                "type": "response.elicitation_summary",
+                "elicitation_id": elicitation_id,
+                "summary": summary,
+            }
+            session_stream.publish(session_id, summary_payload)
+            if conversation_store is not None:
+                await asyncio.to_thread(
+                    _publish_elicitation_request_to_ancestors,
+                    conversation_store,
+                    session_id,
+                    summary_payload,
+                )
+
+        summary_task: asyncio.Task[None] | None = (
+            None if cached_summary else asyncio.create_task(_publish_approval_summary())
+        )
         disconnect_task = asyncio.create_task(
             _wait_for_last_waiter_disconnect(request, parked),
         )
@@ -747,6 +779,8 @@ async def _publish_and_wait_for_harness_elicitation(
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
+            if summary_task is not None and not summary_task.done():
+                summary_task.cancel()
             await _reap_race_tasks(race_tasks, elicitation_id)
         # Only an actual web verdict yields a result; a terminal-side
         # resolution, disconnect, or timeout returns None (fail-ask).
