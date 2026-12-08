@@ -24,9 +24,9 @@ import {
 import type { AnyBlock } from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { buildBubbles, type RenderItem } from "@/lib/renderItems";
-import { parseEventLines } from "@/lib/sse";
+import { parseEvent, parseEventLines } from "@/lib/sse";
 import { useChatStore } from "@/store/chatStore";
-import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
+import { ApprovalCard, ElicitationCard, isLongApprovalPayload } from "./ApprovalCard";
 
 // jsdom has no layout or media queries, so check the classes that set the button's
 // shape: one line with the prefix shrinking first, wrapping in the narrow layout.
@@ -2885,4 +2885,93 @@ describe("question custom selection and editing", () => {
       });
     },
   );
+});
+
+describe("ApprovalCard — plain-English summary and long-payload collapse", () => {
+  it("classifies short vs long approval payloads by line and character threshold", () => {
+    expect(isLongApprovalPayload("git status")).toBe(false);
+    expect(isLongApprovalPayload("line1\nline2\nline3\nline4")).toBe(false);
+    expect(isLongApprovalPayload("line1\nline2\nline3\nline4\nline5")).toBe(true);
+    expect(isLongApprovalPayload("x".repeat(201))).toBe(true);
+  });
+
+  it("renders plainSummary above a short Codex command kept expanded inline", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_short_cmd"
+        message="Codex wants to run a command"
+        phase="pre_tool_use"
+        policyName="codex_command"
+        contentPreview=""
+        plainSummary="Lists tracked repository status without modifying files."
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        codexCommand={{
+          command: "git status -sb",
+          cwd: "/workspace/app",
+          reason: null,
+          execPolicyAmendment: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-plain-summary")).toHaveTextContent(
+      "Lists tracked repository status without modifying files.",
+    );
+    expect(screen.queryByTestId("approval-payload-toggle")).toBeNull();
+    expect(screen.getByText("git status -sb")).toBeVisible();
+  });
+
+  it("collapses long multi-line commands by default and expands on click", () => {
+    const longCommand = [
+      "set -euo pipefail",
+      "cd /workspace/app",
+      "rm -rf dist/",
+      "pnpm build",
+      "pnpm test",
+    ].join("\n");
+
+    render(
+      <ApprovalCard
+        elicitationId="elic_long_cmd"
+        message="Codex wants to run a command"
+        phase="pre_tool_use"
+        policyName="codex_command"
+        contentPreview=""
+        plainSummary="Cleans dist/, builds the web bundle, and runs unit tests."
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        codexCommand={{
+          command: longCommand,
+          cwd: "/workspace/app",
+          reason: null,
+          execPolicyAmendment: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-plain-summary")).toHaveTextContent(
+      "Cleans dist/, builds the web bundle, and runs unit tests.",
+    );
+    const toggle = screen.getByTestId("approval-payload-toggle");
+    expect(toggle).toHaveTextContent("Show command (5 lines)");
+    expect(screen.queryByText(/set -euo pipefail/)).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(screen.getByText(/set -euo pipefail/)).toBeVisible();
+  });
+
+  it("parses response.elicitation_summary wire events", () => {
+    const evt = parseEvent("response.elicitation_summary", {
+      elicitation_id: "elic_sum_1",
+      summary: "Runs pytest on server routes.",
+    });
+    expect(evt).toEqual({
+      type: "elicitation_summary",
+      elicitationId: "elic_sum_1",
+      summary: "Runs pytest on server routes.",
+    });
+  });
 });

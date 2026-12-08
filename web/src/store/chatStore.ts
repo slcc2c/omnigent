@@ -10633,6 +10633,23 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         };
       });
       return;
+    case "elicitation_summary":
+      applyToConversation((s) => {
+        const matchIdx = s.blocks.findIndex(
+          (b) => b.type === "elicitation" && b.elicitationId === event.elicitationId,
+        );
+        if (matchIdx === -1) return {};
+        const target = s.blocks[matchIdx] as ElicitationBlock;
+        if (target.plainSummary === event.summary) return {};
+        const updated: ElicitationBlock = {
+          ...target,
+          plainSummary: event.summary,
+        };
+        return {
+          blocks: [...s.blocks.slice(0, matchIdx), updated, ...s.blocks.slice(matchIdx + 1)],
+        };
+      });
+      return;
   }
 }
 

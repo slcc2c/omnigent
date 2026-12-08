@@ -208,6 +208,8 @@ export interface ElicitationRequest {
   policyName: string;
   /** Producer-supplied extra (policy ASK only): truncated snapshot of the gated content. */
   contentPreview: string;
+  /** Optional plain-English summary of the gated command or tool payload. */
+  plainSummary?: string | null;
   /**
    * Producer-supplied extra (claude-native only): structured
    * AskUserQuestion payload — present when the gated tool is
@@ -323,6 +325,13 @@ export interface ElicitationResolved {
    * is gone rather than decided. Never present alongside `action`.
    */
   reason?: "unanswered";
+}
+
+/** Async plain-English summary for a pending approval prompt. */
+export interface ElicitationSummary {
+  type: "elicitation_summary";
+  elicitationId: string;
+  summary: string;
 }
 
 /** A provider-native tool output (web_search, mcp, etc.). */
@@ -1075,6 +1084,7 @@ export type StreamEvent =
   | ClientTaskCancel
   | ElicitationRequest
   | ElicitationResolved
+  | ElicitationSummary
   | PolicyDenied
   | SessionStatusEvent
   | SessionUsageEvent

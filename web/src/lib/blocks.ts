@@ -659,6 +659,8 @@ export interface ElicitationBlock {
   policyName: string;
   /** Truncated snapshot of the gated content. */
   contentPreview: string;
+  /** Optional plain-English summary of the gated command or tool payload. */
+  plainSummary?: string | null;
   /** A restricted-JSON-Schema form. `{}` for a binary accept/decline. */
   requestedSchema: Record<string, unknown>;
   /** Standalone approval page URL when ``mode === "url"``. */

@@ -4909,6 +4909,48 @@ def register_core_routes(
                 after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
             )
+            # Cascade archive and teardown to Workspace side-chats linked to this parent.
+            seen_side_chats: set[str] = {lifecycle_id}
+            side_chat_cursor: str | None = None
+            for _page in range(20):
+                side_chat_ids = await asyncio.to_thread(
+                    conversation_store.list_side_chat_ids,
+                    lifecycle_id,
+                    after=side_chat_cursor,
+                    limit=100,
+                )
+                if not side_chat_ids:
+                    break
+                for raw_child_id in side_chat_ids:
+                    child_id = normalize_uuid(raw_child_id) or raw_child_id
+                    if child_id in seen_side_chats:
+                        continue
+                    seen_side_chats.add(child_id)
+                    child_conv = await asyncio.to_thread(
+                        conversation_store.get_conversation, child_id
+                    )
+                    if child_conv is None or child_conv.archived:
+                        continue
+                    await asyncio.to_thread(
+                        conversation_store.update_conversation, child_id, archived=True
+                    )
+                    _prune_session_read_state(child_id)
+                    _spawn_archive_stop(
+                        child_id,
+                        conversation_store,
+                        runner_router,
+                        getattr(request.app.state, "host_registry", None),
+                        delete_worktree=False,
+                        host_store=getattr(request.app.state, "host_store", None),
+                        sandbox_config=getattr(request.app.state, "sandbox_config", None),
+                        host_session_recoverer=getattr(
+                            request.app.state, "host_session_recoverer", None
+                        ),
+                        after_turn=False,
+                    )
+                if len(side_chat_ids) < 100:
+                    break
+                side_chat_cursor = side_chat_ids[-1]
         elif body.archived is False:
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.

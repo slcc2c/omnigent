@@ -951,6 +951,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         phase: event.phase,
         policyName: event.policyName,
         contentPreview: event.contentPreview,
+        ...(event.plainSummary ? { plainSummary: event.plainSummary } : {}),
         requestedSchema: event.requestedSchema,
         url: event.url,
         status: "pending",

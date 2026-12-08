@@ -5549,6 +5549,7 @@ class ElicitationRequestParams(BaseModel):
     phase: str | None = None
     policy_name: str | None = None
     content_preview: str | None = None
+    plain_summary: str | None = None
     target_session_id: str | None = None
 
     # MCP's ElicitRequestParams uses ``extra="allow"``; mirror
@@ -5593,6 +5594,14 @@ class ElicitationRequestEvent(_SSEEventBase):
     # different method literal will fail validation loudly.
     method: Literal["elicitation/create"] = "elicitation/create"
     params: ElicitationRequestParams
+
+
+class ElicitationSummaryEvent(_SSEEventBase):
+    """Non-blocking plain-English summary attached to a pending approval card."""
+
+    type: Literal["response.elicitation_summary"]
+    elicitation_id: str
+    summary: str
 
 
 class UiOpenFileEvent(_SSEEventBase):

@@ -21,6 +21,7 @@ import type {
   CompactionInProgress,
   ElicitationRequest,
   ElicitationResolved,
+  ElicitationSummary,
   ErrorEvent,
   MessageDone,
   ReasoningDone,
@@ -1186,6 +1187,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       phase,
       policyName,
       contentPreview: String(p.content_preview ?? ""),
+      ...(typeof p.plain_summary === "string" && p.plain_summary.trim()
+        ? { plainSummary: p.plain_summary.trim() }
+        : {}),
       askUserQuestion:
         askUserQuestionRaw &&
         typeof askUserQuestionRaw === "object" &&
@@ -1240,6 +1244,18 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       // prompt expired, so the card can tell the user what to do next.
       ...(!hasVerdict && data.reason === "unanswered" ? { reason: data.reason } : {}),
     } satisfies ElicitationResolved;
+  }
+
+  if (eventType === "response.elicitation_summary") {
+    const elicitationId = data.elicitation_id;
+    const summary = data.summary;
+    if (typeof elicitationId !== "string" || !elicitationId) return null;
+    if (typeof summary !== "string" || !summary.trim()) return null;
+    return {
+      type: "elicitation_summary",
+      elicitationId,
+      summary: summary.trim(),
+    } satisfies ElicitationSummary;
   }
 
   // Policy denied a user input or LLM call.
