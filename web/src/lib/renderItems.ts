@@ -157,6 +157,7 @@ export type RenderItem =
       phase: string;
       policyName: string;
       contentPreview: string;
+      plainSummary?: string | null;
       requestedSchema: Record<string, unknown>;
       url?: string | null;
       status: "pending" | "responded";
@@ -1873,6 +1874,7 @@ function buildAssistantItems(
         phase: b.phase,
         policyName: b.policyName,
         contentPreview: b.contentPreview,
+        ...(b.plainSummary ? { plainSummary: b.plainSummary } : {}),
         requestedSchema: b.requestedSchema,
         url: b.url,
         status: b.status,

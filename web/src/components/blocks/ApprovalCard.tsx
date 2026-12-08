@@ -352,6 +352,55 @@ function ShellCommandView({
   );
 }
 
+/** Return true when an approval payload should start collapsed under its summary. */
+export function isLongApprovalPayload(text: string): boolean {
+  return text.split("\n").length > 4 || text.length > 200;
+}
+
+function ApprovalPayloadBlock({
+  payload,
+  plainSummary,
+  label,
+  preClassName,
+}: {
+  payload: string | null;
+  plainSummary?: string | null;
+  label: "command" | "details";
+  preClassName: string;
+}) {
+  const trimmedSummary = plainSummary?.trim() || null;
+  if (!trimmedSummary && !payload) return null;
+  const lineCount = payload ? payload.split("\n").length : 0;
+  // Collapse long payloads only when a plain-English summary is available above them.
+  const collapse = Boolean(trimmedSummary) && payload !== null && isLongApprovalPayload(payload);
+  return (
+    <div className="flex flex-col gap-1.5">
+      {trimmedSummary && (
+        <p className="text-sm font-medium text-foreground" data-testid="approval-plain-summary">
+          {trimmedSummary}
+        </p>
+      )}
+      {payload &&
+        (collapse ? (
+          <Collapsible defaultOpen={false} className="group text-sm">
+            <CollapsibleTrigger
+              className="flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground"
+              data-testid="approval-payload-toggle"
+            >
+              <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
+              {`Show ${label} (${lineCount} ${lineCount === 1 ? "line" : "lines"})`}
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-1.5">
+              <pre className={preClassName}>{payload}</pre>
+            </CollapsibleContent>
+          </Collapsible>
+        ) : (
+          <pre className={preClassName}>{payload}</pre>
+        ))}
+    </div>
+  );
+}
+
 /** A question and its options as plain text, for a viewer who can't answer it. */
 function ReadOnlyQuestions({
   questions,
@@ -386,7 +435,6 @@ function WorkingDirectory({ cwd }: { cwd: string }) {
     </span>
   );
 }
-
 interface ApprovalCardProps {
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
   inChat?: boolean;
@@ -400,6 +448,7 @@ interface ApprovalCardProps {
   phase: string;
   policyName: string;
   contentPreview: string;
+  plainSummary?: string | null;
   requestedSchema: Record<string, unknown>;
   /**
    * Standalone approval page URL when the elicitation uses URL mode.
@@ -504,6 +553,7 @@ export function ApprovalCard({
   phase,
   policyName,
   contentPreview,
+  plainSummary,
   requestedSchema,
   url,
   status,
@@ -1222,9 +1272,12 @@ export function ApprovalCard({
           <>
             <span>Codex wants to run this command.</span>
             {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
-            <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
-              {codexCommand.command}
-            </pre>
+            <ApprovalPayloadBlock
+              payload={codexCommand.command}
+              plainSummary={plainSummary}
+              label="command"
+              preClassName="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap"
+            />
             {codexCommand.cwd && (
               <span className="text-sm">
                 cwd:{" "}
@@ -1248,12 +1301,22 @@ export function ApprovalCard({
               </span>
             )}
             {shellCommand !== null ? (
-              <ShellCommandView subject={shellCommand} preview={formattedPreview} />
+              <>
+                {plainSummary?.trim() && (
+                  <p className="text-sm font-medium text-foreground" data-testid="approval-plain-summary">
+                    {plainSummary.trim()}
+                  </p>
+                )}
+                <ShellCommandView subject={shellCommand} preview={formattedPreview} />
+              </>
             ) : (
-              formattedPreview && (
-                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-                  {formattedPreview}
-                </pre>
+              (formattedPreview || plainSummary) && (
+                <ApprovalPayloadBlock
+                  payload={formattedPreview || null}
+                  plainSummary={plainSummary}
+                  label="details"
+                  preClassName="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words"
+                />
               )
             )}
             {cwd && <WorkingDirectory cwd={cwd} />}
@@ -1345,6 +1408,7 @@ export function ElicitationCard({
       phase={item.phase}
       policyName={item.policyName}
       contentPreview={item.contentPreview}
+      plainSummary={item.plainSummary}
       requestedSchema={item.requestedSchema}
       url={item.url}
       status={item.status}

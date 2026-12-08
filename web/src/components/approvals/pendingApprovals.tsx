@@ -275,6 +275,7 @@ export function PendingApprovalCard({
       phase={item.elicitation.phase}
       policyName={item.elicitation.policyName}
       contentPreview={item.elicitation.contentPreview}
+      plainSummary={item.elicitation.plainSummary}
       requestedSchema={item.elicitation.requestedSchema}
       url={item.elicitation.url}
       nativeDelivery={
