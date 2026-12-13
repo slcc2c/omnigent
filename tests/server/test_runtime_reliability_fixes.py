@@ -1,4 +1,4 @@
-"""Unit tests for loopback Databricks guard, runner token 400, WS close, smart routing, and Codex error logging."""
+"""Unit tests for loopback Databricks guard, runner token 400, WS close, and Codex logging."""
 
 from __future__ import annotations
 
