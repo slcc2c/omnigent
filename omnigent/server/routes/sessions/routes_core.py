@@ -4689,7 +4689,19 @@ def register_core_routes(
                 websocket.client_state != WebSocketState.DISCONNECTED
                 and websocket.application_state != WebSocketState.DISCONNECTED
             ):
-                with contextlib.suppress(RuntimeError, AttributeError):
+                close_errors: tuple[type[BaseException], ...] = (
+                    RuntimeError,
+                    AttributeError,
+                    WebSocketDisconnect,
+                    OSError,
+                )
+                try:
+                    from uvicorn.protocols.utils import ClientDisconnected
+
+                    close_errors = (*close_errors, ClientDisconnected)
+                except ImportError:
+                    pass
+                with contextlib.suppress(*close_errors):
                     await websocket.close()
 
     # ── Codex-native goal controls ───────────────────────────────
