@@ -735,6 +735,30 @@ class _InitialAuthTokenFactory:
             return True
 
 
+def _is_loopback_url(url: str | None) -> bool:
+    """Return True when *url* targets local loopback (127.0.0.1, localhost, or ::1)."""
+    if not url:
+        return False
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _should_probe_databricks_sdk(server_url: str | None) -> bool:
+    """Skip ambient ~/.databrickscfg probing on loopback servers without Databricks config."""
+    if not _is_loopback_url(server_url):
+        return True
+    if os.environ.get("DATABRICKS_HOST") or os.environ.get("DATABRICKS_CONFIG_PROFILE"):
+        return True
+    if server_url:
+        from omnigent.cli_auth import load_databricks_workspace_host
+
+        if load_databricks_workspace_host(server_url) is not None:
+            return True
+    return False
+
+
 def _make_auth_token_factory(
     server_url: str | None = None,
     *,
@@ -904,6 +928,8 @@ def _make_auth_token_factory(
             if still_valid:
                 return still_valid
         if sdk_token_source is None:
+            if not _should_probe_databricks_sdk(resolved_server_url):
+                return None
             # Optional SDK imports must not prevent delegated/OIDC recovery or
             # bypass the managed-mint fallback when the executor cannot load.
             from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource

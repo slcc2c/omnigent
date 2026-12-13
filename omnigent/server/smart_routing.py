@@ -2589,6 +2589,26 @@ async def route_session_harness(
             if models:
                 harness_models[h] = models
 
+    if not gateway_backed:
+        # Off Databricks AI Gateway, subscription harnesses cannot execute
+        # gateway-only system.ai.* or databricks-* model IDs.
+        _subscription_harnesses = frozenset(
+            {"claude-sdk", "claude-native", "codex", "codex-native"}
+        )
+        filtered_models: dict[str, list[str]] = {}
+        for h, models in harness_models.items():
+            if h in _subscription_harnesses:
+                kept = [
+                    m
+                    for m in models
+                    if not m.startswith(MODEL_ID_PREFIXES)
+                ]
+                if kept:
+                    filtered_models[h] = kept
+            else:
+                filtered_models[h] = models
+        harness_models = filtered_models
+
     if not harness_models:
         return None, None, None, "No routable harnesses are available on this runner."
 

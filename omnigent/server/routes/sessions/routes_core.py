@@ -4183,7 +4183,18 @@ def register_core_routes(
                 "session-updates stream disconnected",
                 extra=debug_event("session_updates", phase="disconnected"),
             )
-            with contextlib.suppress(RuntimeError):
+            close_errors: tuple[type[BaseException], ...] = (
+                RuntimeError,
+                WebSocketDisconnect,
+                OSError,
+            )
+            try:
+                from uvicorn.protocols.utils import ClientDisconnected
+
+                close_errors = (*close_errors, ClientDisconnected)
+            except ImportError:
+                pass
+            with contextlib.suppress(*close_errors):
                 await websocket.close()
 
     # ── Codex-native goal controls ───────────────────────────────

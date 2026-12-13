@@ -424,6 +424,11 @@ class AuthProvider(ABC):
         """Return the authenticated user ID, or ``None``."""
         ...
 
+    @property
+    def can_mint_runner_tokens(self) -> bool:
+        """Whether this provider can mint short-lived owner JWTs for delegated runners."""
+        return False
+
     def mint_runner_token(self, user_id: str, ttl_seconds: int) -> str | None:  # noqa: ARG002
         """
         Mint a short-lived bearer a managed-sandbox runner presents as *user_id*.
@@ -622,6 +627,14 @@ class UnifiedAuthProvider(AuthProvider):
         if self._source in ("oidc", "accounts"):
             return self._check_cookie(request)
         return self._check_header(request)
+
+    @property
+    def can_mint_runner_tokens(self) -> bool:
+        """Return True only when accounts/OIDC mode has a cookie secret for signing JWTs."""
+        if self._source not in ("oidc", "accounts"):
+            return False
+        cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
+        return cookie_config is not None
 
     def mint_runner_token(self, user_id: str, ttl_seconds: int) -> str | None:
         """

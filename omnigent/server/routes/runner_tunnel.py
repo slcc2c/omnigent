@@ -399,6 +399,15 @@ def create_runner_tunnel_router(
                 "runner token minting requires an auth provider",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if mint_managed_runner_token is None and not getattr(
+            auth_provider, "can_mint_runner_tokens", True
+        ):
+            # Single-user / header/proxy modes cannot mint runner JWTs; return
+            # 400 before owner resolution so local host runners decline cleanly.
+            raise OmnigentError(
+                "runner token minting is unsupported in this auth mode",
+                code=ErrorCode.INVALID_INPUT,
+            )
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         if not token or token_bound_runner_id(token) != runner_id:
             raise OmnigentError("unauthenticated", code=ErrorCode.UNAUTHORIZED)
