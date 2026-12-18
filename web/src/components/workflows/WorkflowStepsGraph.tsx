@@ -114,7 +114,19 @@ function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
           >
             <StepGlyph state={data.state ?? "waiting"} number={data.number} />
             <div className="min-w-0 flex-1 wrap-anywhere">
-              <p className="line-clamp-2 text-sm font-medium leading-[18px]">{data.name}</p>
+              <div className="flex items-center gap-1.5">
+                <p className="line-clamp-2 min-w-0 flex-1 text-sm font-medium leading-[18px]">
+                  {data.name}
+                </p>
+                {data.kind && (
+                  <span
+                    className="shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground"
+                    data-testid="workflow-step-kind"
+                  >
+                    {data.kind}
+                  </span>
+                )}
+              </div>
               {/* A step that can't start says why in place of its goal, which its card shows. */}
               {data.failedNames ? (
                 <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-muted-foreground">

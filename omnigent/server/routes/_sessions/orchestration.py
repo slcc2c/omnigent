@@ -3052,6 +3052,17 @@ async def _resolve_elicitation(
         session_id, elicitation_id, data, conversation_store
     ):
         return
+    if isinstance(elicitation_id, str):
+        from omnigent.server.workflow_runner import resolve_active_workflow_gate
+
+        if resolve_active_workflow_gate(
+            session_id,
+            elicitation_id,
+            action=str(data.get("action") or "accept"),
+            content=content if isinstance(content, dict) else None,
+        ):
+            _publish_elicitation_resolved(session_id, elicitation_id)
+            return
     harness_future = _harness_elicitation_registry.get(elicitation_id)
     if harness_future is not None and not harness_future.done():
         # Only the session that owns this elicitation
@@ -14952,6 +14963,18 @@ async def _create_session_from_existing_agent(
                 await await_joined(
                     initialize_workflow_plan(conversation_store, conv, workflow, user_id=user_id)
                 )
+                from omnigent.server.workflow_runner import is_deterministic_workflow
+
+                wf_runner = getattr(request.app.state, "workflow_runner", None)
+                if wf_runner is not None and is_deterministic_workflow(workflow):
+                    wf_runner.start_run(
+                        session_id=conv.id,
+                        workflow_id=workflow.id,
+                        host_id=body.host_id,
+                        workspace=body.workspace or ".",
+                        user_id=user_id,
+                        trigger_source="session",
+                    )
             if body.sibling_source_id is not None:
                 from omnigent.server.session_families import complete_sibling_creation
 

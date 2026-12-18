@@ -3,6 +3,13 @@ import type { Edge, MarkerType, Node } from "@xyflow/react";
 
 import type { StepState } from "@/lib/sessionJournal";
 
+export type WorkflowStepKind = "agent" | "check" | "gate" | "subworkflow";
+
+export interface WorkflowOnFail {
+  goto: string;
+  max_attempts?: number;
+}
+
 /** One step of a saved workflow, as `GET /v1/workflows/{id}` returns it. */
 export interface WorkflowStep {
   /** Short and stable, e.g. `"explore"`. */
@@ -13,6 +20,10 @@ export interface WorkflowStep {
   goal: string | null;
   /** The IDs of the steps it waits for. */
   depends_on: string[];
+  /** Execution kind: `"agent"` (default), `"check"`, `"gate"`, or `"subworkflow"`. */
+  kind?: WorkflowStepKind;
+  /** Bounded repair loop back to a transitive ancestor step. */
+  on_fail?: WorkflowOnFail | null;
 }
 
 /** What a step's node shows. */
@@ -21,6 +32,8 @@ export interface StepNodeData extends Record<string, unknown> {
   goal: string | null;
   /** The step's place in the workflow, from 1. */
   number: number;
+  /** Execution kind badge when non-default or explicitly set. */
+  kind?: WorkflowStepKind;
   /** Where the step stands in a run; absent for the workflow itself. */
   state?: StepState;
   /** In a run, the failed steps it waits on, by name, when that's why it can't start. */
@@ -116,6 +129,7 @@ export function layoutWorkflowSteps(
           name: step.name,
           goal: step.goal,
           number: numbers.get(step.id) ?? 0,
+          ...(step.kind && step.kind !== "agent" ? { kind: step.kind } : {}),
           ...(states?.has(step.id) ? { state: states.get(step.id) } : {}),
           ...(failedNames?.has(step.id) ? { failedNames: failedNames.get(step.id) } : {}),
         },
@@ -157,5 +171,23 @@ export function layoutWorkflowSteps(
           : undefined,
     })),
   );
+  for (const step of steps) {
+    if (step.on_fail?.goto && known.has(step.on_fail.goto)) {
+      const maxAttempts = step.on_fail.max_attempts ?? 2;
+      edges.push({
+        id: `${step.id}-retry->${step.on_fail.goto}`,
+        source: step.id,
+        target: step.on_fail.goto,
+        label: `retry ≤ ${maxAttempts}`,
+        style: {
+          stroke: "var(--destructive)",
+          strokeWidth: 1.25,
+          strokeDasharray: "4 3",
+          opacity: 0.65,
+        },
+        markerEnd: { type: "arrowclosed" as MarkerType, color: "var(--destructive)" },
+      });
+    }
+  }
   return { nodes, edges, height: Math.max(0, nextTop - ROW_GAP) };
 }

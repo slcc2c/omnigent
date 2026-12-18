@@ -272,12 +272,12 @@ def test_invalid_or_oversized_workflows_are_refused(store: WorkflowStore) -> Non
         store.create(user_id=ALICE, name="x", description="d" * 2001, steps=STEPS)
     with pytest.raises(InvalidWorkflowError, match="description must be valid Unicode text"):
         store.create(user_id=ALICE, name="x", description="\ud800", steps=STEPS)
-    with pytest.raises(InvalidWorkflowError, match="unknown fields: agent"):
+    with pytest.raises(InvalidWorkflowError, match="unknown fields: bogus"):
         store.create(
             user_id=ALICE,
             name="x",
             description="d",
-            steps=[{"id": "a", "name": "A", "agent": "x"}],
+            steps=[{"id": "a", "name": "A", "bogus": "x"}],
         )
     # Random text barely compresses: within the raw plan limit, but not the stored one.
     noise = random.Random(7)

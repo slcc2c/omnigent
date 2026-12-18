@@ -2958,6 +2958,9 @@ def create_app(
             )
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
+            wf_runner = getattr(app.state, "workflow_runner", None)
+            if wf_runner is not None:
+                await wf_runner.shutdown()
             if factory_inputs is not None and factory_inputs is not startup_inputs:
                 await factory_inputs.shutdown()
             if host_session_recoverer is not None:
@@ -5237,6 +5240,26 @@ def create_app(
         prefix="/v1",
         tags=["workflows"],
     )
+    _journal_store = session_journal.open_store(conversation_store)
+    if _journal_store is not None:
+        from omnigent.server.workflow_runner import WorkflowRunner, build_server_agent_step_fn
+
+        app.state.workflow_runner = WorkflowRunner(
+            conversation_store=conversation_store,
+            journal_store=_journal_store,
+            host_registry=host_registry,
+            agent_step_fn=build_server_agent_step_fn(
+                app_state=app.state,
+                conversation_store=conversation_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                permission_store=permission_store,
+                host_registry=host_registry,
+                runner_router=runner_router,
+                file_store=file_store,
+                artifact_store=artifact_store,
+            ),
+        )
     if inbox_item_store is not None:
         app.include_router(
             create_inbox_items_router(

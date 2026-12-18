@@ -1374,6 +1374,19 @@ async def _start_workflow_run(
             "could not start the run of the saved workflow",
             error_code="workflow_plan_failed",
         ) from exc
+    from omnigent.server.workflow_runner import is_deterministic_workflow
+
+    wf_runner = getattr(deps.app_state, "workflow_runner", None)
+    if wf_runner is not None and is_deterministic_workflow(workflow):
+        wf_runner.start_run(
+            session_id=conv.id,
+            workflow_id=workflow.id,
+            host_id=task.host_id,
+            workspace=task.workspace or ".",
+            user_id=task.user_id,
+            trigger_source="automation",
+            scheduled_task_run_id=conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY),
+        )
 
 
 async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:

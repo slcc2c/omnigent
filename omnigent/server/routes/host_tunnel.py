@@ -53,6 +53,8 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsResultFrame,
     HostDiskStatusFrame,
+    HostDisplayWakeFrame,
+    HostExecCommandResultFrame,
     HostFsResultFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginCompletedFrame,
@@ -1116,6 +1118,28 @@ async def _receive_loop(
                         "error": frame.error,
                     }
                 )
+            continue
+
+        if isinstance(frame, HostExecCommandResultFrame):
+            exec_future = conn.pending_exec_commands.pop(frame.request_id, None)
+            if exec_future is not None and not exec_future.done():
+                exec_future.set_result(
+                    {
+                        "status": frame.status,
+                        "exit_code": frame.exit_code,
+                        "stdout": frame.stdout,
+                        "stderr": frame.stderr,
+                        "duration_ms": frame.duration_ms,
+                        "display_state": frame.display_state,
+                        "error": frame.error,
+                    }
+                )
+            continue
+
+        if isinstance(frame, HostDisplayWakeFrame):
+            notify_wake = getattr(registry, "notify_display_wake", None)
+            if callable(notify_wake):
+                await notify_wake(conn.host_id, frame.display_state)
             continue
 
         if isinstance(frame, HostRemoveWorktreeResultFrame):

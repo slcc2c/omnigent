@@ -100,6 +100,10 @@ from omnigent.host.frames import (
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
     HostDiskStatusFrame,
+    HostDisplayWakeFrame,
+    HostExecCancelFrame,
+    HostExecCommandFrame,
+    HostExecCommandResultFrame,
     HostFrame,
     HostFsRequestFrame,
     HostFsResultFrame,
@@ -5156,6 +5160,53 @@ class HostProcess:
             )
         raise ValueError(f"unknown fs write op: {op!r}")
 
+    async def _handle_exec_command(
+        self,
+        ws: Any,
+        frame: HostExecCommandFrame,
+    ) -> None:
+        """Run a deterministic ``host.exec_command`` request off the receive loop."""
+        from omnigent.host.exec_command import HostCommandExecutor
+
+        executor = getattr(self, "_command_executor", None)
+        if executor is None:
+            executor = HostCommandExecutor()
+            self._command_executor = executor
+
+        async def _on_wake() -> None:
+            with contextlib.suppress(Exception):
+                await self._send_text(ws, self._encode_frame(HostDisplayWakeFrame()))
+
+        async def _run() -> None:
+            with self._host_subprocess_op():
+                result = await executor.execute(
+                    request_id=frame.request_id,
+                    cwd=frame.cwd,
+                    commands=frame.commands,
+                    env=frame.env,
+                    timeout_s=frame.timeout_s,
+                    display_policy=frame.display_policy,
+                    on_wake=_on_wake,
+                )
+            with contextlib.suppress(Exception):
+                await self._send_text(
+                    ws,
+                    self._encode_frame(
+                        HostExecCommandResultFrame(
+                            request_id=frame.request_id,
+                            status=result.status,
+                            exit_code=result.exit_code,
+                            stdout=result.stdout,
+                            stderr=result.stderr,
+                            duration_ms=result.duration_ms,
+                            display_state=result.display_state,
+                            error=result.error,
+                        )
+                    ),
+                )
+
+        asyncio.create_task(_run())
+
     async def _handle_create_worktree(
         self,
         frame: HostCreateWorktreeFrame,
@@ -6847,6 +6898,12 @@ class HostProcess:
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))
             )
+        elif isinstance(frame, HostExecCommandFrame):
+            await self._handle_exec_command(ws, frame)
+        elif isinstance(frame, HostExecCancelFrame):
+            executor = getattr(self, "_command_executor", None)
+            if executor is not None:
+                executor.cancel(frame.request_id)
         elif isinstance(frame, HostRemoveWorktreeFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_remove_worktree(frame))

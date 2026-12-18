@@ -1152,3 +1152,102 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     )
     assert next_run.entry.position == 5
     assert retry.entry == next_run.entry and not retry.created
+
+
+def test_rewind_subgraph_for_retry_invalidates_intermediate_done_statuses(
+    journal: SessionJournalStore,
+) -> None:
+    plan_entry = journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Converge",
+            "steps": [
+                {"id": "preflight", "name": "Preflight", "kind": "check", "check": {"commands": ["true"]}},
+                {"id": "implement", "name": "Implement", "depends_on": ["preflight"]},
+                {
+                    "id": "verify",
+                    "name": "Verify",
+                    "depends_on": ["implement"],
+                    "kind": "check",
+                    "check": {"commands": ["pytest"]},
+                },
+                {
+                    "id": "review",
+                    "name": "Review",
+                    "depends_on": ["verify"],
+                    "on_fail": {"goto": "implement", "max_attempts": 3},
+                },
+            ],
+        },
+        idempotency_key="p1",
+    ).entry
+    for step_id in ("preflight", "implement", "verify"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "done", "text": "ok"},
+            step=step_id,
+            idempotency_key=f"a1:{step_id}:done",
+        )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "failed", "text": "P1 defect"},
+        step="review",
+        idempotency_key="a1:review:failed",
+    )
+
+    reset = journal.rewind_subgraph_for_retry(
+        SESSION,
+        failed_step="review",
+        goto_step="implement",
+        attempt=2,
+        idempotency_key="rewind:a2",
+    )
+    assert reset == ["implement", "review", "verify"]
+
+    # preflight remains done; implement, verify, and review are invalidated until rewritten.
+    [statuses] = journal.plan_step_statuses([plan_entry])
+    assert set(statuses) == {"preflight"}
+
+    # review cannot start until verify re-completes after the rewind.
+    with pytest.raises(StepNotReadyError) as exc_info:
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "started"},
+            step="review",
+            idempotency_key="a2:review:premature",
+        )
+    assert exc_info.value.waiting == ["verify"]
+
+    # Completing implement -> verify unblocks review on attempt 2.
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "fixed"},
+        step="implement",
+        idempotency_key="a2:implement:done",
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "tests green"},
+        step="verify",
+        idempotency_key="a2:verify:done",
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "approved"},
+        step="review",
+        idempotency_key="a2:review:done",
+    )
+    [final_statuses] = journal.plan_step_statuses([plan_entry])
+    assert {k: v.content["status"] for k, v in final_statuses.items()} == {
+        "preflight": "done",
+        "implement": "done",
+        "verify": "done",
+        "review": "done",
+    }

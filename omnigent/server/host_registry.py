@@ -218,11 +218,12 @@ def _fail_pending_mcp_servers(conn: HostConnection) -> None:
 
 
 def _fail_pending_worktrees(conn: HostConnection) -> None:
-    """Fail worktree requests as soon as their host disappears."""
+    """Fail worktree and exec requests as soon as their host disappears."""
     for pending in (
         conn.pending_create_worktrees,
         conn.pending_remove_worktrees,
         conn.pending_list_worktrees,
+        conn.pending_exec_commands,
     ):
         _fail_pending_inventory(pending, conn.host_id)
 
@@ -578,6 +579,9 @@ class HostConnection:
     pending_list_worktrees: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
+    pending_exec_commands: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     pending_create_dirs: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
@@ -761,6 +765,22 @@ class HostRegistry:
             except InvalidVersion:
                 return None
             return current if is_newer else None
+
+    def add_display_wake_listener(self, listener: Callable[[str, str], Any]) -> None:
+        """Register an async callback invoked when a host emits ``host.display_wake``."""
+        listeners = getattr(self, "_display_wake_listeners", None)
+        if listeners is None:
+            listeners = []
+            self._display_wake_listeners = listeners
+        if listener not in listeners:
+            listeners.append(listener)
+
+    async def notify_display_wake(self, host_id: str, display_state: str = "awake") -> None:
+        """Notify registered listeners that *host_id*'s display woke and unlocked."""
+        for listener in list(getattr(self, "_display_wake_listeners", ())):
+            result = listener(host_id, display_state)
+            if asyncio.iscoroutine(result):
+                await result
 
     def register(
         self,

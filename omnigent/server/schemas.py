@@ -3581,6 +3581,68 @@ class SessionJournalPage(BaseModel):
     has_more: bool = False
 
 
+class WorkflowCheckSpec(BaseModel):
+    """Deterministic host command step configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    commands: list[str]
+    host: str | None = None
+    cwd: str | None = None
+    timeout_s: int | None = None
+    env: dict[str, str] | None = None
+    protected_paths: list[str] | None = None
+    artifacts: list[str] | None = None
+    display_policy: Literal["none", "daytime_wake", "defer_if_asleep"] | None = None
+
+
+class WorkflowAgentSpec(BaseModel):
+    """Bounded agent step configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role_profile: str | None = None
+    harness: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    read_only: bool | None = None
+    max_cost_usd: float | None = None
+    worktree: Literal["none", "create", "reuse"] | None = None
+    only_on_retry: bool | None = None
+    protected_paths: list[str] | None = None
+    timeout_s: int | None = None
+    host: str | None = None
+    cwd: str | None = None
+
+
+class WorkflowGateSpec(BaseModel):
+    """Human approval or choice gate configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    questions: list[dict[str, Any]]
+    timeout_s: int | None = None
+    auto_pass_when: str | None = None
+
+
+class WorkflowSubworkflowSpec(BaseModel):
+    """Nested saved workflow invocation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workflow_id: str
+    details: str | None = None
+
+
+class WorkflowOnFailSpec(BaseModel):
+    """Bounded repair loop back to a transitive ancestor step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    goto: str
+    max_attempts: int = 2
+
+
 class WorkflowStep(BaseModel):
     """
     One step of a saved workflow, in the journal plan's step format.
@@ -3591,6 +3653,13 @@ class WorkflowStep(BaseModel):
     :param goal: The step's description in Markdown, e.g. what it reads, does and
         produces, or ``None``.
     :param depends_on: IDs of the steps that must be done before it.
+    :param kind: Execution kind: ``"agent"`` (default), ``"check"``, ``"gate"``,
+        or ``"subworkflow"``.
+    :param check: Command config when ``kind == "check"``.
+    :param agent: Role/model/worktree config when ``kind == "agent"``.
+    :param gate: Human gate config when ``kind == "gate"``.
+    :param subworkflow: Nested workflow config when ``kind == "subworkflow"``.
+    :param on_fail: Bounded repair loop edge to an ancestor step.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3599,6 +3668,46 @@ class WorkflowStep(BaseModel):
     name: str
     goal: str | None = None
     depends_on: list[str] = Field(default_factory=list)
+    kind: Literal["agent", "check", "gate", "subworkflow"] = "agent"
+    check: WorkflowCheckSpec | None = None
+    agent: WorkflowAgentSpec | None = None
+    gate: WorkflowGateSpec | None = None
+    subworkflow: WorkflowSubworkflowSpec | None = None
+    on_fail: WorkflowOnFailSpec | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_step(self, handler: Any) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("kind") == "agent":
+            data.pop("kind", None)
+        for opt_key in ("check", "agent", "gate", "subworkflow", "on_fail"):
+            if data.get(opt_key) is None:
+                data.pop(opt_key, None)
+        return data
+
+
+class StartWorkflowRunRequest(BaseModel):
+    """Request body for ``POST /v1/workflows/{workflow_id}/runs``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str | None = None
+    workspace: str | None = None
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    trigger_source: str = "api"
+    project_id: str | None = None
+    title: str | None = None
+    details: str | None = None
+    agent_id: str | None = None
+
+
+class WorkflowRunStarted(BaseModel):
+    """Response body for ``POST /v1/workflows/{workflow_id}/runs``."""
+
+    session_id: str
+    workflow_id: str
+    run_id: str
+    deterministic: bool = True
 
 
 class WorkflowSummary(BaseModel):

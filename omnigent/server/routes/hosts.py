@@ -46,6 +46,7 @@ from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_HOST_EXEC_COMMAND,
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -1097,6 +1098,9 @@ def create_hosts_router(
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
+                ),
+                "exec_command_supported": bool(
+                    conn is not None and CAP_HOST_EXEC_COMMAND in conn.hello.capabilities
                 ),
             }
             if (

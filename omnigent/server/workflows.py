@@ -59,6 +59,7 @@ from omnigent.server.routes.workflow_permissions import (
 from omnigent.server.schemas import (
     CreateWorkflowRequest,
     SharedWorkflowList,
+    StartWorkflowRunRequest,
     UpdateWorkflowRequest,
     WorkflowDeleted,
     WorkflowList,
@@ -67,6 +68,7 @@ from omnigent.server.schemas import (
     WorkflowRunAutomation,
     WorkflowRunList,
     WorkflowRunProgress,
+    WorkflowRunStarted,
     WorkflowRunStarter,
     WorkflowStep,
     WorkflowSummary,
@@ -195,7 +197,15 @@ def _object(
 
 
 def _steps(steps: list[WorkflowStep] | None) -> list[dict[str, Any]] | None:
-    return None if steps is None else [step.model_dump() for step in steps]
+    if steps is None:
+        return None
+    dumped: list[dict[str, Any]] = []
+    for step in steps:
+        raw = step.model_dump(exclude_none=True)
+        if raw.get("kind") == "agent":
+            raw.pop("kind", None)
+        dumped.append(raw)
+    return dumped
 
 
 def _not_found() -> OmnigentError:
@@ -978,6 +988,85 @@ def create_workflows_router(
 
         data = await asyncio.to_thread(runs, journal)
         return WorkflowRunList(data=data, next_cursor=next_cursor)
+
+    @router.post("/workflows/{workflow_id}/runs", response_model=WorkflowRunStarted)
+    async def start_workflow_run(
+        request: Request,
+        workflow_id: str,
+        body: StartWorkflowRunRequest,
+    ) -> WorkflowRunStarted:
+        """Start a deterministic workflow run backed by the server's ``WorkflowRunner``."""
+        import uuid
+
+        from omnigent.server.session_journal import open_store as open_journal_store
+        from omnigent.server.workflow_runner import WorkflowRunner, is_deterministic_workflow
+
+        user_id = require_user(request, auth_provider)
+        workflow, _role = await _readable_workflow(request, workflow_id)
+        if not workflow.steps:
+            raise OmnigentError(
+                "Cannot run a draft workflow with no steps", code=ErrorCode.INVALID_INPUT
+            )
+        journal = open_journal_store(conversation_store)
+        if journal is None:
+            raise OmnigentError(
+                "Session journals are not available on this server", code=ErrorCode.NOT_FOUND
+            )
+        session_id = uuid.uuid4().hex
+        labels: dict[str, str] = {
+            "omnigent.workflow_id": workflow.id,
+            "omnigent.trigger_source": body.trigger_source,
+        }
+        if body.host_id:
+            labels["omnigent.host_id"] = body.host_id
+        if body.workspace:
+            labels["omnigent.workspace"] = body.workspace
+        await asyncio.to_thread(
+            conversation_store.create_conversation,
+            conversation_id=session_id,
+            title=body.title or workflow.name,
+            host_id=body.host_id,
+            workspace=body.workspace,
+            project_id=body.project_id,
+            labels=labels,
+        )
+        plan_entry = await asyncio.to_thread(
+            journal.append,
+            session_id,
+            "plan",
+            {"name": workflow.name, "source": "workflow", "steps": workflow.steps},
+            workflow_id=workflow.id,
+            idempotency_key=f"wf:{session_id}:init:plan",
+        )
+        deterministic = is_deterministic_workflow(workflow)
+        runner: WorkflowRunner | None = getattr(request.app.state, "workflow_runner", None)
+        if runner is None:
+            host_registry = getattr(request.app.state, "host_registry", None)
+            runner = WorkflowRunner(
+                conversation_store=conversation_store,
+                journal_store=journal,
+                host_registry=host_registry,
+            )
+            request.app.state.workflow_runner = runner
+        if deterministic:
+            runner.start_run(
+                session_id=session_id,
+                workflow_id=workflow.id,
+                host_id=body.host_id,
+                workspace=body.workspace or ".",
+                user_id=user_id,
+                inputs={
+                    **body.inputs,
+                    **({"details": body.details} if body.details else {}),
+                },
+                trigger_source=body.trigger_source,
+            )
+        return WorkflowRunStarted(
+            session_id=session_id,
+            workflow_id=workflow.id,
+            run_id=plan_entry.entry.id,
+            deterministic=deterministic,
+        )
 
     @router.get(
         "/workflows/{workflow_id}/runs/{run_id}/descendant_runs", response_model=WorkflowRunList

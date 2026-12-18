@@ -61,12 +61,14 @@ from omnigent.entities.session_journal import (
     WorkflowRunPage,
     normalize_content,
     normalize_step_id,
+    rewind_subgraph_steps,
 )
 from omnigent.errors import StaleCursorError
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _PLAN_KIND = encode_journal_entry_kind("plan")
 _STATUS_KIND = encode_journal_entry_kind("status")
+_DISPATCH_KIND = encode_journal_entry_kind("dispatch")
 _PLAN_STATUS_KIND = encode_journal_entry_kind("plan_status")
 # A fork doesn't own the parent's workers, so their dispatches stay behind.
 _KINDS_A_FORK_LEAVES = frozenset(
@@ -336,6 +338,39 @@ class SessionJournalStore:
             )
         return steps[0]["id"]
 
+    def _reset_cutoffs(
+        self,
+        session: Session,
+        conversation_id: str,
+        *,
+        start_position: int | None = None,
+        end_position: int | None = None,
+    ) -> dict[str, int]:
+        """Latest dispatch position that invalidated each step in ``[start_position, end_position)``."""
+        entries = SqlSessionJournalEntry
+        stmt = select(entries).where(
+            entries.workspace_id == current_workspace_id(),
+            entries.conversation_id == conversation_id,
+            entries.kind == _DISPATCH_KIND,
+        )
+        if start_position is not None:
+            stmt = stmt.where(entries.position >= start_position)
+        if end_position is not None:
+            stmt = stmt.where(entries.position < end_position)
+        rows = list(
+            session.execute(
+                _using(stmt.order_by(entries.position.asc()), "ix_session_journal_entries_kind")
+            ).scalars()
+        )
+        if not rows:
+            return {}
+        cutoffs: dict[str, int] = {}
+        for entry in self._entries(rows):
+            for reset_step in entry.content.get("reset_steps") or ():
+                if isinstance(reset_step, str):
+                    cutoffs[reset_step] = entry.position
+        return cutoffs
+
     def _unfinished_dependencies(
         self,
         session: Session,
@@ -357,12 +392,18 @@ class SessionJournalStore:
         if start_position is None:
             run = self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
             start_position = run.position if run is not None else None
+        cutoffs = self._reset_cutoffs(session, conversation_id, start_position=start_position)
         newest = [
             self._newest_status_row(
                 session,
                 conversation_id,
                 dependency,
-                start_position=start_position,
+                start_position=max(
+                    start_position or 0,
+                    (cutoffs[dependency] + 1) if dependency in cutoffs else 0,
+                )
+                if (start_position is not None or dependency in cutoffs)
+                else None,
             )
             for dependency in current["depends_on"]
         ]
@@ -625,6 +666,45 @@ class SessionJournalStore:
             workflow_id=row.workflow_id,
         )
         return JournalAppend(entry=entry, created=created)
+
+    def rewind_subgraph_for_retry(
+        self,
+        conversation_id: str,
+        *,
+        failed_step: str,
+        goto_step: str,
+        attempt: int,
+        idempotency_key: str,
+        scheduled_task_run_id: str | None = None,
+    ) -> list[str]:
+        """Invalidate statuses on the forward subgraph ``goto_step .. failed_step`` for a retry."""
+        plan = self.current_plan(conversation_id)
+        if plan is None:
+            raise InvalidJournalEntryError("cannot rewind retry: session has no plan")
+        steps = plan.content.get("steps") or []
+        reset_steps = rewind_subgraph_steps(
+            steps, failed_step=failed_step, goto_step=goto_step
+        )
+        if not reset_steps:
+            raise InvalidJournalEntryError(
+                f"no forward path from {goto_step!r} to {failed_step!r}"
+            )
+        goto_spec = next((s for s in steps if s.get("id") == goto_step), None)
+        step_kind = (goto_spec or {}).get("kind", "agent")
+        self.append(
+            conversation_id,
+            "dispatch",
+            {
+                "step": goto_step,
+                "attempt": attempt,
+                "step_kind": step_kind,
+                "reset_steps": reset_steps,
+            },
+            step=goto_step,
+            idempotency_key=idempotency_key,
+            scheduled_task_run_id=scheduled_task_run_id,
+        )
+        return reset_steps
 
     # ── Reads ─────────────────────────────────────────
 
@@ -1056,16 +1136,29 @@ class SessionJournalStore:
                         "ix_session_journal_entries_kind",
                     )
                 ).scalar_one_or_none()
+                start_pos = boundary.position if boundary is not None else None
+                cutoffs = self._reset_cutoffs(
+                    session,
+                    plan.conversation_id,
+                    start_position=start_pos,
+                    end_position=next_position,
+                )
                 for step in plan.content.get("steps", []):
+                    step_id = step["id"]
+                    eff_start = (
+                        max(start_pos or 0, (cutoffs[step_id] + 1) if step_id in cutoffs else 0)
+                        if (start_pos is not None or step_id in cutoffs)
+                        else None
+                    )
                     row = self._newest_status_row(
                         session,
                         plan.conversation_id,
-                        step["id"],
-                        start_position=boundary.position if boundary is not None else None,
+                        step_id,
+                        start_position=eff_start,
                         end_position=next_position,
                     )
                     if row is not None:
-                        found.append((index, step["id"], row))
+                        found.append((index, step_id, row))
             decoded = self._entries([row for _, _, row in found])
         statuses: list[dict[str, JournalEntry]] = [{} for _ in plans]
         for (index, step_id, _), entry in zip(found, decoded, strict=True):

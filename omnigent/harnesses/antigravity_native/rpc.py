@@ -1457,6 +1457,28 @@ def discover_language_server_port(pid: int) -> int | None:
         if _heartbeat_ok(port):
             _logger.debug("agy connect-RPC port resolved: pid=%s port=%s", pid, port)
             return port
+    # Embedded --no-server language servers can listen from a child process of agy;
+    # walk bounded descendants of this pane's agy pid before giving up.
+    seen: set[int] = {pid}
+    frontier: list[tuple[int, int]] = [(pid, 0)]
+    while frontier:
+        current, depth = frontier.pop(0)
+        if depth >= _MAX_PANE_SUBTREE_DEPTH:
+            continue
+        for child in _child_pids(current):
+            if child in seen:
+                continue
+            seen.add(child)
+            for port in _pid_rpc_ports(child):
+                if _heartbeat_ok(port):
+                    _logger.debug(
+                        "agy connect-RPC port via child: agy_pid=%s child_pid=%s port=%s",
+                        pid,
+                        child,
+                        port,
+                    )
+                    return port
+            frontier.append((child, depth + 1))
     return None
 
 
