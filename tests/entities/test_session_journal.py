@@ -182,7 +182,92 @@ def test_plan_raw_size_is_capped() -> None:
 def test_contents_only_for_kinds_with_a_writer() -> None:
     with pytest.raises(InvalidJournalEntryError, match="unknown plan fields: version"):
         normalize_content("plan", {"name": "A", "steps": [_step("a")], "version": 7})
-    with pytest.raises(InvalidJournalEntryError, match="dispatch entries can't be written yet"):
-        normalize_content("dispatch", {})
+    with pytest.raises(InvalidJournalEntryError, match="plan_status entries can't be written yet"):
+        normalize_content("plan_status", {})
     with pytest.raises(InvalidJournalEntryError, match="kind must be one of"):
         normalize_content("objective", {})
+
+
+def test_deterministic_step_kinds_and_on_fail_validation() -> None:
+    plan = normalize_plan(
+        [
+            {
+                "id": "preflight",
+                "name": "Preflight",
+                "kind": "check",
+                "check": {
+                    "host": "worker-a",
+                    "commands": ["pytest -q"],
+                    "timeout_s": 120,
+                    "display_policy": "daytime_wake",
+                },
+            },
+            {
+                "id": "implement",
+                "name": "Implement",
+                "depends_on": ["preflight"],
+                "agent": {"role_profile": "implement_deep", "worktree": "create"},
+            },
+            {
+                "id": "verify",
+                "name": "Verify",
+                "depends_on": ["implement"],
+                "kind": "check",
+                "check": {"commands": ["pytest -q"]},
+                "on_fail": {"goto": "implement", "max_attempts": 3},
+            },
+            {
+                "id": "approve",
+                "name": "Approve",
+                "depends_on": ["verify"],
+                "kind": "gate",
+                "gate": {
+                    "questions": [
+                        {
+                            "header": "Ship",
+                            "question": "Ship release?",
+                            "options": [{"label": "Approve"}, {"label": "Reject"}],
+                            "recommended": "Approve",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "deploy",
+                "name": "Deploy",
+                "depends_on": ["approve"],
+                "kind": "subworkflow",
+                "subworkflow": {"workflow_id": "0" * 32, "details": "prod"},
+            },
+        ],
+        name="Deterministic workflow",
+    )
+    assert [s.get("kind", "agent") for s in plan["steps"]] == [
+        "check",
+        "agent",
+        "check",
+        "gate",
+        "subworkflow",
+    ]
+    assert plan["steps"][2]["on_fail"] == {"goto": "implement", "max_attempts": 3}
+
+    with pytest.raises(InvalidJournalEntryError, match="must be a transitive ancestor"):
+        normalize_plan(
+            [
+                _step("a"),
+                _step("b"),
+                _step("c", "b", on_fail={"goto": "a", "max_attempts": 2}),
+            ],
+            name="Bad back-edge",
+        )
+
+    dispatch = normalize_content(
+        "dispatch",
+        {"step": "verify", "attempt": 2, "step_kind": "check", "reset_steps": ["implement", "verify"]},
+    )
+    assert dispatch["reset_steps"] == ["implement", "verify"]
+    result = normalize_content(
+        "dispatch_result",
+        {"step": "verify", "attempt": 2, "exit_code": 0, "duration_ms": 145},
+    )
+    assert result["exit_code"] == 0

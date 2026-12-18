@@ -139,6 +139,10 @@ CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 # The host leaves unread the sessions a re-run lists in ``skip_external_session_ids``
 # (``host.import_local``), and counts them as skipped on its done frame:
 CAP_IMPORT_SKIP_KNOWN = "import_skip_known"
+# The host executes deterministic workflow commands via ``host.exec_command``:
+CAP_HOST_EXEC_COMMAND = "host_exec_command"
+# The host reports CPU utilization and display wake state for deterministic checks:
+CAP_HOST_SYSTEM_LOAD = "host_system_load"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -171,6 +175,8 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_BROWSER_CONFIG,
     CAP_IMPORT_SKIP_KNOWN,
+    CAP_HOST_EXEC_COMMAND,
+    CAP_HOST_SYSTEM_LOAD,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
@@ -374,6 +380,10 @@ class HostFrameKind(str, Enum):
     CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
     CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
     CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
+    EXEC_COMMAND = "host.exec_command"
+    EXEC_COMMAND_RESULT = "host.exec_command_result"
+    EXEC_CANCEL = "host.exec_cancel"
+    DISPLAY_WAKE = "host.display_wake"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -2073,6 +2083,28 @@ class HostChromeBrowserConfigResultFrame:
     saved: bool = False
     requested_by_flag: bool = False
     external: bool = False
+class HostExecCommandFrame:
+    """Server → host: execute deterministic commands sequentially in ``cwd``."""
+
+    request_id: str
+    cwd: str
+    commands: list[str]
+    env: dict[str, str] = field(default_factory=dict)
+    timeout_s: int = 600
+    display_policy: str = "none"
+
+
+@dataclass
+class HostExecCommandResultFrame:
+    """Host → server: bounded result of a ``host.exec_command`` request."""
+
+    request_id: str
+    status: str
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    duration_ms: int = 0
+    display_state: str | None = None
     error: str | None = None
 
 
@@ -2128,6 +2160,17 @@ class HostChromeCopySignInsResultFrame:
     source_profile: str | None = None
     sites_total: int | None = None
     sites_copied_total: int | None = None
+class HostExecCancelFrame:
+    """Server → host: terminate an in-flight ``host.exec_command`` process tree."""
+
+    request_id: str
+
+
+@dataclass
+class HostDisplayWakeFrame:
+    """Host → server: the host display is awake and unlocked for deferred GUI checks."""
+
+    display_state: str = "awake"
 
 
 HostFrame = (
@@ -2220,6 +2263,10 @@ HostFrame = (
     | HostChromeCopySignInsResultFrame
     | HostChromeBrowserConfigFrame
     | HostChromeBrowserConfigResultFrame
+    | HostExecCommandFrame
+    | HostExecCommandResultFrame
+    | HostExecCancelFrame
+    | HostDisplayWakeFrame
 )
 
 
@@ -3252,6 +3299,46 @@ def encode_host_frame(frame: HostFrame) -> str:
                 ),
             }
         )
+    if isinstance(frame, HostExecCommandFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.EXEC_COMMAND.value,
+                "request_id": frame.request_id,
+                "cwd": frame.cwd,
+                "commands": list(frame.commands),
+                "env": dict(frame.env),
+                "timeout_s": frame.timeout_s,
+                "display_policy": frame.display_policy,
+            }
+        )
+    if isinstance(frame, HostExecCommandResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.EXEC_COMMAND_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "exit_code": frame.exit_code,
+                "stdout": frame.stdout,
+                "stderr": frame.stderr,
+                "duration_ms": frame.duration_ms,
+                "display_state": frame.display_state,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostExecCancelFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.EXEC_CANCEL.value,
+                "request_id": frame.request_id,
+            }
+        )
+    if isinstance(frame, HostDisplayWakeFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.DISPLAY_WAKE.value,
+                "display_state": frame.display_state,
+            }
+        )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
 
 
@@ -3912,6 +3999,45 @@ def _decode_known_host_frame(
                 source_profile=_optional_nullable_str(msg, "source_profile"),
                 sites_total=_optional_nullable_int(msg, "sites_total"),
                 sites_copied_total=_optional_nullable_int(msg, "sites_copied_total"),
+            )
+        case HostFrameKind.EXEC_COMMAND:
+            raw_commands = msg.get("commands")
+            if not isinstance(raw_commands, list) or not all(
+                isinstance(c, str) for c in raw_commands
+            ):
+                raise ValueError("'commands' must be a list of strings")
+            raw_env = msg.get("env")
+            env_map: dict[str, str] = {}
+            if raw_env is not None:
+                if not isinstance(raw_env, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()
+                ):
+                    raise ValueError("'env' must be a mapping of string keys and values")
+                env_map = dict(raw_env)
+            return HostExecCommandFrame(
+                request_id=_required_str(msg, "request_id"),
+                cwd=_required_str(msg, "cwd"),
+                commands=list(raw_commands),
+                env=env_map,
+                timeout_s=_optional_nullable_int(msg, "timeout_s") or 600,
+                display_policy=_optional_nullable_str(msg, "display_policy") or "none",
+            )
+        case HostFrameKind.EXEC_COMMAND_RESULT:
+            return HostExecCommandResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                exit_code=_optional_nullable_int(msg, "exit_code"),
+                stdout=_optional_nullable_str(msg, "stdout") or "",
+                stderr=_optional_nullable_str(msg, "stderr") or "",
+                duration_ms=_optional_nullable_int(msg, "duration_ms") or 0,
+                display_state=_optional_nullable_str(msg, "display_state"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.EXEC_CANCEL:
+            return HostExecCancelFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.DISPLAY_WAKE:
+            return HostDisplayWakeFrame(
+                display_state=_optional_nullable_str(msg, "display_state") or "awake"
             )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 

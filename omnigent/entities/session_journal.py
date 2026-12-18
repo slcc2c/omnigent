@@ -37,6 +37,10 @@ JOURNAL_KINDS: tuple[str, ...] = (
 AGENT_KINDS: frozenset[str] = frozenset({"status", "note", "plan"})
 
 STEP_STATUSES: tuple[str, ...] = ("started", "done", "needs_input", "failed")
+STEP_KINDS: tuple[str, ...] = ("agent", "check", "gate", "subworkflow")
+DISPLAY_POLICIES: tuple[str, ...] = ("none", "daytime_wake", "defer_if_asleep")
+WORKTREE_MODES: tuple[str, ...] = ("none", "create", "reuse")
+ON_FAIL_MAX_ATTEMPTS = 10
 # A step ID is short and stable, e.g. "propose"; it is stored in a column.
 STEP_ID_MAX_CHARS = 64
 _STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -259,10 +263,218 @@ def normalize_note(body: object) -> dict[str, Any]:
     return {"body": value}
 
 
+def _optional_str_list(raw: object, where: str) -> list[str]:
+    if not isinstance(raw, Sequence) or isinstance(raw, str):
+        raise InvalidJournalEntryError(f"{where} must be a list of strings")
+    items = [_text(f"{where}[{i}]", item).strip() for i, item in enumerate(raw)]
+    if any(not item for item in items):
+        raise InvalidJournalEntryError(f"{where} entries must not be empty")
+    return items
+
+
+def _normalize_check_spec(raw: object, where: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise InvalidJournalEntryError(f"{where} must be an object")
+    allowed = {
+        "host",
+        "commands",
+        "cwd",
+        "timeout_s",
+        "env",
+        "protected_paths",
+        "artifacts",
+        "display_policy",
+    }
+    unknown = set(raw) - allowed
+    if unknown:
+        raise InvalidJournalEntryError(
+            f"{where} has unknown fields: {', '.join(sorted(map(str, unknown)))}"
+        )
+    commands = _optional_str_list(raw.get("commands"), f"{where}.commands")
+    if not commands:
+        raise InvalidJournalEntryError(f"{where}.commands must not be empty")
+    out: dict[str, Any] = {"commands": commands}
+    if (host := raw.get("host")) is not None:
+        out["host"] = _line(f"{where}.host", host, 128)
+    if (cwd := raw.get("cwd")) is not None:
+        out["cwd"] = _line(f"{where}.cwd", cwd, 1024)
+    if (timeout_s := raw.get("timeout_s")) is not None:
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, int)
+            or not 1 <= timeout_s <= 7200
+        ):
+            raise InvalidJournalEntryError(
+                f"{where}.timeout_s must be an integer between 1 and 7200"
+            )
+        out["timeout_s"] = timeout_s
+    if (env := raw.get("env")) is not None:
+        if not isinstance(env, Mapping):
+            raise InvalidJournalEntryError(
+                f"{where}.env must be a mapping of string keys and values"
+            )
+        out["env"] = {
+            _line(f"{where}.env key", k, 128): _text(f"{where}.env[{k}]", v)
+            for k, v in env.items()
+        }
+    if (protected := raw.get("protected_paths")) is not None:
+        out["protected_paths"] = _optional_str_list(protected, f"{where}.protected_paths")
+    if (artifacts := raw.get("artifacts")) is not None:
+        out["artifacts"] = _optional_str_list(artifacts, f"{where}.artifacts")
+    if (policy := raw.get("display_policy")) is not None:
+        if policy not in DISPLAY_POLICIES:
+            raise InvalidJournalEntryError(
+                f"{where}.display_policy must be one of {', '.join(DISPLAY_POLICIES)}"
+            )
+        out["display_policy"] = policy
+    return out
+
+
+def _normalize_agent_spec(raw: object, where: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise InvalidJournalEntryError(f"{where} must be an object")
+    allowed = {
+        "role_profile",
+        "harness",
+        "model",
+        "effort",
+        "read_only",
+        "max_cost_usd",
+        "worktree",
+        "only_on_retry",
+        "protected_paths",
+        "timeout_s",
+        "host",
+        "cwd",
+    }
+    unknown = set(raw) - allowed
+    if unknown:
+        raise InvalidJournalEntryError(
+            f"{where} has unknown fields: {', '.join(sorted(map(str, unknown)))}"
+        )
+    out: dict[str, Any] = {}
+    for field_name in ("role_profile", "harness", "model", "effort", "host"):
+        if (val := raw.get(field_name)) is not None:
+            out[field_name] = _line(f"{where}.{field_name}", val, 128)
+    if (cwd := raw.get("cwd")) is not None:
+        out["cwd"] = _line(f"{where}.cwd", cwd, 1024)
+    if (read_only := raw.get("read_only")) is not None:
+        if not isinstance(read_only, bool):
+            raise InvalidJournalEntryError(f"{where}.read_only must be a boolean")
+        out["read_only"] = read_only
+    if (only_on_retry := raw.get("only_on_retry")) is not None:
+        if not isinstance(only_on_retry, bool):
+            raise InvalidJournalEntryError(f"{where}.only_on_retry must be a boolean")
+        out["only_on_retry"] = only_on_retry
+    if (max_cost := raw.get("max_cost_usd")) is not None:
+        if isinstance(max_cost, bool) or not isinstance(max_cost, (int, float)) or max_cost <= 0:
+            raise InvalidJournalEntryError(f"{where}.max_cost_usd must be a positive number")
+        out["max_cost_usd"] = float(max_cost)
+    if (timeout_s := raw.get("timeout_s")) is not None:
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, int)
+            or not 1 <= timeout_s <= 7200
+        ):
+            raise InvalidJournalEntryError(
+                f"{where}.timeout_s must be an integer between 1 and 7200"
+            )
+        out["timeout_s"] = timeout_s
+    if (protected := raw.get("protected_paths")) is not None:
+        out["protected_paths"] = _optional_str_list(protected, f"{where}.protected_paths")
+    if (worktree := raw.get("worktree")) is not None:
+        if worktree not in WORKTREE_MODES:
+            raise InvalidJournalEntryError(
+                f"{where}.worktree must be one of {', '.join(WORKTREE_MODES)}"
+            )
+        out["worktree"] = worktree
+    return out
+
+
+def _normalize_gate_spec(raw: object, where: str) -> dict[str, Any]:
+    from omnigent.entities.workflow_questions import normalize_questions
+
+    if not isinstance(raw, Mapping):
+        raise InvalidJournalEntryError(f"{where} must be an object")
+    allowed = {"questions", "timeout_s", "auto_pass_when"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise InvalidJournalEntryError(
+            f"{where} has unknown fields: {', '.join(sorted(map(str, unknown)))}"
+        )
+    out: dict[str, Any] = {"questions": normalize_questions(raw.get("questions"))}
+    if (timeout_s := raw.get("timeout_s")) is not None:
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, int)
+            or not 60 <= timeout_s <= 604800
+        ):
+            raise InvalidJournalEntryError(
+                f"{where}.timeout_s must be an integer between 60 and 604800"
+            )
+        out["timeout_s"] = timeout_s
+    if (auto_pass := raw.get("auto_pass_when")) is not None:
+        out["auto_pass_when"] = _line(f"{where}.auto_pass_when", auto_pass, 512)
+    return out
+
+
+def _normalize_subworkflow_spec(raw: object, where: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise InvalidJournalEntryError(f"{where} must be an object")
+    allowed = {"workflow_id", "details"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise InvalidJournalEntryError(
+            f"{where} has unknown fields: {', '.join(sorted(map(str, unknown)))}"
+        )
+    out: dict[str, Any] = {
+        "workflow_id": _line(f"{where}.workflow_id", raw.get("workflow_id"), 64)
+    }
+    if (details := raw.get("details")) is not None:
+        trimmed = _text(f"{where}.details", details).strip()
+        if trimmed:
+            out["details"] = trimmed
+    return out
+
+
+def _normalize_on_fail_spec(raw: object, where: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise InvalidJournalEntryError(f"{where} must be an object")
+    allowed = {"goto", "max_attempts"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise InvalidJournalEntryError(
+            f"{where} has unknown fields: {', '.join(sorted(map(str, unknown)))}"
+        )
+    goto = normalize_step_id(raw.get("goto"))
+    max_attempts = raw.get("max_attempts", 2)
+    if (
+        isinstance(max_attempts, bool)
+        or not isinstance(max_attempts, int)
+        or not 1 <= max_attempts <= ON_FAIL_MAX_ATTEMPTS
+    ):
+        raise InvalidJournalEntryError(
+            f"{where}.max_attempts must be an integer between 1 and {ON_FAIL_MAX_ATTEMPTS}"
+        )
+    return {"goto": goto, "max_attempts": max_attempts}
+
+
 def _plan_step(raw: object, index: int) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise InvalidJournalEntryError(f"steps[{index}] must be an object")
-    unknown = set(raw) - {"id", "name", "goal", "depends_on"}
+    allowed = {
+        "id",
+        "name",
+        "goal",
+        "depends_on",
+        "kind",
+        "check",
+        "agent",
+        "gate",
+        "subworkflow",
+        "on_fail",
+    }
+    unknown = set(raw) - allowed
     if unknown:
         raise InvalidJournalEntryError(
             f"steps[{index}] has unknown fields: {', '.join(sorted(map(str, unknown)))}"
@@ -281,7 +493,84 @@ def _plan_step(raw: object, index: int) -> dict[str, Any]:
     dependencies = [normalize_step_id(dependency) for dependency in depends_on]
     if len(set(dependencies)) != len(dependencies):
         raise InvalidJournalEntryError(f"step {step_id!r} lists a dependency twice")
-    return {"id": step_id, "name": name, "goal": goal, "depends_on": dependencies}
+    step: dict[str, Any] = {
+        "id": step_id,
+        "name": name,
+        "goal": goal,
+        "depends_on": dependencies,
+    }
+    kind = raw.get("kind")
+    if kind is not None:
+        if kind not in STEP_KINDS:
+            raise InvalidJournalEntryError(
+                f"steps[{index}].kind must be one of {', '.join(STEP_KINDS)}"
+            )
+        if kind != "agent":
+            step["kind"] = kind
+    effective_kind = kind or "agent"
+    if (check_raw := raw.get("check")) is not None:
+        if effective_kind != "check":
+            raise InvalidJournalEntryError(f"steps[{index}].check requires kind='check'")
+        step["check"] = _normalize_check_spec(check_raw, f"steps[{index}].check")
+    elif effective_kind == "check":
+        raise InvalidJournalEntryError(f"steps[{index}] with kind='check' requires check config")
+    if (agent_raw := raw.get("agent")) is not None:
+        if effective_kind != "agent":
+            raise InvalidJournalEntryError(f"steps[{index}].agent requires kind='agent'")
+        step["agent"] = _normalize_agent_spec(agent_raw, f"steps[{index}].agent")
+    if (gate_raw := raw.get("gate")) is not None:
+        if effective_kind != "gate":
+            raise InvalidJournalEntryError(f"steps[{index}].gate requires kind='gate'")
+        step["gate"] = _normalize_gate_spec(gate_raw, f"steps[{index}].gate")
+    elif effective_kind == "gate":
+        raise InvalidJournalEntryError(f"steps[{index}] with kind='gate' requires gate config")
+    if (sub_raw := raw.get("subworkflow")) is not None:
+        if effective_kind != "subworkflow":
+            raise InvalidJournalEntryError(
+                f"steps[{index}].subworkflow requires kind='subworkflow'"
+            )
+        step["subworkflow"] = _normalize_subworkflow_spec(sub_raw, f"steps[{index}].subworkflow")
+    elif effective_kind == "subworkflow":
+        raise InvalidJournalEntryError(
+            f"steps[{index}] with kind='subworkflow' requires subworkflow config"
+        )
+    if (on_fail_raw := raw.get("on_fail")) is not None:
+        step["on_fail"] = _normalize_on_fail_spec(on_fail_raw, f"steps[{index}].on_fail")
+    return step
+
+
+def _ancestors_of(step_id: str, deps_by_id: Mapping[str, Sequence[str]]) -> set[str]:
+    visited: set[str] = set()
+    stack = list(deps_by_id.get(step_id, ()))
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        stack.extend(deps_by_id.get(current, ()))
+    return visited
+
+
+def rewind_subgraph_steps(
+    steps: Sequence[Mapping[str, Any]], *, failed_step: str, goto_step: str
+) -> list[str]:
+    """Steps on any forward path from *goto_step* to *failed_step* (both inclusive)."""
+    deps_by_id = {str(s["id"]): list(s.get("depends_on", ())) for s in steps}
+    dependents: dict[str, list[str]] = {sid: [] for sid in deps_by_id}
+    for sid, deps in deps_by_id.items():
+        for dep in deps:
+            if dep in dependents:
+                dependents[dep].append(sid)
+    ancestors = _ancestors_of(failed_step, deps_by_id) | {failed_step}
+    descendants: set[str] = set()
+    stack = [goto_step]
+    while stack:
+        current = stack.pop()
+        if current in descendants:
+            continue
+        descendants.add(current)
+        stack.extend(dependents.get(current, ()))
+    return sorted(ancestors & descendants)
 
 
 def _check_acyclic(steps: list[dict[str, Any]]) -> None:
@@ -350,6 +639,19 @@ def normalize_plan(
                 f"step {step['id']!r} depends on steps not in the plan: {', '.join(missing)}"
             )
     _check_acyclic(normalized)
+    deps_by_id = {step["id"]: step["depends_on"] for step in normalized}
+    for step in normalized:
+        on_fail = step.get("on_fail")
+        if on_fail is not None:
+            goto = on_fail["goto"]
+            if goto not in known:
+                raise InvalidJournalEntryError(
+                    f"step {step['id']!r} on_fail.goto references unknown step {goto!r}"
+                )
+            if goto not in _ancestors_of(step["id"], deps_by_id):
+                raise InvalidJournalEntryError(
+                    f"step {step['id']!r} on_fail.goto {goto!r} must be a transitive ancestor"
+                )
     content: dict[str, Any] = {"name": plan_name, "source": source, "steps": normalized}
     if description is not None:
         content["description"] = normalize_description(description)
@@ -357,6 +659,86 @@ def normalize_plan(
     if size > PLAN_MAX_RAW_BYTES:
         raise JournalEntryTooLargeError("the plan", size, PLAN_MAX_RAW_BYTES)
     return content
+
+
+def normalize_dispatch(content: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a server-written ``dispatch`` journal entry."""
+    allowed = {
+        "step",
+        "attempt",
+        "step_kind",
+        "target_host",
+        "session_id",
+        "deferred_reason",
+        "reset_steps",
+    }
+    unknown = set(content) - allowed
+    if unknown:
+        raise InvalidJournalEntryError(
+            f"unknown dispatch fields: {', '.join(sorted(map(str, unknown)))}"
+        )
+    step = normalize_step_id(content.get("step"))
+    attempt = content.get("attempt", 1)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise InvalidJournalEntryError("dispatch.attempt must be a positive integer")
+    step_kind = content.get("step_kind", "agent")
+    if step_kind not in STEP_KINDS:
+        raise InvalidJournalEntryError(
+            f"dispatch.step_kind must be one of {', '.join(STEP_KINDS)}"
+        )
+    out: dict[str, Any] = {"step": step, "attempt": attempt, "step_kind": step_kind}
+    for key in ("target_host", "session_id", "deferred_reason"):
+        if (val := content.get(key)) is not None:
+            out[key] = _line(f"dispatch.{key}", val, 256)
+    if (reset_steps := content.get("reset_steps")) is not None:
+        if not isinstance(reset_steps, Sequence) or isinstance(reset_steps, str):
+            raise InvalidJournalEntryError("dispatch.reset_steps must be a list of step IDs")
+        out["reset_steps"] = [normalize_step_id(sid) for sid in reset_steps]
+    return out
+
+
+def normalize_dispatch_result(content: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a server-written ``dispatch_result`` journal entry."""
+    allowed = {
+        "step",
+        "attempt",
+        "exit_code",
+        "duration_ms",
+        "session_id",
+        "artifacts",
+        "metrics",
+        "error",
+    }
+    unknown = set(content) - allowed
+    if unknown:
+        raise InvalidJournalEntryError(
+            f"unknown dispatch_result fields: {', '.join(sorted(map(str, unknown)))}"
+        )
+    step = normalize_step_id(content.get("step"))
+    attempt = content.get("attempt", 1)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise InvalidJournalEntryError("dispatch_result.attempt must be a positive integer")
+    duration_ms = content.get("duration_ms", 0)
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
+        raise InvalidJournalEntryError(
+            "dispatch_result.duration_ms must be a non-negative integer"
+        )
+    out: dict[str, Any] = {"step": step, "attempt": attempt, "duration_ms": duration_ms}
+    if (session_id := content.get("session_id")) is not None:
+        out["session_id"] = _line("dispatch_result.session_id", session_id, 256)
+    if (exit_code := content.get("exit_code")) is not None:
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            raise InvalidJournalEntryError("dispatch_result.exit_code must be an integer")
+        out["exit_code"] = exit_code
+    if (artifacts := content.get("artifacts")) is not None:
+        out["artifacts"] = _optional_str_list(artifacts, "dispatch_result.artifacts")
+    if (metrics := content.get("metrics")) is not None:
+        if not isinstance(metrics, Mapping):
+            raise InvalidJournalEntryError("dispatch_result.metrics must be an object")
+        out["metrics"] = dict(metrics)
+    if (error := content.get("error")) is not None:
+        out["error"] = _line("dispatch_result.error", error, 1024)
+    return out
 
 
 def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
@@ -376,6 +758,10 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
         if set(content) != {"body"}:
             raise InvalidJournalEntryError("a note has exactly one field, body")
         return normalize_note(content["body"])
+    if kind == "dispatch":
+        return normalize_dispatch(content)
+    if kind == "dispatch_result":
+        return normalize_dispatch_result(content)
     if kind == "plan":
         unknown = set(content) - {"name", "source", "steps", "description"}
         if unknown:
