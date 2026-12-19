@@ -193,6 +193,47 @@ def _render_template(text: str, inputs: Mapping[str, Any]) -> str:
     return rendered
 
 
+def _resolve_role_profile(agent_cfg: Mapping[str, Any], inputs: Mapping[str, Any]) -> str:
+    raw = str(agent_cfg.get("role_profile") or "").strip()
+    if not raw:
+        return "implement_deep"
+    rendered = _render_template(raw, inputs).strip()
+    if not rendered or "${" in rendered or "{{" in rendered:
+        return "implement_deep"
+    return rendered
+
+
+def _derive_workflow_branch_name(raw_branch: str, session_id: str) -> str:
+    from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+
+    fallback = f"wf/{session_id[:12]}"
+    candidate = (raw_branch or "").strip()
+    if not candidate or "${" in candidate or "{{" in candidate:
+        return fallback
+    # Collapse characters git forbids in ref names.
+    sanitized = re.sub(r"[\x00-\x20~^:?*\[\\\x7f]+", "-", candidate)
+    sanitized = sanitized.replace("@{", "-").replace("..", "-")
+    sanitized = re.sub(r"/+", "/", sanitized)
+    parts: list[str] = []
+    for part in sanitized.split("/"):
+        cleaned = part.strip(".-")
+        if cleaned.endswith(".lock"):
+            cleaned = cleaned[: -len(".lock")].rstrip(".-")
+        if cleaned:
+            parts.append(cleaned)
+    if not parts:
+        return fallback
+    suffix = session_id[:6]
+    if not parts[-1].endswith(suffix):
+        parts[-1] = f"{parts[-1]}-{suffix}"
+    branch_name = "/".join(parts)
+    try:
+        validate_branch_name(branch_name)
+    except WorktreeError:
+        return fallback
+    return branch_name
+
+
 @dataclass
 class _RunContext:
     session_id: str
@@ -209,6 +250,9 @@ class _RunContext:
     non_repairable_steps: set[str] = field(default_factory=set)
     artifact_context: dict[str, Any] = field(default_factory=dict)
     last_agent_candidate: dict[str, dict[str, str]] = field(default_factory=dict)
+    created_worktree_path: str | None = None
+    created_worktree_branch: str | None = None
+    created_worktree_host_id: str | None = None
     on_complete: Callable[[str, str, str | None], Awaitable[None]] | None = None
 
 
@@ -478,11 +522,96 @@ class WorkflowRunner:
             _logger.warning("WorkflowRunner: session %s has no plan", ctx.session_id)
             return
         steps: list[dict[str, Any]] = list(plan_entry.content.get("steps") or [])
+        ctx.inputs.setdefault("session_id", ctx.session_id)
+
+        needs_worktree = (
+            any(
+                str((s.get("agent") or {}).get("worktree") or "").strip().lower() == "create"
+                for s in steps
+            )
+            and not str(ctx.inputs.get("worktree") or "").strip()
+        )
+        if needs_worktree and self._host_registry is not None and steps:
+            from omnigent.host.git_worktree import WorktreeError
+            from omnigent.server.routes._host_worktree import (
+                WorktreeHostUnavailableError,
+                WorktreeProxyError,
+                create_worktree_on_host,
+            )
+
+            try:
+                target_host_id = self._resolve_target_host(ctx, None)
+                host_conn = self._host_registry.get(target_host_id)
+            except HostExecError as exc:
+                first_step_id = str(steps[0]["id"])
+                err_msg = f"Failed to resolve host for worktree creation: {exc}"
+                ctx.last_failure_details[first_step_id] = err_msg
+                await self._record_step_terminal(ctx, first_step_id, 1, ok=False, text=err_msg)
+                return
+            if host_conn is not None:
+                raw_branch = _render_template(
+                    str(ctx.inputs.get("target_branch") or ""), ctx.inputs
+                ).strip()
+                branch_name = _derive_workflow_branch_name(raw_branch, ctx.session_id)
+                raw_base = _render_template(
+                    str(ctx.inputs.get("handoff_ref") or ctx.inputs.get("base_branch") or ""),
+                    ctx.inputs,
+                ).strip()
+                base_ref = (
+                    None if (not raw_base or "${" in raw_base or "{{" in raw_base) else raw_base
+                )
+                try:
+                    created = await create_worktree_on_host(
+                        host_registry=self._host_registry,
+                        host_conn=host_conn,
+                        repo_path=ctx.workspace,
+                        branch_name=branch_name,
+                        base_branch=base_ref,
+                    )
+                except (WorktreeProxyError, WorktreeHostUnavailableError, WorktreeError) as exc:
+                    first_step_id = str(steps[0]["id"])
+                    err_msg = f"Failed to create isolated worktree: {exc}"
+                    ctx.last_failure_details[first_step_id] = err_msg
+                    await self._record_step_terminal(
+                        ctx, first_step_id, 1, ok=False, text=err_msg[:300]
+                    )
+                    return
+                wt_dir = created.workspace or created.worktree_path
+                ctx.inputs["worktree"] = wt_dir
+                ctx.inputs["target_branch"] = created.branch
+                ctx.created_worktree_path = created.worktree_path
+                ctx.created_worktree_branch = created.branch
+                ctx.created_worktree_host_id = target_host_id
+                await asyncio.to_thread(
+                    self._journal.append,
+                    ctx.session_id,
+                    "note",
+                    {
+                        "body": (
+                            f"Created isolated worktree `{wt_dir}` on branch `{created.branch}`."
+                        ),
+                    },
+                    idempotency_key=f"wf:{ctx.session_id}:init:worktree",
+                    scheduled_task_run_id=ctx.scheduled_task_run_id,
+                )
 
         while True:
             [statuses] = await asyncio.to_thread(self._journal.plan_step_statuses, [plan_entry])
             status_map = {sid: entry.content.get("status") for sid, entry in statuses.items()}
             if all(status_map.get(s["id"]) == "done" for s in steps):
+                if ctx.created_worktree_path and self._host_registry is not None:
+                    from omnigent.server.routes._host_worktree import remove_worktree_on_host
+
+                    host_conn = self._host_registry.get(ctx.created_worktree_host_id or "")
+                    if host_conn is not None:
+                        with contextlib.suppress(Exception):
+                            await remove_worktree_on_host(
+                                host_registry=self._host_registry,
+                                host_conn=host_conn,
+                                worktree_path=ctx.created_worktree_path,
+                                branch=ctx.created_worktree_branch,
+                                delete_branch=True,
+                            )
                 return
             ready = [
                 step
@@ -845,6 +974,7 @@ class WorkflowRunner:
     ) -> tuple[bool, str]:
         step_id = str(step["id"])
         agent_cfg = dict(step.get("agent") or {})
+        agent_cfg["role_profile"] = _resolve_role_profile(agent_cfg, ctx.inputs)
         feedback = ctx.repair_feedback.pop(step_id, "")
         if bool(agent_cfg.get("only_on_retry")) and attempt == 1 and not feedback:
             msg = "Passed through (only_on_retry, attempt 1)"
@@ -887,49 +1017,19 @@ class WorkflowRunner:
             idempotency_key=f"wf:{ctx.session_id}:{step_id}:a{attempt}:dispatch",
             scheduled_task_run_id=ctx.scheduled_task_run_id,
         )
-        effective_step: dict[str, Any] = dict(step)
+        effective_step: dict[str, Any] = {**step, "agent": agent_cfg}
         wt_mode = str(agent_cfg.get("worktree") or "").strip().lower()
-        if wt_mode == "create":
-            existing_wt = str(ctx.inputs.get("worktree") or "").strip()
-            base_ws = _render_template(str(ctx.workspace or "."), ctx.inputs)
-            if not existing_wt:
-                wt_path = f"/tmp/omnigent-wt-{ctx.session_id[:8]}-{step_id}"
-                try:
-                    target_host = self._resolve_target_host(ctx, agent_cfg.get("host"))
-                    wt_cmd = (
-                        f"if [ ! -d {shlex.quote(wt_path)} ]; then "
-                        f"git -C {shlex.quote(base_ws)} worktree add --detach "
-                        f"{shlex.quote(wt_path)} HEAD; fi"
-                    )
-                    wt_outcome = await self._exec_fn(
-                        host_id=target_host,
-                        cwd=base_ws,
-                        commands=[wt_cmd],
-                        env=None,
-                        timeout_s=120,
-                        display_policy="none",
-                        user_id=ctx.user_id,
-                    )
-                    if wt_outcome.exit_code == 0 and wt_outcome.status == "ok":
-                        ctx.inputs["worktree"] = wt_path
-                        existing_wt = wt_path
-                except HostExecError as exc:
-                    _logger.warning(
-                        "WorkflowRunner: worktree creation skipped for %s/%s: %s",
-                        ctx.session_id,
-                        step_id,
-                        exc,
-                    )
-            if not existing_wt:
-                ctx.inputs.setdefault("worktree", base_ws)
-            if existing_wt and not agent_cfg.get("cwd"):
-                agent_cfg = {**agent_cfg, "cwd": existing_wt}
-                effective_step["agent"] = agent_cfg
-        elif wt_mode == "reuse":
-            existing_wt = str(ctx.inputs.get("worktree") or "").strip()
-            if existing_wt and not agent_cfg.get("cwd"):
-                agent_cfg = {**agent_cfg, "cwd": existing_wt}
-                effective_step["agent"] = agent_cfg
+        existing_wt = _render_template(str(ctx.inputs.get("worktree") or ""), ctx.inputs).strip()
+        if (
+            wt_mode != "none"
+            and (wt_mode in ("create", "reuse") or existing_wt)
+            and not agent_cfg.get("cwd")
+            and existing_wt
+            and "${inputs." not in existing_wt
+            and "{{inputs." not in existing_wt
+        ):
+            agent_cfg = {**agent_cfg, "cwd": existing_wt}
+            effective_step["agent"] = agent_cfg
 
         ok, summary, child_sid = await self._agent_step_fn(
             ctx, effective_step, candidate, feedback
@@ -1075,7 +1175,11 @@ def _build_agent_step_prompt(
             "## Mode\n"
             "This step is **read-only**. Do not modify repository files or run mutating commands."
         )
-        if step.get("on_fail") is not None:
+        if (
+            step.get("on_fail") is not None
+            or "review" in str(step.get("id") or "").lower()
+            or "verdict" in goal.lower()
+        ):
             lines.append(
                 "End your final response with a standalone line: `VERDICT: APPROVE` or "
                 "`VERDICT: REJECT` (followed by concrete defects if rejecting)."
@@ -1171,13 +1275,38 @@ def _resolve_target_host_id(
     return None, {}
 
 
-def _split_agy_model_and_effort(model: str, effort: str | None) -> tuple[str, str]:
-    """Split a native ``antigravity-native`` model slug into ``(cli_model, effort)``."""
+def _split_agy_model_and_effort(model: str, effort: str | None) -> tuple[str, str | None]:
+    """Split and clamp an ``antigravity-native`` model slug into ``(cli_model, effort)``."""
     raw = (model or "gemini-4-neon-high").strip()
+    cli_model = raw
+    raw_effort = (effort or "").strip().lower() or None
     for suffix in ("-xhigh", "-high", "-medium", "-low"):
         if raw.endswith(suffix):
-            return raw[: -len(suffix)], suffix.lstrip("-")
-    return raw, (effort or "high").strip()
+            cli_model = raw[: -len(suffix)]
+            raw_effort = suffix.lstrip("-")
+            break
+    lower = cli_model.lower()
+    if "orchestrator" in lower:
+        return cli_model, None
+    if "carbon" in lower:
+        if raw_effort in ("xhigh", "max"):
+            return cli_model, "high"
+        if raw_effort in ("low", "medium", "high"):
+            return cli_model, raw_effort
+        return cli_model, "high"
+    if "neon" in lower:
+        if raw_effort == "max":
+            return cli_model, "xhigh"
+        if raw_effort in ("low", "medium", "high", "xhigh"):
+            return cli_model, raw_effort
+        return cli_model, "high"
+    if "hydrogen" in lower:
+        if raw_effort == "max":
+            return cli_model, "xhigh"
+        if raw_effort in ("low", "medium", "high", "xhigh"):
+            return cli_model, raw_effort
+        return cli_model, "medium"
+    return cli_model, (raw_effort or "high")
 
 
 def _extract_agy_print_text(stdout: str) -> str:
@@ -1209,11 +1338,13 @@ async def _run_headless_agy_fallback(
     selected: Mapping[str, str],
     prompt: str,
     read_only: bool,
-    has_on_fail: bool,
+    has_on_fail: bool = False,
     timeout_s: float,
     user_id: str | None,
+    main_workspace: str | None = None,
 ) -> tuple[bool, str] | None:
-    """Run ``agy --print --no-server`` via ``host.exec_command`` to preserve Gemini diversity."""
+    """Run headless ``agy --print`` via ``host.exec_command`` without spawning a TUI session."""
+    del has_on_fail
     if host_registry is None:
         return None
     cli_model, cli_effort = _split_agy_model_and_effort(
@@ -1227,14 +1358,25 @@ async def _run_headless_agy_fallback(
         "--no-server",
         "--output-format",
         "json",
+        "--mode",
+        "auto",
         "--dangerously-skip-permissions",
+        "--disable-slash-commands",
         "--model",
         cli_model,
-        "--effort",
-        cli_effort,
     ]
+    if cli_effort:
+        agy_args.extend(["--effort", cli_effort])
     if read_only:
-        agy_args.extend(["--mode", "plan"])
+        agy_args.append("--sandbox")
+    if (
+        main_workspace
+        and main_workspace.strip()
+        and main_workspace.rstrip("/") != cwd.rstrip("/")
+    ):
+        agy_args.extend(["--add-dir", main_workspace])
+    clamped_timeout = max(30, min(int(timeout_s), 900))
+    agy_args.extend(["--print-timeout", f"{clamped_timeout}s"])
     cmd = (
         'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
         f"PROMPT=$(printf %s {shlex.quote(encoded_prompt)} | base64 --decode); "
@@ -1246,27 +1388,28 @@ async def _run_headless_agy_fallback(
             host_id,
             cwd=cwd,
             commands=[cmd],
-            timeout_s=max(30, min(int(timeout_s), 600)),
+            timeout_s=clamped_timeout,
             display_policy="none",
             user_id=user_id,
         )
     except HostExecError as exc:
         _logger.warning(
-            "WorkflowRunner: headless agy fallback unavailable on %s: %s", host_id, exc
+            "WorkflowRunner: headless agy unavailable on %s: %s", host_id, exc
         )
         return None
     if outcome.status != "ok" or outcome.exit_code not in (0, None):
         err = (outcome.stderr or outcome.error or f"exit {outcome.exit_code}").strip()
         _logger.warning(
-            "WorkflowRunner: headless agy fallback failed on %s: %s", host_id, err[:200]
+            "WorkflowRunner: headless agy failed on %s: %s", host_id, err[:200]
         )
         return None
     reply = _extract_agy_print_text(outcome.stdout)
     if not reply:
         return None
-    if read_only and has_on_fail and _VERDICT_REJECT_RE.search(reply):
-        return False, f"[agy --print {cli_model}:{cli_effort}] {reply}"[:1200]
-    return True, f"[agy --print {cli_model}:{cli_effort}] {reply}"[:600]
+    label = f"{cli_model}:{cli_effort}" if cli_effort else cli_model
+    if read_only and _VERDICT_REJECT_RE.search(reply):
+        return False, f"[agy --print {label}] {reply}"[:1200]
+    return True, f"[agy --print {label}] {reply}"[:600]
 
 
 def _select_available_candidates(
@@ -1275,10 +1418,11 @@ def _select_available_candidates(
     *,
     agents_by_harness: Mapping[str, str],
     configured_harnesses: Mapping[str, Any],
+    inputs: Mapping[str, Any] | None = None,
 ) -> list[tuple[dict[str, str], str]]:
     """Return ordered ``(candidate, agent_id)`` pairs ready on the target host."""
     agent_cfg = step.get("agent") or {}
-    profile = str(agent_cfg.get("role_profile") or "implement_deep")
+    profile = _resolve_role_profile(agent_cfg, inputs or {})
     explicit_harness = agent_cfg.get("harness")
     candidates: list[dict[str, str]] = [dict(initial_candidate)]
     for fallback in ROLE_PROFILE_DEFAULTS.get(profile, ROLE_PROFILE_DEFAULTS["implement_deep"]):
@@ -1498,6 +1642,7 @@ def build_server_agent_step_fn(
             candidate,
             agents_by_harness=agents_by_harness,
             configured_harnesses=configured_harnesses,
+            inputs=ctx.inputs,
         )
         if not available:
             return (
@@ -1527,6 +1672,32 @@ def build_server_agent_step_fn(
         last_child_sid: str | None = None
         for idx, (selected, agent_id) in enumerate(available):
             harness = selected["harness"]
+            if harness == "antigravity-native":
+                headless_res = await _run_headless_agy_fallback(
+                    host_registry=host_registry,
+                    host_id=target_host_id,
+                    cwd=workspace,
+                    selected=selected,
+                    prompt=prompt,
+                    read_only=read_only,
+                    timeout_s=timeout_s,
+                    user_id=ctx.user_id,
+                    main_workspace=ctx.workspace,
+                )
+                if headless_res is not None:
+                    h_ok, h_summary = headless_res
+                    ctx.last_agent_candidate[step_id] = dict(selected)
+                    return h_ok, h_summary, None
+                last_err = f"Headless agy execution unavailable for {selected['model']}"
+                if idx + 1 < len(available):
+                    _logger.warning(
+                        "WorkflowRunner: %s (%s); failing over to next ladder candidate",
+                        last_err,
+                        harness,
+                    )
+                    continue
+                ctx.last_agent_candidate[step_id] = dict(selected)
+                return False, last_err, None
             child_sid = uuid.uuid4().hex
             last_child_sid = child_sid
             launch_args = _launch_args_for_agent_step(harness, read_only=read_only)
@@ -1623,22 +1794,6 @@ def build_server_agent_step_fn(
                 if not turn_ok:
                     await _send_interrupt_best_effort(child_sid, conv, runner_client, ctx.user_id)
                     last_err = turn_err or f"Child session {child_sid[:8]} failed"
-                    if "failed to start within" in last_err and harness == "antigravity-native":
-                        headless_res = await _run_headless_agy_fallback(
-                            host_registry=host_registry,
-                            host_id=target_host_id,
-                            cwd=workspace,
-                            selected=selected,
-                            prompt=prompt,
-                            read_only=read_only,
-                            has_on_fail=step.get("on_fail") is not None,
-                            timeout_s=timeout_s,
-                            user_id=ctx.user_id,
-                        )
-                        if headless_res is not None:
-                            h_ok, h_summary = headless_res
-                            ctx.last_agent_candidate[step_id] = dict(selected)
-                            return h_ok, h_summary, child_sid
                     if "failed to start within" in last_err and idx + 1 < len(available):
                         _logger.warning(
                             "WorkflowRunner: %s (%s); failing over to next ladder candidate",
@@ -1674,12 +1829,7 @@ def build_server_agent_step_fn(
                     f"Child session {child_sid[:8]} failed: {(reply or 'session failed')[:300]}",
                     child_sid,
                 )
-            if (
-                read_only
-                and step.get("on_fail") is not None
-                and reply
-                and _VERDICT_REJECT_RE.search(reply)
-            ):
+            if read_only and reply and _VERDICT_REJECT_RE.search(reply):
                 return False, reply[:1200], child_sid
             summary = (reply or f"Completed in child session {child_sid[:8]}").strip()
             return True, summary[:600], child_sid
