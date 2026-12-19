@@ -208,6 +208,7 @@ class _RunContext:
     last_failure_details: dict[str, str] = field(default_factory=dict)
     non_repairable_steps: set[str] = field(default_factory=set)
     artifact_context: dict[str, Any] = field(default_factory=dict)
+    last_agent_candidate: dict[str, dict[str, str]] = field(default_factory=dict)
     on_complete: Callable[[str, str, str | None], Awaitable[None]] | None = None
 
 
@@ -626,6 +627,8 @@ class WorkflowRunner:
         cfg = step.get("check") or {}
         host_id = self._resolve_target_host(ctx, cfg.get("host"))
         cwd = _render_template(str(cfg.get("cwd") or ctx.workspace), ctx.inputs)
+        if not cwd.strip() or "${inputs." in cwd or "{{inputs." in cwd:
+            cwd = ctx.workspace
         commands = [_render_template(cmd, ctx.inputs) for cmd in cfg.get("commands", ())]
         env = {k: _render_template(v, ctx.inputs) for k, v in (cfg.get("env") or {}).items()}
         timeout_s = int(cfg.get("timeout_s") or 600)
@@ -759,10 +762,12 @@ class WorkflowRunner:
             idempotency_key=f"wf:{ctx.session_id}:{step_id}:a{attempt}:result",
             scheduled_task_run_id=ctx.scheduled_task_run_id,
         )
+        fail_stderr = outcome.stderr.strip()[-300:] if outcome.stderr else ""
+        fail_stdout = outcome.stdout.strip()[-300:] if outcome.stdout else ""
         summary = (
             f"Check passed ({outcome.duration_ms} ms)"
             if ok
-            else (error_msg or outcome.stderr.strip() or f"exit {outcome.exit_code}")[:300]
+            else (fail_stderr or fail_stdout or error_msg or f"exit {outcome.exit_code}")[:300]
         )
         await self._record_step_terminal(ctx, step_id, attempt, ok=ok, text=summary)
         return ok, summary
@@ -883,13 +888,14 @@ class WorkflowRunner:
             scheduled_task_run_id=ctx.scheduled_task_run_id,
         )
         effective_step: dict[str, Any] = dict(step)
-        if str(agent_cfg.get("worktree") or "").strip().lower() == "create":
+        wt_mode = str(agent_cfg.get("worktree") or "").strip().lower()
+        if wt_mode == "create":
             existing_wt = str(ctx.inputs.get("worktree") or "").strip()
+            base_ws = _render_template(str(ctx.workspace or "."), ctx.inputs)
             if not existing_wt:
                 wt_path = f"/tmp/omnigent-wt-{ctx.session_id[:8]}-{step_id}"
                 try:
                     target_host = self._resolve_target_host(ctx, agent_cfg.get("host"))
-                    base_ws = _render_template(str(ctx.workspace or "."), ctx.inputs)
                     wt_cmd = (
                         f"if [ ! -d {shlex.quote(wt_path)} ]; then "
                         f"git -C {shlex.quote(base_ws)} worktree add --detach "
@@ -914,6 +920,13 @@ class WorkflowRunner:
                         step_id,
                         exc,
                     )
+            if not existing_wt:
+                ctx.inputs.setdefault("worktree", base_ws)
+            if existing_wt and not agent_cfg.get("cwd"):
+                agent_cfg = {**agent_cfg, "cwd": existing_wt}
+                effective_step["agent"] = agent_cfg
+        elif wt_mode == "reuse":
+            existing_wt = str(ctx.inputs.get("worktree") or "").strip()
             if existing_wt and not agent_cfg.get("cwd"):
                 agent_cfg = {**agent_cfg, "cwd": existing_wt}
                 effective_step["agent"] = agent_cfg
@@ -921,6 +934,7 @@ class WorkflowRunner:
         ok, summary, child_sid = await self._agent_step_fn(
             ctx, effective_step, candidate, feedback
         )
+        used_candidate = ctx.last_agent_candidate.pop(step_id, candidate)
 
         # Enforce protected paths after agent execution when configured.
         raw_input_protected = ctx.inputs.get("protected_paths")
@@ -955,9 +969,9 @@ class WorkflowRunner:
                 "duration_ms": duration_ms,
                 **({"session_id": child_sid} if child_sid else {}),
                 "metrics": {
-                    "harness": candidate["harness"],
-                    "model": candidate["model"],
-                    "effort": candidate["effort"],
+                    "harness": used_candidate["harness"],
+                    "model": used_candidate["model"],
+                    "effort": used_candidate["effort"],
                 },
                 **({"error": summary[:1000]} if not ok else {}),
             },
@@ -974,7 +988,7 @@ class WorkflowRunner:
                 {
                     "body": (
                         f"Worker session `{child_sid}` "
-                        f"({candidate['harness']}:{candidate['model']}) "
+                        f"({used_candidate['harness']}:{used_candidate['model']}) "
                         f"{outcome_label}: {summary[:300]}"
                     )
                 },
@@ -1473,6 +1487,8 @@ def build_server_agent_step_fn(
         if not target_host_id:
             return False, "No online host available for nested workflow agent step", None
         workspace = _render_template(str(agent_cfg.get("cwd") or ctx.workspace), ctx.inputs)
+        if not workspace.strip() or "${inputs." in workspace or "{{inputs." in workspace:
+            workspace = ctx.workspace
 
         agents_by_harness = await asyncio.to_thread(
             _list_agents_by_harness, agent_store, agent_cache
@@ -1562,6 +1578,7 @@ def build_server_agent_step_fn(
                         harness,
                     )
                     continue
+                ctx.last_agent_candidate[step_id] = dict(selected)
                 return False, last_err, child_sid
 
             await _ensure_runner_session_initialized(
@@ -1595,6 +1612,7 @@ def build_server_agent_step_fn(
                     last_err = f"Runner rejected workflow agent prompt for {child_sid[:8]}"
                     if idx + 1 < len(available):
                         continue
+                    ctx.last_agent_candidate[step_id] = dict(selected)
                     return False, last_err, child_sid
 
                 turn_ok, turn_err = await _wait_for_child_turn(
@@ -1619,6 +1637,7 @@ def build_server_agent_step_fn(
                         )
                         if headless_res is not None:
                             h_ok, h_summary = headless_res
+                            ctx.last_agent_candidate[step_id] = dict(selected)
                             return h_ok, h_summary, child_sid
                     if "failed to start within" in last_err and idx + 1 < len(available):
                         _logger.warning(
@@ -1627,6 +1646,7 @@ def build_server_agent_step_fn(
                             harness,
                         )
                         continue
+                    ctx.last_agent_candidate[step_id] = dict(selected)
                     return False, last_err, child_sid
             except asyncio.CancelledError:
                 await _send_interrupt_best_effort(child_sid, conv, runner_client, ctx.user_id)
@@ -1647,6 +1667,7 @@ def build_server_agent_step_fn(
                 child_sid,
                 stop_at_user_message=True,
             )
+            ctx.last_agent_candidate[step_id] = dict(selected)
             if final_status == "failed":
                 return (
                     False,
