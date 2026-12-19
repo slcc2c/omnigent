@@ -1238,6 +1238,70 @@ async def _run_fire_for_task(
     )
 
     await recorder.check()
+    from omnigent.server.workflow_runner import is_deterministic_workflow
+
+    wf_runner = getattr(deps.app_state, "workflow_runner", None)
+    if (
+        not managed
+        and workflow is not None
+        and wf_runner is not None
+        and is_deterministic_workflow(workflow)
+    ):
+        from omnigent.db.db_models import current_workspace_id
+
+        ws_id = current_workspace_id()
+        run_id = recorder.run_id
+        check_only = bool(workflow.steps) and all(
+            (step.get("kind") or "") == "check" for step in workflow.steps
+        )
+        await recorder.finish("running", conversation_id=conv.id)
+
+        async def _on_deterministic_complete(
+            final_status: str, _summary: str, error: str | None
+        ) -> None:
+            terminal = "succeeded" if final_status == "succeeded" else "failed"
+            finished_at = int(time.time())
+
+            def _persist() -> None:
+                with workspace_scope(ws_id):
+                    deps.scheduled_task_store.update_run(
+                        run_id,
+                        status=terminal,
+                        finished_at=finished_at,
+                        error=None if terminal == "succeeded" else (error or "workflow failed"),
+                        error_code=None if terminal == "succeeded" else "workflow_failed",
+                    )
+                    deps.conversation_store.set_session_live_status(
+                        conv.id,
+                        "idle" if terminal == "succeeded" else "failed",
+                    )
+                    owner = task.user_id or deps.single_user_owner
+                    if check_only and terminal == "succeeded":
+                        deps.conversation_store.set_labels(conv.id, muted_labels(owner))
+                    elif task.notifications:
+                        for mute_key in muted_labels(owner):
+                            deps.conversation_store.delete_label(conv.id, mute_key)
+
+            await asyncio.to_thread(_persist)
+
+        wf_runner.start_run(
+            session_id=conv.id,
+            workflow_id=workflow.id,
+            host_id=effective.host_id,
+            workspace=effective.workspace or ".",
+            user_id=effective.user_id,
+            trigger_source="automation",
+            scheduled_task_run_id=run_id,
+            on_complete=_on_deterministic_complete,
+        )
+        _logger.info(
+            "scheduled fire: task %s dispatched deterministic workflow %s to session %s",
+            task.id,
+            workflow.id,
+            conv.id,
+        )
+        return
+
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
         await dispatch(conv, effective)
@@ -1374,19 +1438,6 @@ async def _start_workflow_run(
             "could not start the run of the saved workflow",
             error_code="workflow_plan_failed",
         ) from exc
-    from omnigent.server.workflow_runner import is_deterministic_workflow
-
-    wf_runner = getattr(deps.app_state, "workflow_runner", None)
-    if wf_runner is not None and is_deterministic_workflow(workflow):
-        wf_runner.start_run(
-            session_id=conv.id,
-            workflow_id=workflow.id,
-            host_id=task.host_id,
-            workspace=task.workspace or ".",
-            user_id=task.user_id,
-            trigger_source="automation",
-            scheduled_task_run_id=conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY),
-        )
 
 
 async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:

@@ -3678,7 +3678,7 @@ class WorkflowStep(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize_step(self, handler: Any) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        if data.get("kind") == "agent":
+        if data.get("kind") == "agent" and data.get("agent") is None:
             data.pop("kind", None)
         for opt_key in ("check", "agent", "gate", "subworkflow", "on_fail"):
             if data.get(opt_key) is None:

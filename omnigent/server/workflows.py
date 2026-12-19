@@ -202,8 +202,6 @@ def _steps(steps: list[WorkflowStep] | None) -> list[dict[str, Any]] | None:
     dumped: list[dict[str, Any]] = []
     for step in steps:
         raw = step.model_dump(exclude_none=True)
-        if raw.get("kind") == "agent":
-            raw.pop("kind", None)
         dumped.append(raw)
     return dumped
 

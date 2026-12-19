@@ -208,6 +208,7 @@ class _RunContext:
     last_failure_details: dict[str, str] = field(default_factory=dict)
     non_repairable_steps: set[str] = field(default_factory=set)
     artifact_context: dict[str, Any] = field(default_factory=dict)
+    on_complete: Callable[[str, str, str | None], Awaitable[None]] | None = None
 
 
 @dataclass
@@ -294,6 +295,7 @@ class WorkflowRunner:
         inputs: Mapping[str, Any] | None = None,
         trigger_source: str = "api",
         scheduled_task_run_id: str | None = None,
+        on_complete: Callable[[str, str, str | None], Awaitable[None]] | None = None,
     ) -> asyncio.Task[None]:
         """Launch a background task executing the current deterministic plan of *session_id*."""
         ctx = _RunContext(
@@ -305,6 +307,7 @@ class WorkflowRunner:
             inputs=dict(inputs or {}),
             trigger_source=trigger_source,
             scheduled_task_run_id=scheduled_task_run_id,
+            on_complete=on_complete,
         )
         task = asyncio.create_task(self._run_session(ctx), name=f"workflow-run-{session_id[:8]}")
         self._tasks[session_id] = task
@@ -420,13 +423,53 @@ class WorkflowRunner:
         return True, f"Subworkflow {child_wf.name!r} completed (session {child_sid[:8]})"
 
     async def _run_session(self, ctx: _RunContext) -> None:
+        crashed_error: str | None = None
         try:
             await self._run_session_loop(ctx)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            crashed_error = str(exc) or type(exc).__name__
             _logger.exception("WorkflowRunner: session %s crashed", ctx.session_id)
             raise
+        finally:
+            if ctx.on_complete is not None:
+                try:
+                    final_status, summary, error = await self._summarize_final_outcome(
+                        ctx, crashed_error=crashed_error
+                    )
+                    await ctx.on_complete(final_status, summary, error)
+                except Exception:
+                    _logger.exception(
+                        "WorkflowRunner: on_complete callback failed for session %s",
+                        ctx.session_id,
+                    )
+
+    async def _summarize_final_outcome(
+        self, ctx: _RunContext, *, crashed_error: str | None = None
+    ) -> tuple[str, str, str | None]:
+        if crashed_error is not None:
+            return "failed", f"Workflow crashed: {crashed_error}", crashed_error
+        plan_entry = await asyncio.to_thread(self._journal.current_plan, ctx.session_id)
+        if plan_entry is None:
+            return "failed", "Workflow session has no plan", "missing_plan"
+        steps: list[dict[str, Any]] = list(plan_entry.content.get("steps") or [])
+        [statuses] = await asyncio.to_thread(self._journal.plan_step_statuses, [plan_entry])
+        status_map = {sid: entry.content.get("status") for sid, entry in statuses.items()}
+        if steps and all(status_map.get(s["id"]) == "done" for s in steps):
+            return "succeeded", f"All {len(steps)} step(s) completed", None
+        failed = [s["id"] for s in steps if status_map.get(s["id"]) == "failed"]
+        if failed:
+            first = failed[0]
+            detail = (
+                ctx.last_failure_details.get(first)
+                or str(statuses[first].content.get("text") or "step failed")
+            )
+            return "failed", f"Step `{first}` failed", detail[:500]
+        paused = [s["id"] for s in steps if status_map.get(s["id"]) == "needs_input"]
+        if paused:
+            return "needs_input", f"Paused at gate `{paused[0]}`", None
+        return "failed", "Workflow ended before all steps completed", "incomplete"
 
     async def _run_session_loop(self, ctx: _RunContext) -> None:
         plan_entry = await asyncio.to_thread(self._journal.current_plan, ctx.session_id)
@@ -839,7 +882,45 @@ class WorkflowRunner:
             idempotency_key=f"wf:{ctx.session_id}:{step_id}:a{attempt}:dispatch",
             scheduled_task_run_id=ctx.scheduled_task_run_id,
         )
-        ok, summary, child_sid = await self._agent_step_fn(ctx, step, candidate, feedback)
+        effective_step: dict[str, Any] = dict(step)
+        if str(agent_cfg.get("worktree") or "").strip().lower() == "create":
+            existing_wt = str(ctx.inputs.get("worktree") or "").strip()
+            if not existing_wt:
+                wt_path = f"/tmp/omnigent-wt-{ctx.session_id[:8]}-{step_id}"
+                try:
+                    target_host = self._resolve_target_host(ctx, agent_cfg.get("host"))
+                    base_ws = _render_template(str(ctx.workspace or "."), ctx.inputs)
+                    wt_cmd = (
+                        f"if [ ! -d {shlex.quote(wt_path)} ]; then "
+                        f"git -C {shlex.quote(base_ws)} worktree add --detach "
+                        f"{shlex.quote(wt_path)} HEAD; fi"
+                    )
+                    wt_outcome = await self._exec_fn(
+                        host_id=target_host,
+                        cwd=base_ws,
+                        commands=[wt_cmd],
+                        env=None,
+                        timeout_s=120,
+                        display_policy="none",
+                        user_id=ctx.user_id,
+                    )
+                    if wt_outcome.exit_code == 0 and wt_outcome.status == "ok":
+                        ctx.inputs["worktree"] = wt_path
+                        existing_wt = wt_path
+                except HostExecError as exc:
+                    _logger.warning(
+                        "WorkflowRunner: worktree creation skipped for %s/%s: %s",
+                        ctx.session_id,
+                        step_id,
+                        exc,
+                    )
+            if existing_wt and not agent_cfg.get("cwd"):
+                agent_cfg = {**agent_cfg, "cwd": existing_wt}
+                effective_step["agent"] = agent_cfg
+
+        ok, summary, child_sid = await self._agent_step_fn(
+            ctx, effective_step, candidate, feedback
+        )
 
         # Enforce protected paths after agent execution when configured.
         raw_input_protected = ctx.inputs.get("protected_paths")
