@@ -779,3 +779,97 @@ async def test_antigravity_cold_start_uses_headless_agy_fallback_before_codex(
     [statuses] = journal.plan_step_statuses([plan_entry])
     assert statuses["review"].content["status"] == "done"
     assert "agy --print gemini-4-neon:high" in (statuses["review"].content.get("text") or "")
+
+
+def test_normalize_plan_preserves_explicit_agent_kind_only() -> None:
+    from omnigent.entities.session_journal import normalize_plan
+
+    plan = normalize_plan(
+        [
+            {"id": "legacy", "name": "Legacy prompt step"},
+            {"id": "explicit", "name": "Explicit agent", "kind": "agent"},
+            {
+                "id": "configured",
+                "name": "Configured agent",
+                "agent": {"role_profile": "implement_light"},
+            },
+        ],
+        name="Kind preservation test",
+    )
+    by_id = {s["id"]: s for s in plan["steps"]}
+    assert "kind" not in by_id["legacy"]
+    assert by_id["explicit"]["kind"] == "agent"
+    assert by_id["configured"]["kind"] == "agent"
+
+
+@pytest.mark.asyncio
+async def test_on_complete_and_worktree_create_export(db_uri: str, tmp_path: Path) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.create_conversation(conversation_id=SESSION)
+    journal = SessionJournalStore(db_uri)
+    journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Worktree and completion callback",
+            "source": "workflow",
+            "steps": [
+                {
+                    "id": "impl",
+                    "name": "Implement",
+                    "kind": "agent",
+                    "agent": {"role_profile": "implement_light", "worktree": "create"},
+                },
+                {
+                    "id": "verify",
+                    "name": "Verify",
+                    "depends_on": ["impl"],
+                    "kind": "check",
+                    "check": {"commands": ["echo ${inputs.worktree}"]},
+                },
+            ],
+        },
+        workflow_id=WF_ID,
+        idempotency_key="init:plan",
+    )
+
+    seen_cmds: list[str] = []
+    seen_agent_cwd: list[str] = []
+    callbacks: list[tuple[str, str, str | None]] = []
+
+    async def fake_exec(**kwargs: Any) -> HostExecOutcome:
+        cmds = list(kwargs.get("commands") or [])
+        seen_cmds.extend(cmds)
+        return HostExecOutcome(status="ok", exit_code=0, stdout="ok\n", stderr="", duration_ms=5)
+
+    async def fake_agent(
+        _ctx: Any, step: Any, _cand: Any, _feedback: str
+    ) -> tuple[bool, str, str | None]:
+        seen_agent_cwd.append(str((step.get("agent") or {}).get("cwd") or ""))
+        return True, "done", "child_wt_1"
+
+    async def on_done(status: str, summary: str, error: str | None) -> None:
+        callbacks.append((status, summary, error))
+
+    runner = WorkflowRunner(
+        conversation_store=conversations,
+        journal_store=journal,
+        exec_fn=fake_exec,
+        agent_step_fn=fake_agent,
+    )
+    task = runner.start_run(
+        session_id=SESSION,
+        workflow_id=WF_ID,
+        host_id=HOST_ID,
+        workspace=str(tmp_path),
+        on_complete=on_done,
+    )
+    await asyncio.wait_for(task, timeout=5.0)
+
+    expected_wt = f"/tmp/omnigent-wt-{SESSION[:8]}-impl"
+    assert any("worktree add --detach" in cmd and expected_wt in cmd for cmd in seen_cmds)
+    assert seen_agent_cwd == [expected_wt]
+    assert any(cmd == f"echo {expected_wt}" for cmd in seen_cmds)
+    assert callbacks and callbacks[0][0] == "succeeded"
+    assert callbacks[0][2] is None
+

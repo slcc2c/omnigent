@@ -505,8 +505,9 @@ def _plan_step(raw: object, index: int) -> dict[str, Any]:
             raise InvalidJournalEntryError(
                 f"steps[{index}].kind must be one of {', '.join(STEP_KINDS)}"
             )
-        if kind != "agent":
-            step["kind"] = kind
+        step["kind"] = kind
+    elif raw.get("agent") is not None:
+        step["kind"] = "agent"
     effective_kind = kind or "agent"
     if (check_raw := raw.get("check")) is not None:
         if effective_kind != "check":
