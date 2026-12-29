@@ -1607,11 +1607,12 @@ async def test_disabled_mcp_launch_hook_uses_prepared_private_config(
             denied_names.append("wrapped")
         if (active and saved) or strict:
             denied_names.append("fixture")
-        expected = (
-            *baseline,
-            *(f"mcp_servers.{name}.enabled=false" for name in sorted(denied_names)),
-        )
-        assert tuple(server.config_overrides) == (*expected, "features.hooks=true")
+        expected_overrides: list[str] = list(baseline)
+        for name in sorted(denied_names):
+            if name == "wrapped":
+                expected_overrides.append('mcp_servers.wrapped.command="true"')
+            expected_overrides.append(f"mcp_servers.{name}.enabled=false")
+        assert tuple(server.config_overrides) == (*expected_overrides, "features.hooks=true")
     finally:
         await server.close()
 

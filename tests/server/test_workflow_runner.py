@@ -423,6 +423,127 @@ async def test_agent_step_rejects_protected_path_modification(db_uri: str, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_agent_step_ignores_preexisting_dirty_protected_path(
+    db_uri: str, tmp_path: Path
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.create_conversation(conversation_id=SESSION)
+    journal = SessionJournalStore(db_uri)
+    plan_entry = journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Pre-existing dirty protected path",
+            "source": "workflow",
+            "steps": [
+                {
+                    "id": "edit",
+                    "name": "Edit Code",
+                    "agent": {
+                        "role_profile": "implement_light",
+                        "protected_paths": ["secrets/", "config/prod.yaml"],
+                    },
+                }
+            ],
+        },
+        workflow_id=WF_ID,
+        idempotency_key="init:plan",
+    ).entry
+
+    snapshots = [
+        "#PROTECTED_SNAPSHOT_V1\n M\taaa111\tsecrets/key.pem\n",
+        "#PROTECTED_SNAPSHOT_V1\n M\taaa111\tsecrets/key.pem\n M\tbbb222\tapp.py\n",
+    ]
+    call_idx = {"n": 0}
+
+    async def fake_exec(**_kwargs: Any) -> HostExecOutcome:
+        out = snapshots[min(call_idx["n"], len(snapshots) - 1)]
+        call_idx["n"] += 1
+        return HostExecOutcome(status="ok", exit_code=0, stdout=out, stderr="", duration_ms=5)
+
+    async def fake_agent(
+        _ctx: Any, _step: Any, _cand: Any, _feedback: str
+    ) -> tuple[bool, str, str | None]:
+        return True, "edited app.py only", "child_edit_clean"
+
+    runner = WorkflowRunner(
+        conversation_store=conversations,
+        journal_store=journal,
+        exec_fn=fake_exec,
+        agent_step_fn=fake_agent,
+    )
+    task = runner.start_run(
+        session_id=SESSION, workflow_id=WF_ID, host_id=HOST_ID, workspace=str(tmp_path)
+    )
+    await asyncio.wait_for(task, timeout=5.0)
+
+    [statuses] = journal.plan_step_statuses([plan_entry])
+    assert statuses["edit"].content["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_agent_step_rejects_newly_modified_protected_path(
+    db_uri: str, tmp_path: Path
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.create_conversation(conversation_id=SESSION)
+    journal = SessionJournalStore(db_uri)
+    plan_entry = journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Newly modified protected path",
+            "source": "workflow",
+            "steps": [
+                {
+                    "id": "edit",
+                    "name": "Edit Code",
+                    "agent": {
+                        "role_profile": "implement_light",
+                        "protected_paths": ["secrets/", "config/prod.yaml"],
+                    },
+                }
+            ],
+        },
+        workflow_id=WF_ID,
+        idempotency_key="init:plan",
+    ).entry
+
+    snapshots = [
+        "#PROTECTED_SNAPSHOT_V1\n M\taaa111\tsecrets/key.pem\n",
+        "#PROTECTED_SNAPSHOT_V1\n M\tccc333\tsecrets/key.pem\n M\tddd444\tconfig/prod.yaml\n",
+    ]
+    call_idx = {"n": 0}
+
+    async def fake_exec(**_kwargs: Any) -> HostExecOutcome:
+        out = snapshots[min(call_idx["n"], len(snapshots) - 1)]
+        call_idx["n"] += 1
+        return HostExecOutcome(status="ok", exit_code=0, stdout=out, stderr="", duration_ms=5)
+
+    async def fake_agent(
+        _ctx: Any, _step: Any, _cand: Any, _feedback: str
+    ) -> tuple[bool, str, str | None]:
+        return True, "edited protected files", "child_edit_dirty"
+
+    runner = WorkflowRunner(
+        conversation_store=conversations,
+        journal_store=journal,
+        exec_fn=fake_exec,
+        agent_step_fn=fake_agent,
+    )
+    task = runner.start_run(
+        session_id=SESSION, workflow_id=WF_ID, host_id=HOST_ID, workspace=str(tmp_path)
+    )
+    await asyncio.wait_for(task, timeout=5.0)
+
+    [statuses] = journal.plan_step_statuses([plan_entry])
+    assert statuses["edit"].content["status"] == "failed"
+    text = statuses["edit"].content.get("text") or ""
+    assert "config/prod.yaml" in text
+    assert "secrets/key.pem" in text
+
+
+@pytest.mark.asyncio
 async def test_server_agent_step_spawns_linked_child_and_handles_verdict_rewind(
     db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -599,7 +720,7 @@ async def test_server_agent_step_spawns_linked_child_and_handles_verdict_rewind(
         if e.kind == "dispatch_result" and e.step == "review"
     ]
     assert review_results[-1].content["metrics"]["harness"] == "antigravity-native"
-    assert review_results[-1].content["metrics"]["model"] == "gemini-4-neon-high"
+    assert review_results[-1].content["metrics"]["model"] == "gemini-4-carbon-high"
 
     [statuses] = journal.plan_step_statuses([plan_entry])
     assert {k: v.content["status"] for k, v in statuses.items()} == {
@@ -801,10 +922,15 @@ async def test_antigravity_cold_start_uses_headless_agy_fallback_before_codex(
     # Never spawned a PTY TUI or fell over to Codex; ran headless agy --print directly.
     assert spawned_agents == []
     assert exec_commands_seen and "--no-server" in exec_commands_seen[0]
-    assert "gemini-4-neon" in exec_commands_seen[0]
+    assert "--print --no-server" not in exec_commands_seen[0]
+    assert '--print="$PROMPT"' in exec_commands_seen[0]
+    assert exec_commands_seen[0].index("--no-server") < exec_commands_seen[0].index(
+        '--print="$PROMPT"'
+    )
+    assert "gemini-4-carbon" in exec_commands_seen[0]
     [statuses] = journal.plan_step_statuses([plan_entry])
     assert statuses["review"].content["status"] == "done"
-    assert "agy --print gemini-4-neon:high" in (statuses["review"].content.get("text") or "")
+    assert "agy --print gemini-4-carbon:high" in (statuses["review"].content.get("text") or "")
 
 
 def test_normalize_plan_preserves_explicit_agent_kind_only() -> None:
@@ -1430,6 +1556,9 @@ async def test_headless_agy_direct_exec_effort_clamping_and_verdict_without_on_f
     assert "--add-dir" in cmd
     assert str(tmp_path) in cmd
     assert "--disable-slash-commands" in cmd
+    assert "--print --no-server" not in cmd
+    assert '--print="$PROMPT"' in cmd
+    assert cmd.index("--no-server") < cmd.index('--print="$PROMPT"')
     statuses = [
         e
         for e in journal.list_entries(SESSION).entries
@@ -1438,5 +1567,189 @@ async def test_headless_agy_direct_exec_effort_clamping_and_verdict_without_on_f
     assert statuses[-1].content["status"] == "failed"
     assert "VERDICT: REJECT" in statuses[-1].content["text"]
     await runner.shutdown()
+
+
+def test_build_agent_step_prompt_inlines_validated_prd_and_unattended_rule(tmp_path: Path) -> None:
+    from omnigent.server import workflow_runner as wr
+
+    prd_file = tmp_path / "tonverk-converter.md"
+    prd_file.write_text(
+        "# Tonverk PRD\n- Acceptance: Golden TOML tests must pass.\n", encoding="utf-8"
+    )
+    ctx = wr._RunContext(
+        session_id=SESSION,
+        workflow_id=WF_ID,
+        host_id=HOST_ID,
+        workspace=str(tmp_path),
+        user_id="local",
+        inputs={
+            "prompt_or_plan": (
+                "[SPE-1932] [SLICE-01] Build internal/ir\n"
+                "- Validated PRD: `omnigent-factory/docs/prds/tonverk-converter.md`"
+            )
+        },
+    )
+    prompt = wr._build_agent_step_prompt(
+        ctx,
+        {"id": "implement", "name": "Implement Change", "goal": "${inputs.prompt_or_plan}"},
+        feedback="",
+        read_only=False,
+        protected_paths=(),
+        prd_root=tmp_path,
+    )
+    assert "Golden TOML tests must pass." in prompt
+    assert "Do NOT call `request_user_input`" in prompt
+
+
+def test_claude_max_primary_reviewer_needs_auth_skip_and_agy_60pct_bg_reserve() -> None:
+    from omnigent.server import workflow_runner as wr
+
+    assert wr._launch_args_for_agent_step("claude-native", read_only=True) == [
+        "--permission-mode",
+        "plan",
+    ]
+    assert wr._launch_args_for_agent_step("claude-native", read_only=False) == [
+        "--permission-mode",
+        "bypassPermissions",
+    ]
+
+    step = {"id": "cross-review", "agent": {"role_profile": "cross_review_adversarial"}}
+    initial = resolve_role_candidate(step["agent"], is_background=True)
+    assert (initial["harness"], initial["model"], initial["effort"]) == (
+        "claude-native",
+        "fable",
+        "high",
+    )
+
+    agents = {
+        "claude-native": "agent-claude",
+        "antigravity-native": "agent-agy",
+        "codex-native": "agent-codex",
+    }
+    ready = wr._select_available_candidates(
+        step,
+        initial,
+        agents_by_harness=agents,
+        configured_harnesses={
+            "claude-native": True,
+            "antigravity-native": True,
+            "codex-native": True,
+        },
+    )
+    assert [cand["harness"] for cand, _aid in ready] == [
+        "claude-native",
+        "antigravity-native",
+        "codex-native",
+    ]
+
+    # Before `claude auth login` completes, needs-auth skips cleanly onto Antigravity -> Codex.
+    needs_auth = wr._select_available_candidates(
+        step,
+        initial,
+        agents_by_harness=agents,
+        configured_harnesses={
+            "claude-native": "needs-auth",
+            "antigravity-native": True,
+            "codex-native": True,
+        },
+    )
+    assert [cand["harness"] for cand, _aid in needs_auth] == [
+        "antigravity-native",
+        "codex-native",
+    ]
+
+    # Single-seat Antigravity reserves 40% (60% used cap) in background -> overflows to Claude Max.
+    overflow = resolve_role_candidate(
+        {"role_profile": "implement_deep"},
+        quota_pct_by_harness={"codex-native": 88.0, "antigravity-native": 65.0},
+        is_background=True,
+    )
+    assert (overflow["harness"], overflow["model"]) == ("claude-native", "fable")
+
+
+@pytest.mark.asyncio
+async def test_protected_paths_retries_transient_host_offline_blip(tmp_path: Path) -> None:
+    from omnigent.server import workflow_runner as wr
+
+    HostExecError = wr.HostExecError
+    HostExecOutcome = wr.HostExecOutcome
+
+    db_uri = f"sqlite:///{tmp_path / 'offline_retry.db'}"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.create_conversation(conversation_id=SESSION)
+    journal = SessionJournalStore(db_uri)
+
+    attempts = {"n": 0}
+
+    async def flaky_exec(**_kwargs: Any) -> HostExecOutcome:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise HostExecError("host '66d4db9c751948aa80664f4344737bf4' is offline")
+        return HostExecOutcome(
+            status="ok",
+            exit_code=0,
+            stdout="#PROTECTED_SNAPSHOT_V1\n",
+            stderr="",
+            duration_ms=4,
+        )
+
+    runner = WorkflowRunner(
+        conversation_store=conversations,
+        journal_store=journal,
+        exec_fn=flaky_exec,
+    )
+    runner._protected_retry_delays_s = (0.01, 0.01)
+    ctx = wr._RunContext(
+        session_id=SESSION,
+        workflow_id=WF_ID,
+        host_id=HOST_ID,
+        workspace=str(tmp_path),
+        user_id="local",
+        inputs={},
+    )
+    violation = await runner._check_protected_paths(
+        ctx,
+        host_id=HOST_ID,
+        cwd=str(tmp_path),
+        protected_paths=["README.md"],
+        baseline={},
+    )
+    assert violation is None
+    assert attempts["n"] == 2
+    await runner.shutdown()
+
+
+def test_workflow_session_without_agent_binding_builds_response_and_agy_usage(
+    tmp_path: Path,
+) -> None:
+    import uuid
+
+    from omnigent.server import workflow_runner as wr
+    from omnigent.server.routes._sessions.orchestration import _build_session_response
+
+    db_uri = f"sqlite:///{tmp_path / 'wf_snap.db'}"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    wf_conv_id = uuid.uuid4().hex
+    conv = conversations.create_conversation(
+        conversation_id=wf_conv_id,
+        agent_id=None,
+        title="Workflow: repo-converge",
+    )
+    resp = _build_session_response(conv, [], "running")
+    assert resp.id == wf_conv_id
+    assert resp.agent_id is None
+    assert resp.harness is None
+
+    usage = wr._extract_agy_print_usage(
+        '{"result": "VERDICT: APPROVE", "usage": {"input_tokens": 12000, "output_tokens": 800}}',
+        prompt="review diff",
+        reply="VERDICT: APPROVE",
+        cli_model="gemini-4-neon",
+    )
+    assert usage["total_tokens"] == 12800
+    assert usage["api_equivalent_usd"] > 0
+
+
+
 
 

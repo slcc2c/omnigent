@@ -469,15 +469,36 @@ def _resolve_worktree_path(repo_root: str, branch_name: str) -> Path:
     )
 
 
+def _resolve_base_ref(repo_root: str, base_branch: str) -> tuple[str, bool] | None:
+    """Resolve *base_branch* locally or via ``origin/<branch>`` / ``studio/<branch>``."""
+    if (
+        _run_git(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", base_branch], cwd=repo_root
+        ).returncode
+        == 0
+    ):
+        return base_branch, False
+    for remote_prefix in ("refs/remotes/origin/", "refs/remotes/studio/"):
+        candidate = f"{remote_prefix}{base_branch}"
+        if (
+            _run_git(
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", candidate], cwd=repo_root
+            ).returncode
+            == 0
+        ):
+            return candidate, True
+    return None
+
+
 def _ensure_base_resolvable(
     repo_root: str, base_branch: str, *, deadline: float, budget_s: float
-) -> None:
-    """Make ``base_branch`` resolvable, fetching once if needed.
+) -> tuple[str, bool]:
+    """Make ``base_branch`` resolvable, fetching once or using remote-tracking refs if needed.
 
     If the base ref doesn't resolve locally (e.g. a remote-tracking
-    branch not yet fetched), attempt a single ``git fetch`` and
-    re-check. A fetch failure (offline) is not fatal on its own — the
-    subsequent re-check produces the user-facing error.
+    branch not yet fetched, or a mirror host with both ``origin/<branch>``
+    and ``studio/<branch>``), attempt a single ``git fetch`` and fall back
+    to ``refs/remotes/origin/<base_branch>`` or ``refs/remotes/studio/<base_branch>``.
 
     :param repo_root: Absolute repo work-tree root, e.g.
         ``"/Users/alice/myrepo"``.
@@ -486,6 +507,7 @@ def _ensure_base_resolvable(
     :param deadline: :func:`time.monotonic` end of the create budget,
         which bounds the size-scaling ``git fetch``.
     :param budget_s: The whole create budget, named in a timeout error.
+    :returns: ``(resolved_ref, is_remote_fallback)``.
     :raises WorktreeError: If the base ref cannot be resolved even
         after a fetch attempt.
     """
@@ -493,22 +515,15 @@ def _ensure_base_resolvable(
     # rev, never an option, so a value like "--exec-path" can't inject a git
     # flag (argv-only, no shell). Note: a bare "--" would not work here — git
     # rev-parse treats args after "--" as pathspecs, not revs.
-    if (
-        _run_git(
-            ["rev-parse", "--verify", "--quiet", "--end-of-options", base_branch], cwd=repo_root
-        ).returncode
-        == 0
-    ):
-        return
+    resolved = _resolve_base_ref(repo_root, base_branch)
+    if resolved is not None:
+        return resolved
     # Best-effort fetch from the default remote, then re-verify.
     _run_git_within_budget(["fetch"], cwd=repo_root, deadline=deadline, budget_s=budget_s)
-    if (
-        _run_git(
-            ["rev-parse", "--verify", "--quiet", "--end-of-options", base_branch], cwd=repo_root
-        ).returncode
-        != 0
-    ):
-        raise WorktreeError(f"base branch does not exist: {base_branch}")
+    resolved = _resolve_base_ref(repo_root, base_branch)
+    if resolved is not None:
+        return resolved
+    raise WorktreeError(f"base branch does not exist: {base_branch}")
 
 
 @dataclass
@@ -645,11 +660,17 @@ def _create_worktree(
     if relative_directory:
         work_deadline -= min(_GIT_TIMEOUT_S, budget_s * _ROLLBACK_RESERVE_FRACTION)
         _CREATE_DEADLINE.set((work_deadline, budget_s))
+    effective_base_ref = base_branch
+    base_is_remote_fallback = False
     if base_branch is not None:
-        _ensure_base_resolvable(repo_path, base_branch, deadline=work_deadline, budget_s=budget_s)
+        effective_base_ref, base_is_remote_fallback = _ensure_base_resolvable(
+            repo_path, base_branch, deadline=work_deadline, budget_s=budget_s
+        )
     validated_commit: str | None = None
     if relative_directory:
-        revision = f"refs/heads/{branch_name}" if existing_branch else (base_branch or "HEAD")
+        revision = (
+            f"refs/heads/{branch_name}" if existing_branch else (effective_base_ref or "HEAD")
+        )
         resolved = _run_git(
             ["rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"], cwd=repo_path
         )
@@ -679,11 +700,13 @@ def _create_worktree(
         add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
     else:
         add_args = ["worktree", "add", "-b", branch_name, str(worktree_path)]
+        if base_is_remote_fallback:
+            add_args.insert(2, "--no-track")
         if validated_commit is not None:
             # Let Git set up tracking from the requested ref before checking out the pinned commit.
             add_args.insert(2, "--no-checkout")
-        if base_branch is not None:
-            add_args += ["--end-of-options", base_branch]
+        if effective_base_ref is not None:
+            add_args += ["--end-of-options", effective_base_ref]
     # Resolve HEAD in the selected checkout; placement still uses the main repository.
     result = _run_git_within_budget(
         add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s

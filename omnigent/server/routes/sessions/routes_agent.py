@@ -272,7 +272,7 @@ def register_agent_routes(
         if conv.agent_id is None:
             raise OmnigentError(
                 "Session has no agent binding",
-                code=ErrorCode.INTERNAL_ERROR,
+                code=ErrorCode.NOT_FOUND,
             )
         agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent is None:
@@ -415,7 +415,7 @@ def register_agent_routes(
         if conv.agent_id is None:
             raise OmnigentError(
                 "Session has no agent binding",
-                code=ErrorCode.INTERNAL_ERROR,
+                code=ErrorCode.NOT_FOUND,
             )
         if agent is None:
             raise OmnigentError(SESSION_AGENT_MISSING_MESSAGE, code=ErrorCode.NOT_FOUND)
@@ -650,7 +650,7 @@ def register_agent_routes(
         if conv.agent_id is None:
             raise OmnigentError(
                 "Session has no agent binding",
-                code=ErrorCode.INTERNAL_ERROR,
+                code=ErrorCode.NOT_FOUND,
             )
         agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent is None:

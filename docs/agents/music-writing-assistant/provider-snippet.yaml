@@ -1,0 +1,12 @@
+# Legacy Pi template for the existing registered MLflow endpoint.
+# Preserve existing providers, defaults, and credential storage.
+providers:
+  deepinfra-music:
+    kind: gateway
+    default: false
+    openai:
+      base_url: http://127.0.0.1:5002/gateway/mlflow/v1
+      api_key_ref: keychain:deepinfra-music
+      wire_api: chat
+      models:
+        default: music-brain-writing-deepinfra-v1

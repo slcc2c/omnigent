@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import logging
 import os
+import plistlib
 import re
 import signal
 import subprocess
@@ -124,22 +125,21 @@ def probe_macos_display_state() -> str:
         return "awake"
     try:
         lock_probe = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "import Quartz; d = Quartz.CGSessionCopyCurrentDictionary() or {}; "
-                    "print('locked' if d.get('CGSSessionScreenIsLocked') else 'unlocked')"
-                ),
-            ],
+            ["/usr/sbin/ioreg", "-a", "-n", "Root", "-d", "1"],
             capture_output=True,
-            text=True,
             timeout=5.0,
             check=False,
         )
-        if lock_probe.returncode == 0 and lock_probe.stdout.strip() == "locked":
-            return "locked"
-    except (OSError, subprocess.SubprocessError):
+        if lock_probe.returncode == 0 and lock_probe.stdout:
+            root = plistlib.loads(lock_probe.stdout)
+            if any(
+                bool(user.get("kCGSSessionOnConsoleKey"))
+                and bool(user.get("CGSSessionScreenIsLocked"))
+                for user in root.get("IOConsoleUsers", ())
+                if isinstance(user, Mapping)
+            ):
+                return "locked"
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError):
         pass
     try:
         wrangler = subprocess.run(
