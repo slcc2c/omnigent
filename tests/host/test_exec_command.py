@@ -65,7 +65,11 @@ def test_bound_output_truncates_with_head_and_tail() -> None:
 
 
 def test_sample_host_load_uses_ps_cpu_and_detects_daws() -> None:
-    ps_text = "  %CPU COMMAND\n 140.0 /Applications/Logic Pro.app/Contents/MacOS/Logic Pro\n  20.0 python3\n"
+    ps_text = (
+        "  %CPU COMMAND\n"
+        " 140.0 /Applications/Logic Pro.app/Contents/MacOS/Logic Pro\n"
+        "  20.0 python3\n"
+    )
     sample = sample_host_load(ps_output=ps_text, cpu_count=8)
     assert sample.cpu_count == 8
     assert sample.total_cpu_pct == 160.0
@@ -163,3 +167,46 @@ def test_probe_local_codex_quota_reads_latest_rollout(tmp_path: Path) -> None:
     assert snap is not None
     assert snap["source"] == "codex-rollout"
     assert snap["rate_limits"]["secondary"]["used_percent"] == 42.0
+
+
+def test_probe_macos_display_state_detects_ioreg_screen_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import plistlib
+    import subprocess
+    import sys
+
+    from omnigent.host import exec_command as ec
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    locked_plist = plistlib.dumps(
+        {
+            "IOConsoleUsers": [
+                {"kCGSSessionOnConsoleKey": True, "CGSSessionScreenIsLocked": True}
+            ]
+        }
+    )
+
+    def fake_run_locked(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert cmd[:2] == ["/usr/sbin/ioreg", "-a"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=locked_plist, stderr=b"")
+
+    monkeypatch.setattr(ec.subprocess, "run", fake_run_locked)
+    assert ec.probe_macos_display_state() == "locked"
+
+    unlocked_plist = plistlib.dumps(
+        {
+            "IOConsoleUsers": [
+                {"kCGSSessionOnConsoleKey": True, "CGSSessionScreenIsLocked": False}
+            ]
+        }
+    )
+
+    def fake_run_awake(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[object]:
+        if cmd[0] == "/usr/sbin/ioreg":
+            return subprocess.CompletedProcess(cmd, 0, stdout=unlocked_plist, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout='"CurrentPowerState" = 4\n', stderr="")
+
+    monkeypatch.setattr(ec.subprocess, "run", fake_run_awake)
+    assert ec.probe_macos_display_state() == "awake"

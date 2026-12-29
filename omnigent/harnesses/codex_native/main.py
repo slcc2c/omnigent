@@ -1317,6 +1317,14 @@ async def _prepare_codex_terminal(
             if runner_id is not None:
                 await _bind_session_runner(client, session_id, runner_id)
             _update_startup_progress(startup_progress, "Starting Codex terminal...")
+            # Give the --remote TUI the same provider overrides as the
+            # app-server, excluding mcp_servers.* so the TUI client never
+            # spawns a duplicate codex_native.mcp_bridge subprocess.
+            tui_config_overrides = tuple(
+                override
+                for override in app_server.config_overrides
+                if not override.lstrip().startswith("mcp_servers.")
+            )
             launched_terminal = await _launch_codex_terminal(
                 client,
                 session_id,
@@ -1325,10 +1333,7 @@ async def _prepare_codex_terminal(
                 thread_id=thread_id,
                 remote_url=codex_ws_url,
                 env=codex_terminal_env(app_server),
-                # Give the --remote TUI the same provider overrides as
-                # the app-server so it resolves the Omnigent provider
-                # and skips the OpenAI-login onboarding screen.
-                config_overrides=tuple(app_server.config_overrides),
+                config_overrides=tui_config_overrides,
                 codex_cli_version=app_server.codex_cli_version,
             )
             terminal_id = launched_terminal.terminal_id

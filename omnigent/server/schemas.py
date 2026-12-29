@@ -2647,7 +2647,7 @@ class SessionResponse(BaseModel):
 
     family: SessionFamily | None = None
     id: str
-    agent_id: str
+    agent_id: str | None = None
     agent_name: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
     background_agents: list[BackgroundTaskInfo] | None = None
@@ -4161,7 +4161,7 @@ class SessionListItem(BaseModel):
 
     family: SessionFamily | None = None
     id: str
-    agent_id: str
+    agent_id: str | None = None
     agent_name: str | None = None
     harness: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]

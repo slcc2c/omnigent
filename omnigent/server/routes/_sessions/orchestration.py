@@ -1862,19 +1862,19 @@ def _build_session_response(
     :returns: The :class:`SessionResponse` for the API.
     :raises OmnigentError: If ``conv.agent_id`` is ``None``.
     """
-    if conv.agent_id is None:
-        raise OmnigentError(
-            "Session has no agent binding",
-            code=ErrorCode.INTERNAL_ERROR,
-        )
+    # Workflow sessions run DAG orchestration without a single bound agent row.
     # Usage to display for this node: the SUBTREE total (this session + its
     # sub-agents) when the caller computed it, else this conversation's own
     # usage. Shared by the cost indicator and the per-model breakdown so
     # both read the same numbers.
     display_usage = subtree_usage if subtree_usage is not None else (conv.session_usage or {})
     if isinstance(harness, _UnresolvedHarness):
-        harness = _resolve_harness(
-            conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+        harness = (
+            None
+            if conv.agent_id is None
+            else _resolve_harness(
+                conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+            )
         )
     from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
     from omnigent.server.scheduled.harness_settings import session_permission_mode

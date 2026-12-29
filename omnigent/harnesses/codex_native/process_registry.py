@@ -220,6 +220,8 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
                 continue
             _reap_tmux_session(entry.tmux_session_name)
         _write_registry(path, survivors)
+    if registry_path is None:
+        reap_orphaned_codex_native_clients()
 
 
 @contextlib.contextmanager
@@ -243,6 +245,8 @@ def _registry_lock(path: Path) -> Generator[None, None, None]:
     fd = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            (path.parent / ".metadata_never_index").touch(exist_ok=True)
         fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
     except OSError:
@@ -605,3 +609,44 @@ def reap_codex_native_processes_for_state_dir(
         state_dir.name,
     )
     return len(victims)
+
+
+def reap_orphaned_codex_native_clients() -> int:
+    """Terminate ppid=1 orphaned --remote Codex TUIs and codex_native.mcp_bridge children."""
+    if os.name != "posix":
+        return 0
+    try:
+        result = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,ppid=,command="],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    if result.returncode != 0:
+        return 0
+    own_pid = os.getpid()
+    reaped = 0
+    for line in (result.stdout or "").splitlines():
+        parts = line.split(None, 2)
+        if len(parts) != 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if ppid != 1 or pid == own_pid:
+            continue
+        command = parts[2]
+        if "omnigent.harnesses.codex_native.mcp_bridge" in command or (
+            "--remote ws://127.0.0.1:" in command and "codex" in command.lower()
+        ):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+                reaped += 1
+    if reaped:
+        _logger.warning("reaped %d orphaned codex-native client/bridge process(es)", reaped)
+    return reaped
