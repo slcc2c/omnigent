@@ -680,25 +680,50 @@ def _codex_layer_trusted(projects: Any, *candidates: Path | None) -> bool:
     return False
 
 
-def _codex_server_names(
+def _has_codex_mcp_transport(server: Any) -> bool:
+    """Return True when a Codex MCP table defines a non-empty stdio command or HTTP url."""
+    if not isinstance(server, dict):
+        return False
+    command = server.get("command")
+    url = server.get("url")
+    return (isinstance(command, str) and bool(command.strip())) or (
+        isinstance(url, str) and bool(url.strip())
+    )
+
+
+def _codex_discovered_servers(
     codex_home: Path,
     cwd: Path,
     config_overrides: Sequence[str],
     unreadable: list[Path],
     managed_enabled: list[str] | None = None,
-) -> set[str]:
-    """Read system and already-materialized profile MCPs, then trusted project, CLI and
-    managed layers. Paths of layers that exist but cannot be read go to *unreadable*,
-    and servers the managed layer sets ``enabled = true`` go to *managed_enabled*."""
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Discover merged MCP tables and servers that already carry a bootstrap transport.
+
+    Codex validates bootstrap config (system, user, and CLI ``-c`` overrides) before
+    merging project ``.codex/config.toml`` layers, so disabling a project-only or
+    transport-less entry needs a valid ``command`` or ``url`` alongside ``enabled=false``.
+    """
     config_path = codex_home / "config.toml"
     config: dict[str, Any] = {}
     if os.name == "posix":
         _merge_tables(config, _read_codex_config(CODEX_SYSTEM_CONFIG_PATH, unreadable))
     _merge_tables(config, _read_codex_config(config_path, unreadable))
     cli = _codex_cli_overrides(config_overrides, config_path, unreadable)
-    discovery: dict[str, Any] = {}
-    _merge_tables(discovery, config)
-    _merge_tables(discovery, cli)
+    bootstrap: dict[str, Any] = {}
+    _merge_tables(bootstrap, config)
+    _merge_tables(bootstrap, cli)
+    bootstrap_servers = bootstrap.get("mcp_servers")
+    home_transport_servers = (
+        {
+            name
+            for name, server in bootstrap_servers.items()
+            if _has_codex_mcp_transport(server)
+        }
+        if isinstance(bootstrap_servers, dict)
+        else set()
+    )
+    discovery = bootstrap
     markers = discovery.get("project_root_markers", [".git"])
     if not isinstance(markers, list) or any(not isinstance(marker, str) for marker in markers):
         _log_read_failure(
@@ -740,11 +765,28 @@ def _codex_server_names(
             )
         _merge_tables(config, managed)
     servers = config.get("mcp_servers", {})
-    return (
-        {name for name, server in servers.items() if isinstance(server, dict)}
+    merged_servers = (
+        {name: server for name, server in servers.items() if isinstance(server, dict)}
         if isinstance(servers, dict)
-        else set()
+        else {}
     )
+    return merged_servers, home_transport_servers
+
+
+def _codex_server_names(
+    codex_home: Path,
+    cwd: Path,
+    config_overrides: Sequence[str],
+    unreadable: list[Path],
+    managed_enabled: list[str] | None = None,
+) -> set[str]:
+    """Read system and already-materialized profile MCPs, then trusted project, CLI and
+    managed layers. Paths of layers that exist but cannot be read go to *unreadable*,
+    and servers the managed layer sets ``enabled = true`` go to *managed_enabled*."""
+    merged_servers, _home_transport = _codex_discovered_servers(
+        codex_home, cwd, config_overrides, unreadable, managed_enabled
+    )
+    return set(merged_servers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,19 +804,51 @@ class CodexLaunchPlan:
         return self.fallback_config_overrides if self.outcome == "applied" else None
 
 
+def _transport_fields_for_disabled_server(server: Mapping[str, Any] | None) -> dict[str, str]:
+    """Select one valid Codex transport field so disabled bootstrap overrides parse cleanly."""
+    if isinstance(server, Mapping):
+        command = server.get("command")
+        url = server.get("url")
+        if isinstance(url, str) and url.strip() and not (isinstance(command, str) and command.strip()):
+            return {"url": url}
+        if isinstance(command, str) and command.strip():
+            return {"command": command}
+    return {"command": "true"}
+
+
 def _codex_disable_overrides(
-    names: Sequence[str], original: Sequence[str], config_path: Path
+    names: Sequence[str],
+    original: Sequence[str],
+    config_path: Path,
+    *,
+    merged_servers: Mapping[str, dict[str, Any]] | None = None,
+    home_transport_servers: Collection[str] | None = None,
 ) -> list[str]:
     """Build ``-c`` overrides that set ``enabled=false`` for each named server."""
     if not names:
         return []
     if all(_TOML_BARE_KEY.fullmatch(name) for name in names):
-        return [f"mcp_servers.{name}.enabled=false" for name in names]
+        out: list[str] = []
+        for name in names:
+            if home_transport_servers is not None and name not in home_transport_servers:
+                for key, value in _transport_fields_for_disabled_server(
+                    (merged_servers or {}).get(name)
+                ).items():
+                    out.append(f"mcp_servers.{name}.{key}={json.dumps(value)}")
+            out.append(f"mcp_servers.{name}.enabled=false")
+        return out
     # Codex splits dotted paths literally. Rebuild its CLI MCP table so
     # adding quoted names preserves existing CLI transports.
     cli_servers = _codex_cli_overrides(original, config_path).get("mcp_servers", {})
     for name in names:
-        cli_servers.setdefault(name, {})["enabled"] = False
+        entry = cli_servers.setdefault(name, {})
+        if (
+            home_transport_servers is not None
+            and name not in home_transport_servers
+            and not _has_codex_mcp_transport(entry)
+        ):
+            entry.update(_transport_fields_for_disabled_server((merged_servers or {}).get(name)))
+        entry["enabled"] = False
     table = tomlkit.inline_table()
     table.update(cli_servers)
     return [f"mcp_servers={table.as_string()}"]
@@ -809,10 +883,13 @@ def plan_codex_launch(
     effective_overrides = (*codex_config_overrides(launch_args), *original)
     unreadable: list[Path] = []
     managed_enabled: list[str] = []
+    merged_servers: dict[str, dict[str, Any]] = {}
+    home_transport_servers: set[str] = set()
     try:
-        servers = _codex_server_names(
+        merged_servers, home_transport_servers = _codex_discovered_servers(
             codex_home.resolve(), cwd.absolute(), effective_overrides, unreadable, managed_enabled
         )
+        servers = set(merged_servers)
     except (OSError, ValueError, RuntimeError, RecursionError) as error:
         _log_read_failure(
             config_path,
@@ -845,10 +922,25 @@ def plan_codex_launch(
             tuple(dropped),
             extra={"executor": executor},
         )
-    baseline = (*original, *_codex_disable_overrides(strict, effective_overrides, config_path))
+    baseline = (
+        *original,
+        *_codex_disable_overrides(
+            strict,
+            effective_overrides,
+            config_path,
+            merged_servers=merged_servers,
+            home_transport_servers=home_transport_servers,
+        ),
+    )
     if not applied:
         return CodexLaunchPlan(baseline, baseline, "none", tuple(dropped))
-    overrides = _codex_disable_overrides([*strict, *applied], effective_overrides, config_path)
+    overrides = _codex_disable_overrides(
+        [*strict, *applied],
+        effective_overrides,
+        config_path,
+        merged_servers=merged_servers,
+        home_transport_servers=home_transport_servers,
+    )
     return CodexLaunchPlan((*original, *overrides), baseline, "applied", tuple(dropped))
 
 

@@ -149,7 +149,9 @@ def test_repo_layer_requires_trust_and_definition(launch, trust, defined):
     )
     plan = _plan(home, repo)
     assert plan.config_overrides == (
-        ("mcp_servers.repo.enabled=false",) if defined and trust == "trusted" else ()
+        ('mcp_servers.repo.url="http://localhost/mcp"', "mcp_servers.repo.enabled=false")
+        if defined and trust == "trusted"
+        else ()
     )
 
 
@@ -173,12 +175,20 @@ def test_root_marker_walk_and_layer_order(launch, markers):
         _write(folder / ".codex/config.toml", f'[mcp_servers.{name}]\ncommand="true"\n')
     expected = {
         None: (
+            'mcp_servers.root.command="true"',
             "mcp_servers.root.enabled=false",
+            'mcp_servers.middle.command="true"',
             "mcp_servers.middle.enabled=false",
+            'mcp_servers.leaf.command="true"',
             "mcp_servers.leaf.enabled=false",
         ),
-        '["ROOT"]': ("mcp_servers.middle.enabled=false", "mcp_servers.leaf.enabled=false"),
-        "[]": ("mcp_servers.leaf.enabled=false",),
+        '["ROOT"]': (
+            'mcp_servers.middle.command="true"',
+            "mcp_servers.middle.enabled=false",
+            'mcp_servers.leaf.command="true"',
+            "mcp_servers.leaf.enabled=false",
+        ),
+        "[]": ('mcp_servers.leaf.command="true"', "mcp_servers.leaf.enabled=false"),
     }
     assert _plan(home, cwd).config_overrides == expected[markers]
 
@@ -191,7 +201,10 @@ def test_per_layer_trust_cwd_does_not_trust_parent(launch):
     for folder, name in [(repo, "parent"), (cwd, "child")]:
         set_disabled(ServerKey("codex", name), True)
         _write(folder / ".codex/config.toml", f'[mcp_servers.{name}]\ncommand="true"\n')
-    assert _plan(home, cwd).config_overrides == ("mcp_servers.child.enabled=false",)
+    assert _plan(home, cwd).config_overrides == (
+        'mcp_servers.child.command="true"',
+        "mcp_servers.child.enabled=false",
+    )
 
 
 def test_untrusted_child_overrides_trusted_root(launch):
@@ -205,7 +218,10 @@ def test_untrusted_child_overrides_trusted_root(launch):
     for folder, name in [(repo, "parent"), (cwd, "child")]:
         set_disabled(ServerKey("codex", name), True)
         _write(folder / ".codex/config.toml", f'[mcp_servers.{name}]\ncommand="true"\n')
-    assert _plan(home, cwd).config_overrides == ("mcp_servers.parent.enabled=false",)
+    assert _plan(home, cwd).config_overrides == (
+        'mcp_servers.parent.command="true"',
+        "mcp_servers.parent.enabled=false",
+    )
 
 
 @pytest.mark.parametrize("content", ["[broken", b"\xff", None])
@@ -305,7 +321,9 @@ def test_linked_worktree_uses_main_checkout_trust(launch, valid_registration):
     _write(worktree / ".codex/config.toml", '[mcp_servers.worktree]\ncommand="true"\n')
     set_disabled(ServerKey("codex", "worktree"), True)
     assert _plan(home, worktree).config_overrides == (
-        ("mcp_servers.worktree.enabled=false",) if valid_registration else ()
+        ('mcp_servers.worktree.command="true"', "mcp_servers.worktree.enabled=false")
+        if valid_registration
+        else ()
     )
 
 
@@ -321,7 +339,9 @@ def test_symlink_trust_prefers_canonical_then_original_key(launch, canonical_tru
     _write(repo / ".codex/config.toml", '[mcp_servers.repo]\ncommand="true"\n')
     set_disabled(ServerKey("codex", "repo"), True)
     assert _plan(home, alias).config_overrides == (
-        () if canonical_trust == "untrusted" else ("mcp_servers.repo.enabled=false",)
+        ()
+        if canonical_trust == "untrusted"
+        else ('mcp_servers.repo.command="true"', "mcp_servers.repo.enabled=false")
     )
 
 
@@ -396,9 +416,14 @@ def test_strict_disables_every_layer_except_allowlist_without_retry(launch, exec
         if os.name == "posix"
         else ["cli", "repo", "user"]
     )
+    expected_overrides = []
+    for name in names:
+        if name in {"managed", "repo"}:
+            expected_overrides.append(f'mcp_servers.{name}.command="true"')
+        expected_overrides.append(f"mcp_servers.{name}.enabled=false")
     expected = (
         'mcp_servers.cli.command="true"',
-        *(f"mcp_servers.{name}.enabled=false" for name in names),
+        *expected_overrides,
     )
     assert plan.config_overrides == plan.fallback_config_overrides == expected
     assert plan.outcome == "none"
@@ -634,3 +659,37 @@ def test_real_codex_config_names_match_in_process_plan(launch):
     assert {row["name"]: row["transport"] for row in rows} == {
         row["name"]: row["transport"] for row in baseline
     }
+
+
+def test_project_only_and_stub_servers_carry_transport_when_disabled(launch):
+    """Bootstrap overrides for non-home MCP entries carry a valid command or url."""
+    home, repo = launch
+    write_mcp_inheritance({"inherit": False})
+    _write(
+        home / "config.toml",
+        f'[projects.{json.dumps(str(repo))}]\ntrust_level="trusted"\n',
+    )
+    _write(
+        repo / ".codex/config.toml",
+        '[mcp_servers.project_stdio]\ncommand="npx"\nargs=["-y","example-pkg"]\n'
+        '[mcp_servers.project_http]\nurl="https://mcp.example.com/endpoint"\n'
+        "[mcp_servers.sample_stub]\nenabled=false\n",
+    )
+    plan = _plan(home, repo, active=None, executor="codex-native")
+    assert plan.config_overrides == (
+        'mcp_servers.project_http.url="https://mcp.example.com/endpoint"',
+        "mcp_servers.project_http.enabled=false",
+        'mcp_servers.project_stdio.command="npx"',
+        "mcp_servers.project_stdio.enabled=false",
+        'mcp_servers.sample_stub.command="true"',
+        "mcp_servers.sample_stub.enabled=false",
+    )
+    if shutil.which("codex") is not None:
+        rows = _codex_mcp_list(home, repo, plan.config_overrides)
+        by_name = {row["name"]: row for row in rows}
+        assert by_name["project_http"]["enabled"] is False
+        assert by_name["project_http"]["transport"]["type"] == "streamable_http"
+        assert by_name["project_stdio"]["enabled"] is False
+        assert by_name["project_stdio"]["transport"]["command"] == "npx"
+        assert by_name["sample_stub"]["enabled"] is False
+        assert by_name["sample_stub"]["transport"]["command"] == "true"
