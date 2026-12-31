@@ -16434,9 +16434,8 @@ async def _create_session_from_existing_agent(
 
         initial_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(created_worktree_path)
     if native_agent is not None:
-        if body.sub_agent_name or wrapper is not None:
-            initial_labels.update(native_agent.presentation_labels)
-        else:
+        initial_labels.update(native_agent.presentation_labels)
+        if not (body.sub_agent_name or wrapper is not None):
             initial_labels[_CLAUDE_NATIVE_UI_LABEL_KEY] = _CLAUDE_NATIVE_UI_LABEL_VALUE
     elif (
         body.sub_agent_name
